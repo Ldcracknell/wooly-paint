@@ -10,7 +10,7 @@ This document tracks confirmed bugs, edge cases, performance/memory issues, poli
 
 ### Data Loss & Save Integrity
 
-- [ ] **1. Uncommitted floating selections are silently lost on Save, tab close, and window close** — [src/app.rs:5029-5075](src/app.rs#L5029-L5075), [src/app.rs:5662-5672](src/app.rs#L5662-L5672), [src/app.rs:455-546](src/app.rs#L455-L546), [src/app.rs:7934-7994](src/app.rs#L7934-L7994)
+- [x] **1. Uncommitted floating selections are silently lost on Save, tab close, and window close** — [src/app.rs:5029-5075](src/app.rs#L5029-L5075), [src/app.rs:5662-5672](src/app.rs#L5662-L5672), [src/app.rs:455-546](src/app.rs#L455-L546), [src/app.rs:7934-7994](src/app.rs#L7934-L7994)
   - `paste_clipboard_center` and `paste_image_data` create `st.floating` without setting `st.modified = true`. Closing a clean tab/window with a pasted image skips the save prompt and discards the paste.
   - `save_tab_to_path_async` clones `st.tab_doc(tab_id)` without committing `floating` (active or parked). Saving (or clicking **"Save and close"** / **"Save and quit"**) after lifting or pasting omits the floating artwork (saving a blank hole for lifted selections), then marks the tab clean and closes it.
 

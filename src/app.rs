@@ -3711,9 +3711,49 @@ fn commit_floating(state: &mut AppState) {
     state.floating_drag = None;
     state.floating_surface_cache = None;
     state.floating_surface_id = None;
-    let idx = state.doc.active_layer;
-    let Some(layer) = state.doc.layers.get_mut(idx) else {
-        return;
+    if anchor_floating_into_doc(&mut state.doc, &mut state.history, &f) {
+        state.modified = true;
+        state.bump_stack_revision();
+    }
+}
+
+/// Anchor the floating selection of `tab_id` (active or parked) into its document.
+/// Returns `true` if the tab had a floating selection.
+fn commit_floating_for_tab(state: &mut AppState, tab_id: u64) -> bool {
+    if tab_id == state.active_tab_id {
+        let had = state.floating.is_some();
+        commit_floating(state);
+        return had;
+    }
+    let Some(d) = state
+        .tabs
+        .iter_mut()
+        .find(|t| t.id == tab_id)
+        .and_then(|t| t.inactive.as_mut())
+    else {
+        return false;
+    };
+    let Some(f) = d.floating.take() else {
+        return false;
+    };
+    if anchor_floating_into_doc(&mut d.doc, &mut d.history, &f) {
+        d.modified = true;
+        d.document_visual_revision = d.document_visual_revision.wrapping_add(1);
+        d.layers_stack_revision = d.layers_stack_revision.wrapping_add(1);
+    }
+    true
+}
+
+/// Rasterize `f` onto `doc`'s active layer, recording an undo entry.
+/// Returns `true` if any pixels changed.
+fn anchor_floating_into_doc(
+    doc: &mut Document,
+    history: &mut crate::document::History,
+    f: &FloatingSelection,
+) -> bool {
+    let idx = doc.active_layer;
+    let Some(layer) = doc.layers.get_mut(idx) else {
+        return false;
     };
     let before = layer.pixels.clone();
     let trivial = f.angle_deg.rem_euclid(360.0).abs() < 1e-6
@@ -3730,7 +3770,7 @@ fn commit_floating(state: &mut AppState) {
             f.h,
             &f.data,
         );
-    } else if let Some((px, py, rw, rh, buf)) = rasterize_floating_to_premul(&f) {
+    } else if let Some((px, py, rw, rh, buf)) = rasterize_floating_to_premul(f) {
         paste_rect(layer, px, py, rw, rh, &buf);
     } else {
         paste_rect(
@@ -3743,9 +3783,10 @@ fn commit_floating(state: &mut AppState) {
         );
     }
     if layer.pixels != before {
-        state.history.commit_change(idx, before);
-        state.modified = true;
-        state.bump_stack_revision();
+        history.commit_change(idx, before);
+        true
+    } else {
+        false
     }
 }
 
@@ -5075,7 +5116,11 @@ fn copy_selection(state: &SharedState) {
     write_system_clipboard_premul(sw, sh, &data);
 }
 
-fn paste_clipboard_center(state: &SharedState, tool_dd_cell: &ToolDdCell) {
+fn paste_clipboard_center(
+    state: &SharedState,
+    tool_dd_cell: &ToolDdCell,
+    title_cell: &WindowTitleCell,
+) {
     let clip = state.borrow().clipboard.clone();
     let Some((sw, sh, data)) = clip else {
         return;
@@ -5089,15 +5134,19 @@ fn paste_clipboard_center(state: &SharedState, tool_dd_cell: &ToolDdCell) {
     st.floating = Some(FloatingSelection::new_pasted(sw, sh, data, x, y));
     st.selection = None;
     st.tool = ToolKind::Move;
+    // An uncommitted paste is unsaved work: make close/quit prompt before discarding it.
+    st.modified = true;
     drop(st);
     if let Some(ref dd) = *tool_dd_cell.borrow() {
         dd.set_selected(10);
     }
+    sync_window_title(state, title_cell);
 }
 
 fn paste_image_data(
     state: &SharedState,
     tool_dd_cell: &ToolDdCell,
+    title_cell: &WindowTitleCell,
     w: u32,
     h: u32,
     premul_data: Vec<u8>,
@@ -5117,10 +5166,13 @@ fn paste_image_data(
     ));
     st.selection = None;
     st.tool = ToolKind::Move;
+    // An uncommitted paste is unsaved work: make close/quit prompt before discarding it.
+    st.modified = true;
     drop(st);
     if let Some(ref dd) = *tool_dd_cell.borrow() {
         dd.set_selected(10);
     }
+    sync_window_title(state, title_cell);
 }
 
 fn show_paste_oversize_dialog(
@@ -5183,10 +5235,11 @@ fn show_paste_oversize_dialog(
     let st = state.clone();
     let td = tool_dd_cell.clone();
     let cv = canvas_cell.clone();
+    let tc = title_cell.clone();
     let data_c = data.clone();
     let dw = d.clone();
     paste_anyway.connect_clicked(move |_| {
-        paste_image_data(&st, &td, img_w, img_h, (*data_c).clone());
+        paste_image_data(&st, &td, &tc, img_w, img_h, (*data_c).clone());
         queue_canvas(&cv);
         dw.close();
     });
@@ -5207,8 +5260,7 @@ fn show_paste_oversize_dialog(
             s.modified = true;
             s.bump_stack_revision();
         }
-        paste_image_data(&st, &td, img_w, img_h, (*data).clone());
-        sync_window_title(&st, &tc);
+        paste_image_data(&st, &td, &tc, img_w, img_h, (*data).clone());
         zoom_to_fit(&st, &cv);
         refresh_layers_list(&st, &lc, &cv, &tc);
         queue_canvas(&cv);
@@ -5227,7 +5279,7 @@ fn try_paste_system_clipboard(
     title_cell: &WindowTitleCell,
 ) {
     let Some(display) = gdk::Display::default() else {
-        paste_clipboard_center(state, tool_dd_cell);
+        paste_clipboard_center(state, tool_dd_cell, title_cell);
         queue_canvas(canvas_cell);
         return;
     };
@@ -5255,18 +5307,18 @@ fn try_paste_system_clipboard(
                     if iw > doc_w || ih > doc_h {
                         show_paste_oversize_dialog(&win, &st, &td, &cv, &lc, &tc, iw, ih, premul);
                     } else {
-                        paste_image_data(&st, &td, iw, ih, premul);
+                        paste_image_data(&st, &td, &tc, iw, ih, premul);
                         queue_canvas(&cv);
                     }
                 }
                 Err(_) => {
-                    paste_clipboard_center(&st, &td);
+                    paste_clipboard_center(&st, &td, &tc);
                     queue_canvas(&cv);
                 }
             }
         }
         _ => {
-            paste_clipboard_center(&st, &td);
+            paste_clipboard_center(&st, &td, &tc);
             queue_canvas(&cv);
         }
     });
@@ -5708,6 +5760,13 @@ fn save_tab_to_path_async(
     title_cell: &WindowTitleCell,
     on_finish: Option<CloseDoneCallback>,
 ) {
+    // Anchor any floating (pasted / lifted) selection first so the saved file contains it
+    // instead of omitting the artwork (or leaving a transparent hole for lifted pixels).
+    let anchored = commit_floating_for_tab(&mut state.borrow_mut(), tab_id);
+    if anchored {
+        sync_all_tab_chrome(state, title_cell);
+        queue_canvas(canvas);
+    }
     let (doc, start_rev) = {
         let st = state.borrow();
         let Some(doc) = st.tab_doc(tab_id).cloned() else {
@@ -5730,8 +5789,10 @@ fn save_tab_to_path_async(
             Ok(()) => {
                 let saved_clean = {
                     let mut g = st.borrow_mut();
+                    // A floating selection created while the save ran is not in the file.
                     let still_snapshot = g.tab_visual_revision(tab_id) == start_rev
-                        && !(g.active_tab_id == tab_id && g.brush_stroke_in_progress);
+                        && !(g.active_tab_id == tab_id && g.brush_stroke_in_progress)
+                        && !g.tab_has_floating(tab_id);
                     if still_snapshot {
                         let _ = g.set_tab_saved(tab_id, Some(path));
                         true
@@ -8984,5 +9045,59 @@ mod tests {
         let mut f_neg = FloatingSelection::new_pasted(10, 10, vec![255u8; 400], 0.0, 0.0);
         f_neg.scale_x = -1.0;
         assert!(rasterize_floating_to_premul(&f_neg).is_none());
+    }
+
+    fn red_float() -> FloatingSelection {
+        FloatingSelection::new_pasted(2, 2, [255u8, 0, 0, 255].repeat(4), 1.0, 1.0)
+    }
+
+    fn px(doc: &Document, x: usize, y: usize) -> [u8; 4] {
+        let l = &doc.layers[doc.active_layer];
+        let i = (y * doc.width as usize + x) * 4;
+        l.pixels[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn t25_commit_floating_for_active_tab_bakes_into_doc() {
+        let mut st = AppState::new();
+        st.doc = Document::new(4, 4);
+        let tab = st.active_tab_id;
+        assert!(!commit_floating_for_tab(&mut st, tab));
+
+        st.floating = Some(red_float());
+        assert!(st.tab_has_floating(tab));
+        let rev = st.tab_visual_revision(tab);
+        assert!(commit_floating_for_tab(&mut st, tab));
+        assert!(st.floating.is_none());
+        assert!(!st.tab_has_floating(tab));
+        assert!(st.modified);
+        assert_ne!(st.tab_visual_revision(tab), rev);
+        assert_eq!(px(&st.doc, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(px(&st.doc, 2, 2), [255, 0, 0, 255]);
+        assert!(st.history.can_undo());
+    }
+
+    #[test]
+    fn t25_commit_floating_for_parked_tab_bakes_into_parked_doc() {
+        let mut st = AppState::new();
+        st.doc = Document::new(4, 4);
+        let first = st.active_tab_id;
+        st.floating = Some(red_float());
+        let second = st.add_tab(Document::new(4, 4), false, false, true);
+        assert_eq!(st.active_tab_id, second);
+        assert!(st.tab_has_floating(first));
+        assert!(!st.tab_has_floating(second));
+        assert_eq!(st.tab_modified(first), Some(false));
+        let rev = st.tab_visual_revision(first);
+
+        assert!(commit_floating_for_tab(&mut st, first));
+        assert!(!st.tab_has_floating(first));
+        assert_eq!(st.tab_modified(first), Some(true));
+        assert_ne!(st.tab_visual_revision(first), rev);
+        let doc = st.tab_doc(first).unwrap();
+        assert_eq!(px(doc, 1, 1), [255, 0, 0, 255]);
+        // The active tab is untouched.
+        assert!(!st.modified);
+        assert_ne!(px(&st.doc, 1, 1), [255, 0, 0, 255]);
     }
 }

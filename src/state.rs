@@ -559,6 +559,18 @@ impl AppState {
         }
     }
 
+    pub fn tab_has_floating(&self, id: u64) -> bool {
+        if id == self.active_tab_id {
+            self.floating.is_some()
+        } else {
+            self.tabs
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.inactive.as_ref())
+                .is_some_and(|d| d.floating.is_some())
+        }
+    }
+
     pub fn tab_display_base_name(&self, id: u64) -> String {
         let Some(slot) = self.tabs.iter().find(|t| t.id == id) else {
             return "Untitled".to_string();
