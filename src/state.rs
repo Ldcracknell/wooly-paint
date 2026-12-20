@@ -5,10 +5,11 @@ use crate::palette::PaletteBook;
 use crate::tools::{BrushStampCache, ToolKind};
 use gtk::cairo::ImageSurface;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_FLOATING_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct FloatingSelection {
@@ -91,9 +92,37 @@ pub struct PendingUndoSnapshot {
     pub tiles: HashMap<(u32, u32), UndoTile>,
 }
 
+/// Per-tab document and viewport state parked while another tab is active.
+pub struct InactiveTabData {
+    pub doc: Document,
+    pub history: History,
+    pub modified: bool,
+    pub zoom: f64,
+    pub pan_x: f64,
+    pub pan_y: f64,
+    pub needs_fit: bool,
+    pub selection: Option<Selection>,
+    pub floating: Option<FloatingSelection>,
+    pub document_visual_revision: u64,
+    pub layers_stack_revision: u64,
+}
+
+/// Metadata and optional parked payload for an open tab.
+/// Invariant: `inactive` is `None` iff `id == AppState::active_tab_id`.
+pub struct TabSlot {
+    pub id: u64,
+    pub untitled_number: u32,
+    pub pristine_initial: bool,
+    pub inactive: Option<InactiveTabData>,
+}
+
 pub struct AppState {
     pub doc: Document,
     pub history: History,
+    pub tabs: Vec<TabSlot>,
+    pub active_tab_id: u64,
+    pub active_tab_needs_fit: bool,
+    pub next_untitled_number: u32,
     pub tool: ToolKind,
     /// Left mouse button / primary drawing color.
     pub fg: [u8; 4],
@@ -198,9 +227,19 @@ impl AppState {
     }
 
     pub fn new() -> Self {
+        let initial_tab_id = NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             doc: Document::new(800, 600),
             history: History::new(),
+            tabs: vec![TabSlot {
+                id: initial_tab_id,
+                untitled_number: 1,
+                pristine_initial: true,
+                inactive: None,
+            }],
+            active_tab_id: initial_tab_id,
+            active_tab_needs_fit: true,
+            next_untitled_number: 2,
             tool: ToolKind::Brush,
             fg: [0, 0, 0, 255],
             bg: [255, 255, 255, 255],
@@ -473,6 +512,481 @@ impl AppState {
         } else {
             false
         }
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn active_tab_index(&self) -> usize {
+        self.tabs
+            .iter()
+            .position(|t| t.id == self.active_tab_id)
+            .unwrap_or(0)
+    }
+
+    pub fn tab_index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    pub fn tab_ids(&self) -> Vec<u64> {
+        self.tabs.iter().map(|t| t.id).collect()
+    }
+
+    pub fn tab_doc(&self, id: u64) -> Option<&Document> {
+        if id == self.active_tab_id {
+            Some(&self.doc)
+        } else {
+            self.tabs
+                .iter()
+                .find(|t| t.id == id)?
+                .inactive
+                .as_ref()
+                .map(|d| &d.doc)
+        }
+    }
+
+    pub fn tab_modified(&self, id: u64) -> Option<bool> {
+        if id == self.active_tab_id {
+            Some(self.modified)
+        } else {
+            self.tabs
+                .iter()
+                .find(|t| t.id == id)?
+                .inactive
+                .as_ref()
+                .map(|d| d.modified)
+        }
+    }
+
+    pub fn tab_display_base_name(&self, id: u64) -> String {
+        let Some(slot) = self.tabs.iter().find(|t| t.id == id) else {
+            return "Untitled".to_string();
+        };
+        let Some(doc) = self.tab_doc(id) else {
+            return "Untitled".to_string();
+        };
+        if let Some(p) = doc.path.as_deref() {
+            let filename = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| p.to_string_lossy().into_owned());
+            let collides = self.tabs.iter().any(|other| {
+                if other.id == id {
+                    return false;
+                }
+                let Some(op) = self.tab_doc(other.id).and_then(|d| d.path.as_deref()) else {
+                    return false;
+                };
+                op != p
+                    && op
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|on| on == filename)
+            });
+            if collides {
+                if let Some(parent) = p
+                    .parent()
+                    .and_then(|dir| dir.file_name())
+                    .and_then(|n| n.to_str())
+                {
+                    let parent_collides = self.tabs.iter().any(|other| {
+                        if other.id == id {
+                            return false;
+                        }
+                        let Some(op) = self.tab_doc(other.id).and_then(|d| d.path.as_deref())
+                        else {
+                            return false;
+                        };
+                        op != p
+                            && op
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|on| on == filename)
+                            && op
+                                .parent()
+                                .and_then(|dir| dir.file_name())
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|op_parent| op_parent == parent)
+                    });
+                    if parent_collides {
+                        return p.to_string_lossy().into_owned();
+                    }
+                    return format!("{parent}/{filename}");
+                }
+            }
+            filename
+        } else if slot.untitled_number <= 1 {
+            "Untitled".to_string()
+        } else {
+            format!("Untitled {}", slot.untitled_number)
+        }
+    }
+
+    pub fn tab_title(&self, id: u64) -> String {
+        let base = self.tab_display_base_name(id);
+        if self.tab_modified(id).unwrap_or(false) {
+            format!("• {base}")
+        } else {
+            base
+        }
+    }
+
+    pub fn tab_tooltip(&self, id: u64) -> String {
+        let Some(doc) = self.tab_doc(id) else {
+            return String::new();
+        };
+        let label = doc
+            .path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.tab_display_base_name(id));
+        format!("{label}  —  {}×{}", doc.width, doc.height)
+    }
+
+    pub fn is_blank_untitled_tab(&self, id: u64) -> bool {
+        if id == self.active_tab_id {
+            self.doc.path.is_none()
+                && self.doc.width == 800
+                && self.doc.height == 600
+                && !self.modified
+                && !self.history.can_undo()
+                && !self.history.can_redo()
+                && self.floating.is_none()
+                && self.doc.layers.len() == 1
+        } else if let Some(d) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.inactive.as_ref())
+        {
+            d.doc.path.is_none()
+                && d.doc.width == 800
+                && d.doc.height == 600
+                && !d.modified
+                && !d.history.can_undo()
+                && !d.history.can_redo()
+                && d.floating.is_none()
+                && d.doc.layers.len() == 1
+        } else {
+            false
+        }
+    }
+
+    pub fn is_pristine_untitled_tab(&self, id: u64) -> bool {
+        let Some(slot) = self.tabs.iter().find(|t| t.id == id) else {
+            return false;
+        };
+        slot.pristine_initial && self.is_blank_untitled_tab(id)
+    }
+
+    pub fn reset_active_tab_to_pristine_untitled(&mut self) {
+        self.replace_active_tab_document(Document::new(800, 600), false, true);
+        if let Some(idx) = self.tab_index(self.active_tab_id) {
+            self.tabs[idx].untitled_number = 1;
+        }
+        if self.tabs.len() == 1 {
+            self.next_untitled_number = 2;
+        }
+    }
+
+    pub fn can_reuse_active_pristine_tab(&self) -> bool {
+        self.tabs.len() == 1 && self.is_pristine_untitled_tab(self.active_tab_id)
+    }
+
+    pub fn find_tab_by_path(&self, path: &Path) -> Option<u64> {
+        let target_canon = std::fs::canonicalize(path).ok();
+        for slot in &self.tabs {
+            let Some(p) = self.tab_doc(slot.id).and_then(|d| d.path.as_deref()) else {
+                continue;
+            };
+            if p == path {
+                return Some(slot.id);
+            }
+            if let Some(ref tc) = target_canon {
+                if std::fs::canonicalize(p).ok().as_ref() == Some(tc) {
+                    return Some(slot.id);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn modified_tab_ids(&self) -> Vec<u64> {
+        self.tabs
+            .iter()
+            .filter(|t| self.tab_modified(t.id) == Some(true))
+            .map(|t| t.id)
+            .collect()
+    }
+
+    pub fn tab_visual_revision(&self, id: u64) -> Option<u64> {
+        if id == self.active_tab_id {
+            Some(self.document_visual_revision)
+        } else {
+            self.tabs
+                .iter()
+                .find(|t| t.id == id)?
+                .inactive
+                .as_ref()
+                .map(|d| d.document_visual_revision)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn any_tab_modified(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| self.tab_modified(t.id) == Some(true))
+    }
+
+    pub fn clear_all_modified(&mut self) {
+        self.modified = false;
+        for slot in &mut self.tabs {
+            if let Some(d) = slot.inactive.as_mut() {
+                d.modified = false;
+            }
+        }
+    }
+
+    pub fn set_tab_saved(&mut self, id: u64, new_path: Option<PathBuf>) -> bool {
+        self.update_tab_after_save(id, new_path, true)
+    }
+
+    pub fn set_tab_path_keep_modified(&mut self, id: u64, new_path: PathBuf) -> bool {
+        self.update_tab_after_save(id, Some(new_path), false)
+    }
+
+    fn update_tab_after_save(
+        &mut self,
+        id: u64,
+        new_path: Option<PathBuf>,
+        mark_clean: bool,
+    ) -> bool {
+        let Some(idx) = self.tab_index(id) else {
+            return false;
+        };
+        let has_new_path = new_path.is_some();
+        if id == self.active_tab_id {
+            if let Some(p) = new_path {
+                self.doc.path = Some(p);
+            }
+            if mark_clean {
+                self.modified = false;
+            }
+        } else if let Some(d) = self.tabs[idx].inactive.as_mut() {
+            if let Some(p) = new_path {
+                d.doc.path = Some(p);
+            }
+            if mark_clean {
+                d.modified = false;
+            }
+        } else {
+            return false;
+        }
+        self.tabs[idx].pristine_initial = false;
+        if has_new_path {
+            self.tabs[idx].untitled_number = 0;
+        }
+        true
+    }
+
+    fn clear_transient_interaction_and_caches(&mut self) {
+        self.undo_snapshot = None;
+        self.last_doc_pos = None;
+        self.drag_start_doc = None;
+        self.shape_drag_preview = None;
+        self.floating_drag = None;
+        self.brush_stroke_in_progress = false;
+        self.stroke_next_dab_distance = 0.0;
+        self.stroke_smooth_prev_doc = None;
+        self.stroke_smooth_started = false;
+        self.stroke_paint_clip = None;
+        self.stroke_dirty_rect = None;
+        self.composite_cache_at_revision = u64::MAX;
+        self.below_cache_revision = u64::MAX;
+        self.below_cache_active_layer = usize::MAX;
+        self.below_cache_doc_wh = (0, 0);
+        self.below_cache_has_content = false;
+        self.floating_surface_cache = None;
+        self.floating_surface_id = None;
+    }
+
+    pub fn switch_to_tab(&mut self, target_id: u64) -> bool {
+        if target_id == self.active_tab_id {
+            return false;
+        }
+        let Some(target_idx) = self.tab_index(target_id) else {
+            return false;
+        };
+        let Some(prev_idx) = self.tab_index(self.active_tab_id) else {
+            return false;
+        };
+        let Some(incoming) = self.tabs[target_idx].inactive.take() else {
+            return false;
+        };
+        let outgoing = InactiveTabData {
+            doc: std::mem::replace(&mut self.doc, incoming.doc),
+            history: std::mem::replace(&mut self.history, incoming.history),
+            modified: std::mem::replace(&mut self.modified, incoming.modified),
+            zoom: std::mem::replace(&mut self.zoom, incoming.zoom),
+            pan_x: std::mem::replace(&mut self.pan_x, incoming.pan_x),
+            pan_y: std::mem::replace(&mut self.pan_y, incoming.pan_y),
+            needs_fit: std::mem::replace(&mut self.active_tab_needs_fit, incoming.needs_fit),
+            selection: std::mem::replace(&mut self.selection, incoming.selection),
+            floating: std::mem::replace(&mut self.floating, incoming.floating),
+            document_visual_revision: std::mem::replace(
+                &mut self.document_visual_revision,
+                incoming.document_visual_revision,
+            ),
+            layers_stack_revision: std::mem::replace(
+                &mut self.layers_stack_revision,
+                incoming.layers_stack_revision,
+            ),
+        };
+        self.tabs[prev_idx].inactive = Some(outgoing);
+        self.active_tab_id = target_id;
+        self.clear_transient_interaction_and_caches();
+        true
+    }
+
+    pub fn add_tab(
+        &mut self,
+        doc: Document,
+        modified: bool,
+        pristine_initial: bool,
+        activate: bool,
+    ) -> u64 {
+        let id = NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed);
+        let untitled_number = if doc.path.is_none() {
+            let any_untitled = self
+                .tabs
+                .iter()
+                .any(|t| self.tab_doc(t.id).is_some_and(|d| d.path.is_none()));
+            if !any_untitled && pristine_initial {
+                self.next_untitled_number = 2;
+                1
+            } else {
+                let n = self.next_untitled_number.max(1);
+                self.next_untitled_number = n.saturating_add(1);
+                n
+            }
+        } else {
+            0
+        };
+        let data = InactiveTabData {
+            doc,
+            history: History::new(),
+            modified,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            needs_fit: true,
+            selection: None,
+            floating: None,
+            document_visual_revision: 0,
+            layers_stack_revision: 0,
+        };
+        self.tabs.push(TabSlot {
+            id,
+            untitled_number,
+            pristine_initial,
+            inactive: Some(data),
+        });
+        if activate {
+            self.switch_to_tab(id);
+        }
+        id
+    }
+
+    pub fn replace_active_tab_document(
+        &mut self,
+        doc: Document,
+        modified: bool,
+        pristine_initial: bool,
+    ) {
+        let has_path = doc.path.is_some();
+        self.clear_transient_interaction_and_caches();
+        self.doc = doc;
+        self.history.clear();
+        self.selection = None;
+        self.floating = None;
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.active_tab_needs_fit = true;
+        self.modified = modified;
+        self.bump_stack_revision();
+        if let Some(idx) = self.tab_index(self.active_tab_id) {
+            self.tabs[idx].pristine_initial = pristine_initial;
+            if has_path {
+                self.tabs[idx].untitled_number = 0;
+            }
+        }
+    }
+
+    pub fn close_tab(&mut self, target_id: u64, preferred_next_id: Option<u64>) -> Option<u64> {
+        if self.tabs.len() <= 1 {
+            return None;
+        }
+        let idx = self.tab_index(target_id)?;
+        if target_id != self.active_tab_id {
+            self.tabs.remove(idx);
+            return Some(self.active_tab_id);
+        }
+        let next_id = preferred_next_id
+            .filter(|&cid| cid != target_id && self.tab_index(cid).is_some())
+            .unwrap_or_else(|| {
+                if idx + 1 < self.tabs.len() {
+                    self.tabs[idx + 1].id
+                } else {
+                    self.tabs[idx - 1].id
+                }
+            });
+        self.switch_to_tab(next_id);
+        if let Some(remove_idx) = self.tab_index(target_id) {
+            self.tabs.remove(remove_idx);
+        }
+        Some(next_id)
+    }
+
+    pub fn reorder_tab(&mut self, id: u64, new_pos: usize) -> bool {
+        let Some(old_pos) = self.tab_index(id) else {
+            return false;
+        };
+        let clamped = new_pos.min(self.tabs.len() - 1);
+        if old_pos == clamped {
+            return false;
+        }
+        let slot = self.tabs.remove(old_pos);
+        self.tabs.insert(clamped, slot);
+        true
+    }
+
+    #[cfg(test)]
+    pub fn assert_tab_invariants(&self) {
+        assert!(!self.tabs.is_empty(), "tabs must never be empty");
+        let mut seen = std::collections::HashSet::new();
+        let mut active_count = 0usize;
+        for slot in &self.tabs {
+            assert!(seen.insert(slot.id), "duplicate tab id {}", slot.id);
+            if slot.id == self.active_tab_id {
+                active_count += 1;
+                assert!(
+                    slot.inactive.is_none(),
+                    "active tab {} must not have inactive payload",
+                    slot.id
+                );
+            } else {
+                assert!(
+                    slot.inactive.is_some(),
+                    "inactive tab {} must have inactive payload",
+                    slot.id
+                );
+            }
+        }
+        assert_eq!(active_count, 1, "expected exactly one active tab slot");
     }
 
     pub fn normalize_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> (i32, i32, i32, i32) {
@@ -777,5 +1291,407 @@ mod tests {
 
         layer.pixels[src_idx] = 99;
         assert!(layer_rect_differs(layer, rect, &copied));
+    }
+
+    #[test]
+    fn t25_initial_tab_invariants_and_pristine_state() {
+        let state = AppState::new();
+        state.assert_tab_invariants();
+        assert_eq!(state.tab_count(), 1);
+        assert_eq!(state.active_tab_index(), 0);
+        let id = state.active_tab_id;
+        assert_eq!(state.tab_index(id), Some(0));
+        assert_eq!(state.tab_ids(), vec![id]);
+        assert_eq!(state.tab_title(id), "Untitled");
+        assert_eq!(state.tab_display_base_name(id), "Untitled");
+        assert_eq!(state.tab_tooltip(id), "Untitled  —  800×600");
+        assert_eq!(state.tab_modified(id), Some(false));
+        assert!(state.is_pristine_untitled_tab(id));
+        assert!(state.can_reuse_active_pristine_tab());
+        assert!(!state.any_tab_modified());
+        assert!(state.modified_tab_ids().is_empty());
+    }
+
+    #[test]
+    fn t25_switch_tabs_preserves_per_tab_state_and_clears_caches() {
+        let mut state = AppState::new();
+        let tab1 = state.active_tab_id;
+        state.doc = Document::new(32, 32);
+        state.doc.add_layer();
+        state.doc.layers[1].pixels[0..4].copy_from_slice(&[10, 20, 30, 255]);
+        state.begin_full_undo();
+        state.doc.layers[1].pixels[0..4].copy_from_slice(&[40, 50, 60, 255]);
+        assert!(state.commit_stroke_undo());
+        state.zoom = 2.5;
+        state.pan_x = 120.0;
+        state.pan_y = -45.0;
+        state.selection = Some(Selection::Rect(1, 2, 10, 12));
+        let f1 = FloatingSelection::new_pasted(4, 4, vec![7u8; 64], 3.0, 4.0);
+        let f1_id = f1.id;
+        state.floating = Some(f1);
+
+        // Populate transient interaction & cache fields before switching.
+        state.brush_stroke_in_progress = true;
+        state.stroke_next_dab_distance = 3.5;
+        state.stroke_smooth_prev_doc = Some((1.0, 2.0));
+        state.stroke_smooth_started = true;
+        state.stroke_paint_clip = Some(Selection::Rect(0, 0, 5, 5));
+        state.stroke_dirty_rect = Some((0, 0, 8, 8));
+        state.last_doc_pos = Some((5.0, 6.0));
+        state.drag_start_doc = Some((1.0, 1.0));
+        state.shape_drag_preview = Some((ToolKind::Line, 0.0, 0.0, 9.0, 9.0));
+        state.floating_drag = Some(FloatingDrag::Move {
+            grab_off_x: 1.0,
+            grab_off_y: 2.0,
+        });
+        state.composite_cache_at_revision = state.document_visual_revision;
+        state.below_cache_revision = state.layers_stack_revision;
+        state.below_cache_active_layer = 1;
+        state.below_cache_doc_wh = (32, 32);
+        state.below_cache_has_content = true;
+        state.floating_surface_id = Some(f1_id);
+
+        let mut doc2 = Document::new(64, 48);
+        doc2.layers[0].pixels[0..4].copy_from_slice(&[99, 88, 77, 255]);
+        let tab2 = state.add_tab(doc2, false, false, true);
+        state.assert_tab_invariants();
+        assert_eq!(state.active_tab_id, tab2);
+        assert_eq!(state.doc.width, 64);
+        assert_eq!(state.doc.height, 48);
+        assert!(!state.modified);
+        assert!(!state.history.can_undo());
+        assert!(state.selection.is_none());
+        assert!(state.floating.is_none());
+        assert!(state.active_tab_needs_fit);
+
+        // Transient interaction and caches cleared on switch.
+        assert!(!state.brush_stroke_in_progress);
+        assert_eq!(state.stroke_next_dab_distance, 0.0);
+        assert!(state.stroke_smooth_prev_doc.is_none());
+        assert!(!state.stroke_smooth_started);
+        assert!(state.stroke_paint_clip.is_none());
+        assert!(state.stroke_dirty_rect.is_none());
+        assert!(state.last_doc_pos.is_none());
+        assert!(state.drag_start_doc.is_none());
+        assert!(state.shape_drag_preview.is_none());
+        assert!(state.floating_drag.is_none());
+        assert_eq!(state.composite_cache_at_revision, u64::MAX);
+        assert_eq!(state.below_cache_revision, u64::MAX);
+        assert_eq!(state.below_cache_active_layer, usize::MAX);
+        assert_eq!(state.below_cache_doc_wh, (0, 0));
+        assert!(!state.below_cache_has_content);
+        assert!(state.floating_surface_id.is_none());
+
+        // Edit tab2 and verify history is isolated from tab1.
+        state.begin_full_undo();
+        state.doc.layers[0].pixels[0] = 200;
+        assert!(state.commit_stroke_undo());
+        assert!(state.undo());
+        assert_eq!(state.doc.layers[0].pixels[0], 99);
+        assert!(state.redo());
+        assert_eq!(state.doc.layers[0].pixels[0], 200);
+
+        // Switch back to tab1 and verify everything survived intact.
+        assert!(!state.switch_to_tab(tab2));
+        assert!(!state.switch_to_tab(999_999));
+        assert!(state.switch_to_tab(tab1));
+        state.assert_tab_invariants();
+        assert_eq!(state.doc.width, 32);
+        assert_eq!(state.doc.layers.len(), 2);
+        assert_eq!(&state.doc.layers[1].pixels[0..4], &[40, 50, 60, 255]);
+        assert!(state.modified);
+        assert_eq!(state.zoom, 2.5);
+        assert_eq!(state.pan_x, 120.0);
+        assert_eq!(state.pan_y, -45.0);
+        assert!(matches!(state.selection, Some(Selection::Rect(1, 2, 10, 12))));
+        assert_eq!(state.floating.as_ref().map(|f| f.id), Some(f1_id));
+        assert!(state.undo());
+        assert_eq!(&state.doc.layers[1].pixels[0..4], &[10, 20, 30, 255]);
+        assert!(state.redo());
+        assert_eq!(&state.doc.layers[1].pixels[0..4], &[40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn t25_pristine_reuse_and_replace_active_document() {
+        // Modified
+        let mut s = AppState::new();
+        s.modified = true;
+        assert!(!s.can_reuse_active_pristine_tab());
+
+        // Added layer
+        let mut s = AppState::new();
+        s.doc.add_layer();
+        assert!(!s.can_reuse_active_pristine_tab());
+
+        // Has undo
+        let mut s = AppState::new();
+        s.begin_full_undo();
+        s.doc.layers[0].pixels[0] = 1;
+        assert!(s.commit_stroke_undo());
+        s.modified = false;
+        assert!(!s.can_reuse_active_pristine_tab());
+
+        // Floating selection
+        let mut s = AppState::new();
+        s.floating = Some(FloatingSelection::new_pasted(2, 2, vec![0u8; 16], 0.0, 0.0));
+        assert!(!s.can_reuse_active_pristine_tab());
+
+        // Multiple tabs
+        let mut s = AppState::new();
+        s.add_tab(Document::new(16, 16), false, false, false);
+        assert!(!s.can_reuse_active_pristine_tab());
+
+        // Replace active pristine tab clears pristine_initial and untitled_number
+        let mut s = AppState::new();
+        let mut loaded = Document::new(128, 96);
+        loaded.path = Some(PathBuf::from("/tmp/art.png"));
+        s.zoom = 3.0;
+        s.active_tab_needs_fit = false;
+        s.replace_active_tab_document(loaded, false, false);
+        s.assert_tab_invariants();
+        assert!(!s.can_reuse_active_pristine_tab());
+        assert!(!s.is_pristine_untitled_tab(s.active_tab_id));
+        assert!(s.active_tab_needs_fit);
+        assert_eq!(s.zoom, 1.0);
+        assert_eq!(s.tab_display_base_name(s.active_tab_id), "art.png");
+    }
+
+    #[test]
+    fn t25_find_tab_by_path_exact_and_canonical() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t25_paths_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let sub = temp_dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let p1 = sub.join("a.png");
+        let p2 = sub.join("b.png");
+        std::fs::write(&p1, b"a").unwrap();
+        std::fs::write(&p2, b"b").unwrap();
+
+        let mut state = AppState::new();
+        let mut d1 = Document::new(8, 8);
+        d1.path = Some(p1.clone());
+        state.replace_active_tab_document(d1, false, false);
+        let tab1 = state.active_tab_id;
+
+        let mut d2 = Document::new(8, 8);
+        d2.path = Some(p2.clone());
+        let tab2 = state.add_tab(d2, false, false, false);
+
+        assert_eq!(state.find_tab_by_path(&p1), Some(tab1));
+        assert_eq!(state.find_tab_by_path(&p2), Some(tab2));
+        let dotdot_p1 = sub.join("..").join("sub").join("a.png");
+        let dotdot_p2 = sub.join("..").join("sub").join("b.png");
+        assert_eq!(state.find_tab_by_path(&dotdot_p1), Some(tab1));
+        assert_eq!(state.find_tab_by_path(&dotdot_p2), Some(tab2));
+        assert_eq!(state.find_tab_by_path(&sub.join("missing.png")), None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t25_tab_titles_untitled_numbering_and_collision_disambiguation() {
+        let mut state = AppState::new();
+        let u1 = state.active_tab_id;
+        let u2 = state.add_tab(Document::new(10, 10), false, false, false);
+        let u3 = state.add_tab(Document::new(10, 10), true, false, false);
+        assert_eq!(state.tab_display_base_name(u1), "Untitled");
+        assert_eq!(state.tab_display_base_name(u2), "Untitled 2");
+        assert_eq!(state.tab_display_base_name(u3), "Untitled 3");
+        assert_eq!(state.tab_title(u3), "• Untitled 3");
+        assert_eq!(state.tab_tooltip(u2), "Untitled 2  —  10×10");
+
+        let mut d_a = Document::new(20, 30);
+        d_a.path = Some(PathBuf::from("/work/dir_a/icon.png"));
+        let id_a = state.add_tab(d_a, false, false, false);
+        assert_eq!(state.tab_display_base_name(id_a), "icon.png");
+
+        let mut d_b = Document::new(40, 50);
+        d_b.path = Some(PathBuf::from("/work/dir_b/icon.png"));
+        let id_b = state.add_tab(d_b, true, false, false);
+        assert_eq!(state.tab_display_base_name(id_a), "dir_a/icon.png");
+        assert_eq!(state.tab_display_base_name(id_b), "dir_b/icon.png");
+        assert_eq!(state.tab_title(id_b), "• dir_b/icon.png");
+        assert_eq!(state.tab_tooltip(id_a), "/work/dir_a/icon.png  —  20×30");
+
+        // Closing one colliding tab restores the plain basename.
+        assert!(state.close_tab(id_b, None).is_some());
+        assert_eq!(state.tab_display_base_name(id_a), "icon.png");
+
+        // Shared parent directory name falls back to full path.
+        let mut d_p1 = Document::new(10, 10);
+        d_p1.path = Some(PathBuf::from("/root_a/sub/sprite.png"));
+        let id_p1 = state.add_tab(d_p1, false, false, false);
+        let mut d_p2 = Document::new(10, 10);
+        d_p2.path = Some(PathBuf::from("/root_b/sub/sprite.png"));
+        let id_p2 = state.add_tab(d_p2, false, false, false);
+        assert_eq!(state.tab_display_base_name(id_p1), "/root_a/sub/sprite.png");
+        assert_eq!(state.tab_display_base_name(id_p2), "/root_b/sub/sprite.png");
+    }
+
+    #[test]
+    fn t25_set_tab_saved_active_inactive_and_missing() {
+        let mut state = AppState::new();
+        let tab1 = state.active_tab_id;
+        state.modified = true;
+        let tab2 = state.add_tab(Document::new(16, 16), true, false, true);
+        state.assert_tab_invariants();
+
+        // Save inactive tab1 while tab2 is active.
+        assert!(state.set_tab_saved(tab1, Some(PathBuf::from("/tmp/saved1.png"))));
+        assert_eq!(state.tab_modified(tab1), Some(false));
+        assert_eq!(state.tab_display_base_name(tab1), "saved1.png");
+        assert!(!state.is_pristine_untitled_tab(tab1));
+        assert_eq!(state.tab_modified(tab2), Some(true));
+
+        // Save active tab2.
+        assert!(state.set_tab_saved(tab2, Some(PathBuf::from("/tmp/saved2.ora"))));
+        assert!(!state.modified);
+        assert_eq!(state.tab_display_base_name(tab2), "saved2.ora");
+        assert!(!state.any_tab_modified());
+
+        // Concurrent-edit path update preserves modified=true.
+        state.modified = true;
+        assert!(state.set_tab_path_keep_modified(tab2, PathBuf::from("/tmp/saved2_v2.ora")));
+        assert!(state.modified);
+        assert_eq!(state.tab_display_base_name(tab2), "saved2_v2.ora");
+
+        // Closed / nonexistent id returns false.
+        assert!(!state.set_tab_saved(999_999, None));
+    }
+
+    #[test]
+    fn t25_modified_queries_and_clear_all_modified() {
+        let mut state = AppState::new();
+        let t1 = state.active_tab_id;
+        state.modified = true;
+        let t2 = state.add_tab(Document::new(8, 8), false, false, false);
+        let t3 = state.add_tab(Document::new(8, 8), true, false, false);
+
+        assert!(state.any_tab_modified());
+        assert_eq!(state.modified_tab_ids(), vec![t1, t3]);
+        assert!(state.reorder_tab(t3, 0));
+        assert_eq!(state.modified_tab_ids(), vec![t3, t1]);
+        assert_eq!(state.tab_ids(), vec![t3, t1, t2]);
+
+        state.clear_all_modified();
+        assert!(!state.any_tab_modified());
+        assert!(state.modified_tab_ids().is_empty());
+        state.assert_tab_invariants();
+    }
+
+    #[test]
+    fn t25_close_tab_variants_and_last_tab_replacement() {
+        let mut state = AppState::new();
+        let t1 = state.active_tab_id;
+        assert_eq!(state.close_tab(t1, None), None);
+
+        let t2 = state.add_tab(Document::new(16, 16), false, false, false);
+        let t3 = state.add_tab(Document::new(24, 24), false, false, false);
+
+        // Close inactive tab keeps active tab unchanged.
+        assert_eq!(state.close_tab(t3, None), Some(t1));
+        assert_eq!(state.tab_ids(), vec![t1, t2]);
+        state.assert_tab_invariants();
+
+        // Close active tab with preferred_next_id.
+        let t4 = state.add_tab(Document::new(32, 32), false, false, false);
+        assert_eq!(state.close_tab(t1, Some(t4)), Some(t4));
+        assert_eq!(state.active_tab_id, t4);
+        assert_eq!(state.tab_ids(), vec![t2, t4]);
+        state.assert_tab_invariants();
+
+        // Close active tab without preferred_next_id falls back to neighbor.
+        assert_eq!(state.close_tab(t4, None), Some(t2));
+        assert_eq!(state.active_tab_id, t2);
+        assert_eq!(state.tab_ids(), vec![t2]);
+        state.assert_tab_invariants();
+
+        // Last-tab replacement workflow: add fresh pristine tab, then close old tab.
+        let fresh = state.add_tab(Document::new(800, 600), false, true, true);
+        assert_eq!(state.close_tab(t2, Some(fresh)), Some(fresh));
+        assert_eq!(state.tab_ids(), vec![fresh]);
+        assert!(state.is_pristine_untitled_tab(fresh));
+        state.assert_tab_invariants();
+    }
+
+    #[test]
+    fn t25_reorder_tab_bounds_and_active_identity() {
+        let mut state = AppState::new();
+        let t1 = state.active_tab_id;
+        let t2 = state.add_tab(Document::new(8, 8), false, false, false);
+        let t3 = state.add_tab(Document::new(8, 8), false, false, false);
+
+        assert!(!state.reorder_tab(999_999, 0));
+        assert!(!state.reorder_tab(t1, 0));
+        assert!(state.reorder_tab(t1, 99)); // clamped to end
+        assert_eq!(state.tab_ids(), vec![t2, t3, t1]);
+        assert_eq!(state.active_tab_id, t1);
+        assert_eq!(state.active_tab_index(), 2);
+        state.assert_tab_invariants();
+    }
+
+    #[test]
+    fn t25_blank_untitled_and_reset_sole_tab() {
+        let mut state = AppState::new();
+        let tab1 = state.active_tab_id;
+        // Untouched 800×600 tab 2 is blank even though pristine_initial is false.
+        let tab2 = state.add_tab(Document::new(800, 600), false, false, true);
+        assert!(!state.is_pristine_untitled_tab(tab2));
+        assert!(state.is_blank_untitled_tab(tab2));
+        assert!(state.is_blank_untitled_tab(tab1));
+
+        // Custom-sized, named, modified, multi-layer, or undo-bearing tabs are not blank.
+        let tab_custom = state.add_tab(Document::new(64, 64), false, false, false);
+        assert!(!state.is_blank_untitled_tab(tab_custom));
+
+        let mut named = Document::new(800, 600);
+        named.path = Some(PathBuf::from("/tmp/named.png"));
+        let tab_named = state.add_tab(named, false, false, false);
+        assert!(!state.is_blank_untitled_tab(tab_named));
+
+        let tab_mod = state.add_tab(Document::new(800, 600), true, false, false);
+        assert!(!state.is_blank_untitled_tab(tab_mod));
+
+        let mut multi = Document::new(800, 600);
+        multi.add_layer();
+        let tab_multi = state.add_tab(multi, false, false, false);
+        assert!(!state.is_blank_untitled_tab(tab_multi));
+
+        let mut undo_state = AppState::new();
+        undo_state.begin_full_undo();
+        undo_state.doc.layers[0].pixels[0] = 1;
+        assert!(undo_state.commit_stroke_undo());
+        undo_state.modified = false;
+        assert!(!undo_state.is_blank_untitled_tab(undo_state.active_tab_id));
+
+        // Reset sole named/modified tab in-place to pristine Untitled.
+        let mut sole = AppState::new();
+        let sole_id = sole.active_tab_id;
+        let mut dirty = Document::new(120, 90);
+        dirty.path = Some(PathBuf::from("/tmp/dirty.png"));
+        dirty.add_layer();
+        sole.replace_active_tab_document(dirty, true, false);
+        sole.selection = Some(Selection::Rect(0, 0, 10, 10));
+        sole.floating = Some(FloatingSelection::new_pasted(2, 2, vec![1u8; 16], 0.0, 0.0));
+        sole.next_untitled_number = 5;
+
+        sole.reset_active_tab_to_pristine_untitled();
+        sole.assert_tab_invariants();
+        assert_eq!(sole.active_tab_id, sole_id);
+        assert_eq!(sole.tab_count(), 1);
+        assert_eq!(sole.tab_display_base_name(sole_id), "Untitled");
+        assert_eq!(sole.doc.width, 800);
+        assert_eq!(sole.doc.height, 600);
+        assert!(sole.doc.path.is_none());
+        assert!(!sole.modified);
+        assert!(!sole.history.can_undo());
+        assert!(!sole.history.can_redo());
+        assert!(sole.selection.is_none());
+        assert!(sole.floating.is_none());
+        assert_eq!(sole.doc.layers.len(), 1);
+        assert!(sole.is_pristine_untitled_tab(sole_id));
+        assert!(sole.is_blank_untitled_tab(sole_id));
+        assert_eq!(sole.next_untitled_number, 2);
     }
 }

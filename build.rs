@@ -271,6 +271,7 @@ fn main() {
         ("recent", "history.svg"),
         ("save", "save.svg"),
         ("save_as", "file-up.svg"),
+        ("close", "x.svg"),
         ("canvas", "image.svg"),
         ("resize", "maximize-2.svg"),
         ("flip_x", "flip-horizontal-2.svg"),

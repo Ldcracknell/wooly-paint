@@ -41,6 +41,7 @@ fn menu_icon_png(alias: &str, ui_dark: bool) -> (&'static str, &'static [u8]) {
         "recent",
         "save",
         "save_as",
+        "close",
         "canvas",
         "resize",
         "flip_x",

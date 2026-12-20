@@ -36,7 +36,7 @@ use gtk::prelude::WidgetExtManual;
 use libadwaita::prelude::*;
 use libadwaita::{Application, ColorScheme};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,7 +44,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 type SharedState = Rc<RefCell<AppState>>;
 type CanvasCell = Rc<RefCell<Option<gtk::DrawingArea>>>;
 type LayersCell = Rc<RefCell<Option<gtk::ListBox>>>;
-type WindowTitleCell = Rc<RefCell<Option<libadwaita::WindowTitle>>>;
+type CloseDoneCallback = Rc<dyn Fn(bool)>;
+
+#[derive(Clone)]
+struct TabChrome {
+    window_title: libadwaita::WindowTitle,
+    tab_view: libadwaita::TabView,
+    pages: Rc<RefCell<HashMap<u64, libadwaita::TabPage>>>,
+    suppress_select_sync: Rc<Cell<bool>>,
+    pending_close_tabs: Rc<RefCell<HashSet<u64>>>,
+    close_page_completions: Rc<RefCell<HashMap<u64, CloseDoneCallback>>>,
+    context_menu_page: Rc<RefCell<Option<libadwaita::TabPage>>>,
+    cancel_canvas_input: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    layers_refreshing: Rc<Cell<bool>>,
+}
+
+type WindowTitleCell = Rc<RefCell<Option<TabChrome>>>;
 type PickerUiRefresh = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 fn picker_refresh_call(pr: &PickerUiRefresh) {
@@ -87,23 +102,522 @@ fn spawn_background_task<T: Send + 'static>(
     });
 }
 
+/// Place `new_tab_btn` inside a `GtkOverlay` over `tab_bar`, positioned directly after the
+/// rightmost visible `tabboxchild` on every layout/animation frame. This tracks tab closes
+/// smoothly even while `AdwTabBox` keeps `resize-frozen` end-padding until pointer leave.
+fn wrap_tab_bar_with_new_tab_button(
+    tab_bar: &libadwaita::TabBar,
+    new_tab_btn: &gtk::Button,
+) -> gtk::Widget {
+    fn find_unpinned_tab_strip(widget: &gtk::Widget) -> Option<(gtk::ScrolledWindow, gtk::Widget)> {
+        if let Ok(sw) = widget.clone().downcast::<gtk::ScrolledWindow>() {
+            if !sw.has_css_class("pinned") {
+                let tabbox = sw.child()?;
+                return Some((sw, tabbox));
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if let Some(found) = find_unpinned_tab_strip(&c) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    let Some((sw, tabbox)) = find_unpinned_tab_strip(tab_bar.upcast_ref()) else {
+        tab_bar.set_end_action_widget(Some(new_tab_btn));
+        return tab_bar.clone().upcast();
+    };
+
+    sw.set_margin_end(40);
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(tab_bar));
+    overlay.add_overlay(new_tab_btn);
+
+    let btn_c = new_tab_btn.clone();
+    overlay.connect_get_child_position(move |ov, widget| {
+        if widget != btn_c.upcast_ref::<gtk::Widget>() {
+            return None;
+        }
+        let ov_w = ov.width();
+        let ov_h = ov.height();
+        if ov_w <= 0 || ov_h <= 0 {
+            return None;
+        }
+        let (_, nat_w, _, _) = widget.measure(gtk::Orientation::Horizontal, -1);
+        let (_, nat_h, _, _) = widget.measure(gtk::Orientation::Vertical, -1);
+        let btn_w = nat_w.max(30).min(ov_w);
+        let btn_h = nat_h.max(30).min(ov_h);
+        let sw_right = sw
+            .compute_bounds(ov)
+            .map(|r| r.x() + r.width())
+            .unwrap_or((ov_w - btn_w) as f32);
+
+        let mut max_right = 0.0f32;
+        let mut child = tabbox.first_child();
+        while let Some(c) = child {
+            if c.css_name() == "tabboxchild" && c.is_visible() {
+                if let Some(r) = c.compute_bounds(ov) {
+                    if r.width() > 0.5 {
+                        max_right = max_right.max(r.x() + r.width());
+                    }
+                }
+            }
+            child = c.next_sibling();
+        }
+
+        let max_x = (ov_w - btn_w - 3).max(0);
+        let x = (max_right.min(sw_right).round() as i32 + 3).clamp(0, max_x);
+        let y = ((ov_h - btn_h) / 2).max(0);
+        Some(gdk::Rectangle::new(x, y, btn_w, btn_h))
+    });
+
+    overlay.upcast()
+}
+
+fn find_tab_id_for_page(
+    pages: &HashMap<u64, libadwaita::TabPage>,
+    target: &libadwaita::TabPage,
+) -> Option<u64> {
+    pages
+        .iter()
+        .find(|(_, page)| *page == target)
+        .map(|(&id, _)| id)
+}
+
+fn cancel_active_canvas_input(title_cell: &WindowTitleCell) {
+    let cb = title_cell
+        .borrow()
+        .as_ref()
+        .and_then(|c| c.cancel_canvas_input.borrow().clone());
+    if let Some(f) = cb {
+        f();
+    }
+}
+
 fn sync_window_title(state: &SharedState, title_cell: &WindowTitleCell) {
-    let Some(ref wt) = *title_cell.borrow() else {
+    let Some(chrome) = title_cell.borrow().clone() else {
         return;
     };
-    let st = state.borrow();
-    let name = st
-        .doc
-        .path
+    let (subtitle, active_title, active_tooltip, active_page) = {
+        let st = state.borrow();
+        let id = st.active_tab_id;
+        let name = st.tab_display_base_name(id);
+        let dot = if st.modified { " •" } else { "" };
+        let subtitle = format!("{name}{dot}  —  {}×{}", st.doc.width, st.doc.height);
+        let title = st.tab_title(id);
+        let tooltip = st.tab_tooltip(id);
+        let page = chrome.pages.borrow().get(&id).cloned();
+        (subtitle, title, tooltip, page)
+    };
+    chrome.window_title.set_subtitle(&subtitle);
+    if let Some(page) = active_page {
+        page.set_title(&active_title);
+        page.set_tooltip(&active_tooltip);
+    }
+}
+
+fn sync_all_tab_chrome(state: &SharedState, title_cell: &WindowTitleCell) {
+    let Some(chrome) = title_cell.borrow().clone() else {
+        return;
+    };
+    let (subtitle, updates) = {
+        let st = state.borrow();
+        let id = st.active_tab_id;
+        let name = st.tab_display_base_name(id);
+        let dot = if st.modified { " •" } else { "" };
+        let subtitle = format!("{name}{dot}  —  {}×{}", st.doc.width, st.doc.height);
+        let pages = chrome.pages.borrow();
+        let updates: Vec<(libadwaita::TabPage, String, String)> = pages
+            .iter()
+            .map(|(&tab_id, page)| (page.clone(), st.tab_title(tab_id), st.tab_tooltip(tab_id)))
+            .collect();
+        (subtitle, updates)
+    };
+    chrome.window_title.set_subtitle(&subtitle);
+    for (page, title, tooltip) in updates {
+        page.set_title(&title);
+        page.set_tooltip(&tooltip);
+    }
+}
+
+fn select_tab_by_id(
+    target_id: u64,
+    state: &SharedState,
+    layers_cell: &LayersCell,
+    canvas_cell: &CanvasCell,
+    title_cell: &WindowTitleCell,
+) {
+    let Some(chrome) = title_cell.borrow().clone() else {
+        return;
+    };
+    let (already_active, target_exists, page) = {
+        let st = state.borrow();
+        let page = chrome.pages.borrow().get(&target_id).cloned();
+        (
+            st.active_tab_id == target_id,
+            st.tab_index(target_id).is_some(),
+            page,
+        )
+    };
+    if !target_exists {
+        return;
+    }
+    if !already_active {
+        cancel_active_canvas_input(title_cell);
+        state.borrow_mut().switch_to_tab(target_id);
+    }
+    if let Some(page) = page {
+        if chrome.tab_view.selected_page().as_ref() != Some(&page) {
+            let prev = chrome.suppress_select_sync.replace(true);
+            chrome.tab_view.set_selected_page(&page);
+            chrome.suppress_select_sync.set(prev);
+        }
+    }
+    if state.borrow().active_tab_needs_fit {
+        zoom_to_fit(state, canvas_cell);
+    }
+    sync_all_tab_chrome(state, title_cell);
+    refresh_layers_list(state, layers_cell, canvas_cell, title_cell);
+    queue_canvas(canvas_cell);
+}
+
+fn select_relative_tab(
+    delta: isize,
+    state: &SharedState,
+    layers_cell: &LayersCell,
+    canvas_cell: &CanvasCell,
+    title_cell: &WindowTitleCell,
+) {
+    let target_id = {
+        let st = state.borrow();
+        let count = st.tab_count();
+        if count <= 1 {
+            return;
+        }
+        let cur = st.active_tab_index() as isize;
+        let next = (cur + delta).rem_euclid(count as isize) as usize;
+        st.tabs[next].id
+    };
+    select_tab_by_id(target_id, state, layers_cell, canvas_cell, title_cell);
+}
+
+fn select_tab_by_index(
+    index: usize,
+    state: &SharedState,
+    layers_cell: &LayersCell,
+    canvas_cell: &CanvasCell,
+    title_cell: &WindowTitleCell,
+) {
+    let target_id = state.borrow().tabs.get(index).map(|t| t.id);
+    if let Some(id) = target_id {
+        select_tab_by_id(id, state, layers_cell, canvas_cell, title_cell);
+    }
+}
+
+fn create_tab_ui(
+    doc: Document,
+    modified: bool,
+    pristine_initial: bool,
+    activate: bool,
+    state: &SharedState,
+    layers_cell: &LayersCell,
+    canvas_cell: &CanvasCell,
+    title_cell: &WindowTitleCell,
+) -> u64 {
+    if activate {
+        cancel_active_canvas_input(title_cell);
+    }
+    let new_id = state
+        .borrow_mut()
+        .add_tab(doc, modified, pristine_initial, activate);
+    if let Some(chrome) = title_cell.borrow().clone() {
+        let placeholder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        placeholder.set_hexpand(false);
+        placeholder.set_vexpand(false);
+        let prev = chrome.suppress_select_sync.replace(true);
+        let page = chrome.tab_view.append(&placeholder);
+        chrome.pages.borrow_mut().insert(new_id, page.clone());
+        if activate {
+            chrome.tab_view.set_selected_page(&page);
+        }
+        chrome.suppress_select_sync.set(prev);
+    }
+    if activate {
+        zoom_to_fit(state, canvas_cell);
+        refresh_layers_list(state, layers_cell, canvas_cell, title_cell);
+        queue_canvas(canvas_cell);
+    }
+    sync_all_tab_chrome(state, title_cell);
+    new_id
+}
+
+fn finalize_close_tab(
+    tab_id: u64,
+    page: &libadwaita::TabPage,
+    state: &SharedState,
+    layers_cell: &LayersCell,
+    canvas_cell: &CanvasCell,
+    title_cell: &WindowTitleCell,
+) {
+    let Some(chrome) = title_cell.borrow().clone() else {
+        return;
+    };
+    let is_last = state.borrow().tab_count() <= 1;
+    if is_last {
+        cancel_active_canvas_input(title_cell);
+        state.borrow_mut().reset_active_tab_to_pristine_untitled();
+        {
+            let mut ctx = chrome.context_menu_page.borrow_mut();
+            if ctx.as_ref() == Some(page) {
+                *ctx = None;
+            }
+        }
+        let prev = chrome.suppress_select_sync.replace(true);
+        chrome.tab_view.close_page_finish(page, false);
+        chrome.suppress_select_sync.set(prev);
+        zoom_to_fit(state, canvas_cell);
+        refresh_layers_list(state, layers_cell, canvas_cell, title_cell);
+        sync_all_tab_chrome(state, title_cell);
+        queue_canvas(canvas_cell);
+        return;
+    }
+
+    let was_active = state.borrow().active_tab_id == tab_id;
+    if was_active {
+        cancel_active_canvas_input(title_cell);
+    }
+    {
+        let mut ctx = chrome.context_menu_page.borrow_mut();
+        if ctx.as_ref() == Some(page) {
+            *ctx = None;
+        }
+    }
+    let adw_selected_id = {
+        let prev = chrome.suppress_select_sync.replace(true);
+        chrome.tab_view.close_page_finish(page, true);
+        let selected = chrome
+            .tab_view
+            .selected_page()
+            .and_then(|p| find_tab_id_for_page(&chrome.pages.borrow(), &p));
+        chrome.suppress_select_sync.set(prev);
+        selected
+    };
+    chrome.pages.borrow_mut().remove(&tab_id);
+    let next_id = state.borrow_mut().close_tab(tab_id, adw_selected_id);
+    if let Some(next_id) = next_id {
+        let next_page = chrome.pages.borrow().get(&next_id).cloned();
+        if let Some(next_page) = next_page {
+            if chrome.tab_view.selected_page().as_ref() != Some(&next_page) {
+                let prev = chrome.suppress_select_sync.replace(true);
+                chrome.tab_view.set_selected_page(&next_page);
+                chrome.suppress_select_sync.set(prev);
+            }
+        }
+    }
+    if was_active {
+        if state.borrow().active_tab_needs_fit {
+            zoom_to_fit(state, canvas_cell);
+        }
+        refresh_layers_list(state, layers_cell, canvas_cell, title_cell);
+        queue_canvas(canvas_cell);
+    }
+    sync_all_tab_chrome(state, title_cell);
+}
+
+fn request_close_tab_page(
+    window: &libadwaita::ApplicationWindow,
+    page: &libadwaita::TabPage,
+    state: &SharedState,
+    layers_cell: &LayersCell,
+    canvas_cell: &CanvasCell,
+    title_cell: &WindowTitleCell,
+    on_done: Option<CloseDoneCallback>,
+) {
+    let Some(chrome) = title_cell.borrow().clone() else {
+        if let Some(cb) = on_done {
+            cb(false);
+        }
+        return;
+    };
+    let tab_id = find_tab_id_for_page(&chrome.pages.borrow(), page);
+    let Some(tab_id) = tab_id else {
+        let prev = chrome.suppress_select_sync.replace(true);
+        chrome.tab_view.close_page_finish(page, false);
+        chrome.suppress_select_sync.set(prev);
+        if let Some(cb) = on_done {
+            cb(false);
+        }
+        return;
+    };
+    let (single_blank, is_modified, display_name) = {
+        let st = state.borrow();
+        let single_blank = st.tab_count() == 1 && st.is_blank_untitled_tab(tab_id);
+        let modified = st.tab_modified(tab_id).unwrap_or(false);
+        let name = st.tab_display_base_name(tab_id);
+        (single_blank, modified, name)
+    };
+    if single_blank {
+        let prev = chrome.suppress_select_sync.replace(true);
+        chrome.tab_view.close_page_finish(page, false);
+        chrome.suppress_select_sync.set(prev);
+        if let Some(cb) = on_done {
+            cb(false);
+        }
+        return;
+    }
+    if !is_modified {
+        finalize_close_tab(tab_id, page, state, layers_cell, canvas_cell, title_cell);
+        if let Some(cb) = on_done {
+            cb(true);
+        }
+        return;
+    }
+    if !chrome.pending_close_tabs.borrow_mut().insert(tab_id) {
+        return;
+    }
+    select_tab_by_id(tab_id, state, layers_cell, canvas_cell, title_cell);
+    let dlg = libadwaita::AlertDialog::new(
+        Some(&format!("Save changes to \"{display_name}\" before closing?")),
+        Some("If you don't save, your changes will be lost."),
+    );
+    dlg.add_responses(&[
+        ("cancel", "Cancel"),
+        ("discard", "Close without saving"),
+        ("save", "Save and close"),
+    ]);
+    dlg.set_close_response("cancel");
+    dlg.set_default_response(Some("cancel"));
+    dlg.set_response_appearance("discard", libadwaita::ResponseAppearance::Destructive);
+    dlg.set_response_appearance("save", libadwaita::ResponseAppearance::Suggested);
+
+    let win_parent = window.clone();
+    let win = window.clone();
+    let page_c = page.clone();
+    let st = state.clone();
+    let lc = layers_cell.clone();
+    let cv = canvas_cell.clone();
+    let tc = title_cell.clone();
+    let chrome_c = chrome.clone();
+    dlg.choose(
+        Some(&win_parent),
+        None::<&gio::Cancellable>,
+        move |response| match response.as_str() {
+            "save" => {
+                let st_done = st.clone();
+                let lc_done = lc.clone();
+                let cv_done = cv.clone();
+                let tc_done = tc.clone();
+                let page_done = page_c.clone();
+                let chrome_done = chrome_c.clone();
+                let on_done_c = on_done.clone();
+                save_tab(
+                    &win,
+                    tab_id,
+                    &st,
+                    &cv,
+                    &tc,
+                    Some(Rc::new(move |ok| {
+                        chrome_done.pending_close_tabs.borrow_mut().remove(&tab_id);
+                        if ok {
+                            finalize_close_tab(
+                                tab_id,
+                                &page_done,
+                                &st_done,
+                                &lc_done,
+                                &cv_done,
+                                &tc_done,
+                            );
+                            if let Some(cb) = &on_done_c {
+                                cb(true);
+                            }
+                        } else {
+                            let prev = chrome_done.suppress_select_sync.replace(true);
+                            chrome_done.tab_view.close_page_finish(&page_done, false);
+                            chrome_done.suppress_select_sync.set(prev);
+                            if let Some(cb) = &on_done_c {
+                                cb(false);
+                            }
+                        }
+                    })),
+                );
+            }
+            "discard" => {
+                chrome_c.pending_close_tabs.borrow_mut().remove(&tab_id);
+                finalize_close_tab(tab_id, &page_c, &st, &lc, &cv, &tc);
+                if let Some(cb) = on_done {
+                    cb(true);
+                }
+            }
+            _ => {
+                chrome_c.pending_close_tabs.borrow_mut().remove(&tab_id);
+                let prev = chrome_c.suppress_select_sync.replace(true);
+                chrome_c.tab_view.close_page_finish(&page_c, false);
+                chrome_c.suppress_select_sync.set(prev);
+                if let Some(cb) = on_done {
+                    cb(false);
+                }
+            }
+        },
+    );
+}
+
+fn close_active_tab(title_cell: &WindowTitleCell) {
+    let target = title_cell
+        .borrow()
         .as_ref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("Untitled");
-    let dot = if st.modified { " •" } else { "" };
-    wt.set_subtitle(&format!(
-        "{name}{dot}  —  {}×{}",
-        st.doc.width, st.doc.height
-    ));
+        .and_then(|c| c.tab_view.selected_page().map(|p| (c.tab_view.clone(), p)));
+    if let Some((tab_view, page)) = target {
+        tab_view.close_page(&page);
+    }
+}
+
+fn close_tabs_sequentially(
+    queue: Rc<RefCell<VecDeque<u64>>>,
+    window: libadwaita::ApplicationWindow,
+    state: SharedState,
+    layers_cell: LayersCell,
+    canvas_cell: CanvasCell,
+    title_cell: WindowTitleCell,
+) {
+    let Some(next_id) = queue.borrow_mut().pop_front() else {
+        return;
+    };
+    let Some(chrome) = title_cell.borrow().clone() else {
+        return;
+    };
+    if chrome.pending_close_tabs.borrow().contains(&next_id) {
+        return;
+    }
+    let page = chrome.pages.borrow().get(&next_id).cloned();
+    let Some(page) = page else {
+        close_tabs_sequentially(queue, window, state, layers_cell, canvas_cell, title_cell);
+        return;
+    };
+    let queue_c = queue.clone();
+    let win_c = window.clone();
+    let st_c = state.clone();
+    let lc_c = layers_cell.clone();
+    let cv_c = canvas_cell.clone();
+    let tc_c = title_cell.clone();
+    chrome.close_page_completions.borrow_mut().insert(
+        next_id,
+        Rc::new(move |closed| {
+            if closed {
+                close_tabs_sequentially(
+                    queue_c.clone(),
+                    win_c.clone(),
+                    st_c.clone(),
+                    lc_c.clone(),
+                    cv_c.clone(),
+                    tc_c.clone(),
+                );
+            }
+        }),
+    );
+    chrome.tab_view.close_page(&page);
 }
 
 /// Screen-space size for floating handles (corners / edges / rotate knob), in pixels.
@@ -557,9 +1071,53 @@ pub fn run() -> gtk::glib::ExitCode {
     install_app_css();
     let app = Application::builder()
         .application_id(APP_APPLICATION_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
         .build();
 
-    app.connect_activate(build_ui);
+    let win_cell: Rc<RefCell<Option<libadwaita::ApplicationWindow>>> = Rc::new(RefCell::new(None));
+    let open_hook: Rc<RefCell<Option<Rc<dyn Fn(Vec<PathBuf>)>>>> = Rc::new(RefCell::new(None));
+
+    let wc_act = win_cell.clone();
+    let oh_act = open_hook.clone();
+    app.connect_activate(move |app| {
+        if let Some(win) = wc_act.borrow().clone() {
+            win.present();
+            return;
+        }
+        let (win, opener) = build_ui(app);
+        *wc_act.borrow_mut() = Some(win);
+        *oh_act.borrow_mut() = Some(opener);
+    });
+
+    let wc_open = win_cell.clone();
+    let oh_open = open_hook.clone();
+    app.connect_open(move |app, files, _hint| {
+        let opener = {
+            if let Some(win) = wc_open.borrow().clone() {
+                win.present();
+                oh_open.borrow().clone()
+            } else {
+                let (win, opener) = build_ui(app);
+                *wc_open.borrow_mut() = Some(win);
+                *oh_open.borrow_mut() = Some(opener.clone());
+                Some(opener)
+            }
+        };
+        let paths: Vec<PathBuf> = files.iter().filter_map(|f| f.path()).collect();
+        if !paths.is_empty() {
+            if let Some(open_fn) = opener {
+                open_fn(paths);
+            }
+        }
+    });
+
+    let wc_down = win_cell.clone();
+    let oh_down = open_hook.clone();
+    app.connect_shutdown(move |_| {
+        *wc_down.borrow_mut() = None;
+        *oh_down.borrow_mut() = None;
+    });
+
     app.run()
 }
 
@@ -570,8 +1128,10 @@ pub fn run() -> gtk::glib::ExitCode {
 fn apply_libadwaita_theme_from_disk_early() {
     let menu = crate::settings::saved_color_scheme_menu_value();
     libadwaita::StyleManager::default().set_color_scheme(color_scheme_from_menu_value(menu));
-    if let Some(display) = gdk::Display::default() {
-        gtk::Settings::for_display(&display).set_gtk_application_prefer_dark_theme(false);
+    if gtk::major_version() < 4 || (gtk::major_version() == 4 && gtk::minor_version() < 20) {
+        if let Some(display) = gdk::Display::default() {
+            gtk::Settings::for_display(&display).set_gtk_application_prefer_dark_theme(false);
+        }
     }
 }
 
@@ -2203,6 +2763,7 @@ fn zoom_to_fit(state: &SharedState, canvas_cell: &CanvasCell) {
     st.zoom = z;
     st.pan_x = (vw - dw * z) / 2.0;
     st.pan_y = (vh - dh * z) / 2.0;
+    st.active_tab_needs_fit = false;
 }
 
 fn zoom_step(state: &SharedState, canvas_cell: &CanvasCell, factor: f64) {
@@ -2246,6 +2807,13 @@ fn refresh_layers_list(
     let Some(lb) = layers_cell.borrow().clone() else {
         return;
     };
+    let refreshing_flag = title_cell
+        .borrow()
+        .as_ref()
+        .map(|c| c.layers_refreshing.clone());
+    if let Some(ref flag) = refreshing_flag {
+        flag.set(true);
+    }
     while let Some(c) = lb.first_child() {
         lb.remove(&c);
     }
@@ -2375,6 +2943,7 @@ fn refresh_layers_list(
         let st = state.clone();
         let cv = canvas.clone();
         let tc = title_cell.clone();
+        let owner_tab_id = state.borrow().active_tab_id;
         let opacity_redraw_pending = Rc::new(Cell::new(false));
         op_adj.connect_value_changed(move |a| {
             {
@@ -2394,6 +2963,9 @@ fn refresh_layers_list(
             let pending = opacity_redraw_pending.clone();
             glib::timeout_add_local_once(std::time::Duration::from_millis(16), move || {
                 pending.set(false);
+                if st_tick.borrow().active_tab_id != owner_tab_id {
+                    return;
+                }
                 st_tick.borrow_mut().bump_stack_revision();
                 sync_window_title(&st_tick, &tc_tick);
                 queue_canvas(&cv_tick);
@@ -2533,6 +3105,9 @@ fn refresh_layers_list(
 
     if let Some(row) = lb.row_at_index(active_layer as i32) {
         lb.select_row(Some(&row));
+    }
+    if let Some(ref flag) = refreshing_flag {
+        flag.set(false);
     }
 }
 
@@ -4207,6 +4782,13 @@ fn setup_canvas_input(
         }
         *last_c.borrow_mut() = Some((x, y));
     });
+    let drag_reset = drag.clone();
+    if let Some(ref chrome) = *title_cell.borrow() {
+        *chrome.cancel_canvas_input.borrow_mut() = Some(Rc::new(move || {
+            drag_reset.reset();
+        }));
+    }
+
     canvas.add_controller(motion);
     canvas.add_controller(drag);
 
@@ -4856,6 +5438,113 @@ fn refresh_recent_files_menu(menu: &gio::Menu, state: &AppState, ui_dark: bool) 
     }
 }
 
+fn open_documents_from_paths(
+    window: &libadwaita::ApplicationWindow,
+    paths: Vec<PathBuf>,
+    state: &SharedState,
+    layers_cell: &LayersCell,
+    canvas: &CanvasCell,
+    recent_menu: &gio::Menu,
+    title_cell: &WindowTitleCell,
+) {
+    let mut unique_paths: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if !unique_paths.iter().any(|existing| existing == &p) {
+            unique_paths.push(p);
+        }
+    }
+    if unique_paths.is_empty() {
+        return;
+    }
+    let mut last_existing_id: Option<u64> = None;
+    let mut to_load: Vec<PathBuf> = Vec::new();
+    {
+        let st = state.borrow();
+        for p in unique_paths {
+            if let Some(existing_id) = st.find_tab_by_path(&p) {
+                last_existing_id = Some(existing_id);
+            } else {
+                to_load.push(p);
+            }
+        }
+    }
+    if to_load.is_empty() {
+        if let Some(existing_id) = last_existing_id {
+            select_tab_by_id(existing_id, state, layers_cell, canvas, title_cell);
+        }
+        return;
+    }
+
+    let st = state.clone();
+    let lc = layers_cell.clone();
+    let cv = canvas.clone();
+    let recent_m = recent_menu.clone();
+    let tc = title_cell.clone();
+    let win = window.clone();
+    spawn_background_task(
+        move || {
+            to_load
+                .into_iter()
+                .map(|path_work| {
+                    let is_ora = path_work
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ora"));
+                    let res = if is_ora {
+                        Document::load_ora(&path_work)
+                    } else {
+                        Document::load_raster_image(&path_work)
+                    };
+                    (path_work, res)
+                })
+                .collect::<Vec<_>>()
+        },
+        move |results| {
+            let mut last_target_id: Option<u64> = last_existing_id;
+            let mut errors: Vec<String> = Vec::new();
+            let mut opened_any = false;
+            for (path_buf, res) in results {
+                match res {
+                    Ok(mut doc) => {
+                        doc.path = Some(path_buf.clone());
+                        let existing_id = st.borrow().find_tab_by_path(&path_buf);
+                        if let Some(existing_id) = existing_id {
+                            last_target_id = Some(existing_id);
+                        } else if st.borrow().can_reuse_active_pristine_tab() {
+                            cancel_active_canvas_input(&tc);
+                            let active_id = {
+                                let mut g = st.borrow_mut();
+                                g.replace_active_tab_document(doc, false, false);
+                                g.active_tab_id
+                            };
+                            last_target_id = Some(active_id);
+                        } else {
+                            let new_id =
+                                create_tab_ui(doc, false, false, false, &st, &lc, &cv, &tc);
+                            last_target_id = Some(new_id);
+                        }
+                        crate::settings::record_recent_open(&mut st.borrow_mut(), path_buf);
+                        opened_any = true;
+                    }
+                    Err(e) => {
+                        errors.push(format!("{}: {e:#}", path_buf.display()));
+                    }
+                }
+            }
+            if opened_any {
+                refresh_recent_files_menu(&recent_m, &st.borrow(), menu_ui_dark());
+            }
+            if let Some(target_id) = last_target_id {
+                select_tab_by_id(target_id, &st, &lc, &cv, &tc);
+            }
+            sync_all_tab_chrome(&st, &tc);
+            if !errors.is_empty() {
+                show_simple_alert(&win, "Open failed", &errors.join("\n"));
+            }
+        },
+    );
+}
+
 fn open_document_from_path(
     window: &libadwaita::ApplicationWindow,
     path: &Path,
@@ -4865,53 +5554,14 @@ fn open_document_from_path(
     recent_menu: &gio::Menu,
     title_cell: &WindowTitleCell,
 ) {
-    let path_buf = path.to_path_buf();
-    let path_work = path_buf.clone();
-    let st = state.clone();
-    let lc = layers_cell.clone();
-    let cv = canvas.clone();
-    let recent_m = recent_menu.clone();
-    let tc = title_cell.clone();
-    let win = window.clone();
-    spawn_background_task(
-        move || {
-            let is_ora = path_work
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("ora"));
-            if is_ora {
-                Document::load_ora(&path_work)
-            } else {
-                Document::load_raster_image(&path_work)
-            }
-        },
-        move |res| match res {
-            Ok(doc) => {
-                let mut g = st.borrow_mut();
-                g.doc = doc;
-                g.history.clear();
-                g.doc.path = Some(path_buf.clone());
-                g.modified = false;
-                g.selection = None;
-                g.floating = None;
-                g.floating_drag = None;
-                g.floating_surface_cache = None;
-                g.floating_surface_id = None;
-                g.shape_drag_preview = None;
-                g.drag_start_doc = None;
-                g.bump_stack_revision();
-                crate::settings::record_recent_open(&mut g, path_buf.clone());
-                drop(g);
-                refresh_recent_files_menu(&recent_m, &st.borrow(), menu_ui_dark());
-                sync_window_title(&st, &tc);
-                zoom_to_fit(&st, &cv);
-                refresh_layers_list(&st, &lc, &cv, &tc);
-                queue_canvas(&cv);
-            }
-            Err(e) => {
-                show_simple_alert(&win, "Open failed", &format!("{e:#}"));
-            }
-        },
+    open_documents_from_paths(
+        window,
+        vec![path.to_path_buf()],
+        state,
+        layers_cell,
+        canvas,
+        recent_menu,
+        title_cell,
     );
 }
 
@@ -4957,7 +5607,7 @@ fn open_file(
         file_dialog_initial_folder(g.doc.path.as_deref(), &g.recent_files)
     };
     let dlg = gtk::FileDialog::builder()
-        .title("Open image")
+        .title("Open images")
         .modal(true)
         .filters(&filters)
         .default_filter(&all_filter)
@@ -4969,10 +5619,20 @@ fn open_file(
     let recent_m = recent_menu.clone();
     let tc = title_cell.clone();
     let win = window.clone();
-    dlg.open(Some(window), None::<&gio::Cancellable>, move |res| {
-        if let Ok(file) = res {
-            if let Some(path) = file.path() {
-                open_document_from_path(&win, &path, &st, &lc, &cv, &recent_m, &tc);
+    dlg.open_multiple(Some(window), None::<&gio::Cancellable>, move |res| {
+        if let Ok(files) = res {
+            let mut paths = Vec::new();
+            for i in 0..files.n_items() {
+                if let Some(obj) = files.item(i) {
+                    if let Ok(file) = obj.downcast::<gio::File>() {
+                        if let Some(path) = file.path() {
+                            paths.push(path);
+                        }
+                    }
+                }
+            }
+            if !paths.is_empty() {
+                open_documents_from_paths(&win, paths, &st, &lc, &cv, &recent_m, &tc);
             }
         }
     });
@@ -4990,49 +5650,26 @@ fn save_doc_to_path_sync(doc: &Document, path: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Save to the document's current path on a worker thread. Returns `false` if there is no path.
-fn start_save_to_current_path(
+fn save_tab_to_path_async(
     window: &libadwaita::ApplicationWindow,
-    state: &SharedState,
-    canvas: &CanvasCell,
-    title_cell: &WindowTitleCell,
-) -> bool {
-    let (path, doc) = {
-        let g = state.borrow();
-        let Some(path) = g.doc.path.clone() else {
-            return false;
-        };
-        (path, g.doc.clone())
-    };
-    let st = state.clone();
-    let cv = canvas.clone();
-    let tc = title_cell.clone();
-    let win = window.clone();
-    spawn_background_task(
-        move || save_doc_to_path_sync(&doc, &path),
-        move |res| match res {
-            Ok(()) => {
-                st.borrow_mut().modified = false;
-                sync_window_title(&st, &tc);
-                queue_canvas(&cv);
-            }
-            Err(e) => {
-                show_simple_alert(&win, "Save failed", &format!("{e:#}"));
-            }
-        },
-    );
-    true
-}
-
-fn save_document_to_path_async(
-    window: &libadwaita::ApplicationWindow,
+    tab_id: u64,
     path: PathBuf,
     state: &SharedState,
     canvas: &CanvasCell,
     title_cell: &WindowTitleCell,
-    on_success: Option<Rc<dyn Fn()>>,
+    on_finish: Option<CloseDoneCallback>,
 ) {
-    let doc = state.borrow().doc.clone();
+    let (doc, start_rev) = {
+        let st = state.borrow();
+        let Some(doc) = st.tab_doc(tab_id).cloned() else {
+            drop(st);
+            if let Some(cb) = &on_finish {
+                cb(false);
+            }
+            return;
+        };
+        (doc, st.tab_visual_revision(tab_id))
+    };
     let path_work = path.clone();
     let st = state.clone();
     let cv = canvas.clone();
@@ -5042,30 +5679,61 @@ fn save_document_to_path_async(
         move || save_doc_to_path_sync(&doc, &path_work),
         move |res| match res {
             Ok(()) => {
-                {
+                let saved_clean = {
                     let mut g = st.borrow_mut();
-                    g.doc.path = Some(path.clone());
-                    g.modified = false;
-                }
-                sync_window_title(&st, &tc);
-                if let Some(cb) = &on_success {
-                    cb();
-                }
+                    let still_snapshot = g.tab_visual_revision(tab_id) == start_rev
+                        && !(g.active_tab_id == tab_id && g.brush_stroke_in_progress);
+                    if still_snapshot {
+                        let _ = g.set_tab_saved(tab_id, Some(path));
+                        true
+                    } else {
+                        let _ = g.set_tab_path_keep_modified(tab_id, path);
+                        false
+                    }
+                };
+                sync_all_tab_chrome(&st, &tc);
                 queue_canvas(&cv);
+                if let Some(cb) = &on_finish {
+                    cb(saved_clean);
+                }
             }
             Err(e) => {
                 show_simple_alert(&win, "Save failed", &format!("{e:#}"));
+                if let Some(cb) = &on_finish {
+                    cb(false);
+                }
             }
         },
     );
 }
 
-fn save_file_as(
+/// Save `tab_id` to its current path on a worker thread. Returns `false` if the tab has no path.
+fn start_save_tab_to_current_path(
     window: &libadwaita::ApplicationWindow,
+    tab_id: u64,
     state: &SharedState,
     canvas: &CanvasCell,
     title_cell: &WindowTitleCell,
-    on_success: Option<Rc<dyn Fn()>>,
+    on_finish: Option<CloseDoneCallback>,
+) -> bool {
+    let Some(path) = state
+        .borrow()
+        .tab_doc(tab_id)
+        .and_then(|d| d.path.clone())
+    else {
+        return false;
+    };
+    save_tab_to_path_async(window, tab_id, path, state, canvas, title_cell, on_finish);
+    true
+}
+
+fn save_tab_as(
+    window: &libadwaita::ApplicationWindow,
+    tab_id: u64,
+    state: &SharedState,
+    canvas: &CanvasCell,
+    title_cell: &WindowTitleCell,
+    on_finish: Option<CloseDoneCallback>,
 ) {
     let png_filter = gtk::FileFilter::new();
     png_filter.set_name(Some("PNG image (*.png)"));
@@ -5085,11 +5753,9 @@ fn save_file_as(
 
     let (initial_folder, initial_name) = {
         let g = state.borrow();
-        let folder = file_dialog_initial_folder(g.doc.path.as_deref(), &g.recent_files);
-        let name = g
-            .doc
-            .path
-            .as_ref()
+        let doc_path = g.tab_doc(tab_id).and_then(|d| d.path.as_deref());
+        let folder = file_dialog_initial_folder(doc_path, &g.recent_files);
+        let name = doc_path
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .map(str::to_owned)
@@ -5108,17 +5774,45 @@ fn save_file_as(
     let cv = canvas.clone();
     let tc = title_cell.clone();
     let win = window.clone();
-    let on_ok = on_success.clone();
     dlg.save(Some(window), None::<&gio::Cancellable>, move |res| {
         if let Ok(file) = res {
             if let Some(mut path) = file.path() {
                 if path.extension().is_none() {
                     path.set_extension("png");
                 }
-                save_document_to_path_async(&win, path, &st, &cv, &tc, on_ok.clone());
+                save_tab_to_path_async(&win, tab_id, path, &st, &cv, &tc, on_finish);
+                return;
             }
         }
+        if let Some(cb) = &on_finish {
+            cb(false);
+        }
     });
+}
+
+fn save_tab(
+    window: &libadwaita::ApplicationWindow,
+    tab_id: u64,
+    state: &SharedState,
+    canvas: &CanvasCell,
+    title_cell: &WindowTitleCell,
+    on_finish: Option<CloseDoneCallback>,
+) {
+    if !start_save_tab_to_current_path(window, tab_id, state, canvas, title_cell, on_finish.clone())
+    {
+        save_tab_as(window, tab_id, state, canvas, title_cell, on_finish);
+    }
+}
+
+fn save_file_as(
+    window: &libadwaita::ApplicationWindow,
+    state: &SharedState,
+    canvas: &CanvasCell,
+    title_cell: &WindowTitleCell,
+    on_finish: Option<CloseDoneCallback>,
+) {
+    let tab_id = state.borrow().active_tab_id;
+    save_tab_as(window, tab_id, state, canvas, title_cell, on_finish);
 }
 
 fn save_file(
@@ -5127,10 +5821,78 @@ fn save_file(
     canvas: &CanvasCell,
     title_cell: &WindowTitleCell,
 ) {
-    if state.borrow().doc.path.is_some() {
-        let _ = start_save_to_current_path(window, state, canvas, title_cell);
-    } else {
-        save_file_as(window, state, canvas, title_cell, None);
+    let tab_id = state.borrow().active_tab_id;
+    save_tab(window, tab_id, state, canvas, title_cell, None);
+}
+
+fn save_tabs_sequentially_then(
+    remaining: Rc<RefCell<VecDeque<u64>>>,
+    window: libadwaita::ApplicationWindow,
+    state: SharedState,
+    layers_cell: LayersCell,
+    canvas_cell: CanvasCell,
+    title_cell: WindowTitleCell,
+    on_done: CloseDoneCallback,
+) {
+    loop {
+        let Some(tab_id) = remaining.borrow_mut().pop_front() else {
+            on_done(true);
+            return;
+        };
+        let (is_modified, has_path) = {
+            let st = state.borrow();
+            let modified = st.tab_modified(tab_id) == Some(true);
+            let has_path = st.tab_doc(tab_id).and_then(|d| d.path.as_ref()).is_some();
+            (modified, has_path)
+        };
+        if !is_modified {
+            continue;
+        }
+        let rem_c = remaining.clone();
+        let win_c = window.clone();
+        let st_c = state.clone();
+        let lc_c = layers_cell.clone();
+        let cv_c = canvas_cell.clone();
+        let tc_c = title_cell.clone();
+        let on_done_c = on_done.clone();
+        let step_cb: CloseDoneCallback = Rc::new(move |ok| {
+            if ok {
+                save_tabs_sequentially_then(
+                    rem_c.clone(),
+                    win_c.clone(),
+                    st_c.clone(),
+                    lc_c.clone(),
+                    cv_c.clone(),
+                    tc_c.clone(),
+                    on_done_c.clone(),
+                );
+            } else {
+                on_done_c(false);
+            }
+        });
+        if has_path {
+            if !start_save_tab_to_current_path(
+                &window,
+                tab_id,
+                &state,
+                &canvas_cell,
+                &title_cell,
+                Some(step_cb),
+            ) {
+                on_done(false);
+            }
+        } else {
+            select_tab_by_id(tab_id, &state, &layers_cell, &canvas_cell, &title_cell);
+            save_tab_as(
+                &window,
+                tab_id,
+                &state,
+                &canvas_cell,
+                &title_cell,
+                Some(step_cb),
+            );
+        }
+        return;
     }
 }
 
@@ -5189,23 +5951,7 @@ fn new_document_dialog(
     ok.connect_clicked(move |_| {
         let w = w_adj.value() as u32;
         let h = h_adj.value() as u32;
-        let mut g = st.borrow_mut();
-        g.doc = Document::new(w, h);
-        g.history.clear();
-        g.selection = None;
-        g.floating = None;
-        g.floating_drag = None;
-        g.floating_surface_cache = None;
-        g.floating_surface_id = None;
-        g.shape_drag_preview = None;
-        g.drag_start_doc = None;
-        g.modified = false;
-        g.bump_stack_revision();
-        drop(g);
-        sync_window_title(&st, &tc);
-        zoom_to_fit(&st, &cv);
-        refresh_layers_list(&st, &lc, &cv, &tc);
-        queue_canvas(&cv);
+        create_tab_ui(Document::new(w, h), false, false, true, &st, &lc, &cv, &tc);
         dw.close();
     });
     let dw_cancel = d.clone();
@@ -5558,7 +6304,7 @@ fn window_focus_is_editable(window: &libadwaita::ApplicationWindow) -> bool {
         || focus.is::<gtk::TextView>()
 }
 
-fn build_ui(app: &Application) {
+fn build_ui(app: &Application) -> (libadwaita::ApplicationWindow, Rc<dyn Fn(Vec<PathBuf>)>) {
     let window = libadwaita::ApplicationWindow::builder()
         .application(app)
         .title("Wooly Paint")
@@ -5573,6 +6319,7 @@ fn build_ui(app: &Application) {
     let loaded_theme = crate::settings::load_into(&mut initial_state);
     libadwaita::StyleManager::default()
         .set_color_scheme(color_scheme_from_menu_value(loaded_theme));
+    let initial_tab_id = initial_state.active_tab_id;
     let state: SharedState = Rc::new(RefCell::new(initial_state));
     let recent_files_menu = Rc::new(gio::Menu::new());
     refresh_recent_files_menu(&recent_files_menu, &state.borrow(), menu_ui_dark());
@@ -5582,6 +6329,36 @@ fn build_ui(app: &Application) {
     let color_preview_da_cell: ColorPreviewDaCell = Rc::new(RefCell::new(None));
     let tool_dd_cell: ToolDdCell = Rc::new(RefCell::new(None));
     let title_cell: WindowTitleCell = Rc::new(RefCell::new(None));
+
+    let window_title = libadwaita::WindowTitle::new("Wooly Paint", "");
+    window_title.set_valign(gtk::Align::Center);
+    let tab_view = libadwaita::TabView::new();
+    tab_view.set_shortcuts(libadwaita::TabViewShortcuts::NONE);
+    tab_view.set_hexpand(false);
+    tab_view.set_vexpand(false);
+    tab_view.set_can_focus(false);
+    tab_view.set_can_target(false);
+    let initial_placeholder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    initial_placeholder.set_hexpand(false);
+    initial_placeholder.set_vexpand(false);
+    let initial_page = tab_view.append(&initial_placeholder);
+    tab_view.set_selected_page(&initial_page);
+    let initial_pages = Rc::new(RefCell::new(HashMap::new()));
+    initial_pages
+        .borrow_mut()
+        .insert(initial_tab_id, initial_page);
+    *title_cell.borrow_mut() = Some(TabChrome {
+        window_title: window_title.clone(),
+        tab_view: tab_view.clone(),
+        pages: initial_pages,
+        suppress_select_sync: Rc::new(Cell::new(false)),
+        pending_close_tabs: Rc::new(RefCell::new(HashSet::new())),
+        close_page_completions: Rc::new(RefCell::new(HashMap::new())),
+        context_menu_page: Rc::new(RefCell::new(None)),
+        cancel_canvas_input: Rc::new(RefCell::new(None)),
+        layers_refreshing: Rc::new(Cell::new(false)),
+    });
+    sync_all_tab_chrome(&state, &title_cell);
 
     let drawing_area = gtk::DrawingArea::new();
     drawing_area.add_css_class("canvas-chrome");
@@ -6141,6 +6918,13 @@ fn build_ui(app: &Application) {
     let cv_sel = canvas_cell.clone();
     let tc_sel = title_cell.clone();
     layers_list.connect_row_selected(move |lb, row| {
+        if tc_sel
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.layers_refreshing.get())
+        {
+            return;
+        }
         let Some(row) = row else { return };
         let idx = listbox_row_index(lb, row);
         let mut g = st_sel.borrow_mut();
@@ -6619,16 +7403,49 @@ fn build_ui(app: &Application) {
         queue_canvas(&cv_tl);
     });
 
-    // Smoothly refit the canvas during the Layers panel slide transition so it never gets covered.
+    // Smoothly refit the canvas during the Layers panel slide transition or on first allocation for a new tab.
     let st_rsz = state.clone();
     let cv_rsz = canvas_cell.clone();
     let rev_rsz = revealer.clone();
-    drawing_area.connect_resize(move |_, _, _| {
-        if rev_rsz.is_child_revealed() != rev_rsz.reveals_child() {
+    drawing_area.connect_resize(move |_, w, h| {
+        let needs_fit = w > 0 && h > 0 && st_rsz.borrow().active_tab_needs_fit;
+        if needs_fit || rev_rsz.is_child_revealed() != rev_rsz.reveals_child() {
             zoom_to_fit(&st_rsz, &cv_rsz);
             queue_canvas(&cv_rsz);
         }
     });
+
+    let drop_target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+    let win_drop = window.clone();
+    let st_drop = state.clone();
+    let lc_drop = layers_cell.clone();
+    let cv_drop = canvas_cell.clone();
+    let recent_drop = recent_files_menu.clone();
+    let tc_drop = title_cell.clone();
+    drop_target.connect_drop(move |_dt, value, _x, _y| {
+        let Ok(file_list) = value.get::<gdk::FileList>() else {
+            return false;
+        };
+        let paths: Vec<PathBuf> = file_list
+            .files()
+            .into_iter()
+            .filter_map(|f| f.path())
+            .collect();
+        if paths.is_empty() {
+            return false;
+        }
+        open_documents_from_paths(
+            &win_drop,
+            paths,
+            &st_drop,
+            &lc_drop,
+            &cv_drop,
+            &recent_drop,
+            &tc_drop,
+        );
+        true
+    });
+    drawing_area.add_controller(drop_target);
 
     let split = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -6637,6 +7454,121 @@ fn build_ui(app: &Application) {
         .build();
     split.append(&editor);
     split.append(&revealer);
+    split.append(&tab_view);
+
+    let tab_bar = libadwaita::TabBar::new();
+    tab_bar.set_view(Some(&tab_view));
+    tab_bar.set_autohide(false);
+    tab_bar.set_expand_tabs(false);
+    let new_tab_btn = gtk::Button::from_icon_name("list-add-symbolic");
+    new_tab_btn.add_css_class("flat");
+    new_tab_btn.set_tooltip_text(Some("New tab (Ctrl+T)"));
+    new_tab_btn.set_valign(gtk::Align::Center);
+    let st_nt = state.clone();
+    let lc_nt = layers_cell.clone();
+    let cv_nt = canvas_cell.clone();
+    let tc_nt = title_cell.clone();
+    new_tab_btn.connect_clicked(move |_| {
+        create_tab_ui(
+            Document::new(800, 600),
+            false,
+            false,
+            true,
+            &st_nt,
+            &lc_nt,
+            &cv_nt,
+            &tc_nt,
+        );
+    });
+    let tab_bar_widget = wrap_tab_bar_with_new_tab_button(&tab_bar, &new_tab_btn);
+
+    let tab_menu = gio::Menu::new();
+    tab_menu.append(Some("Save"), Some("win.tab_save"));
+    tab_menu.append(Some("Close"), Some("win.tab_close_ctx"));
+    tab_menu.append(Some("Close Other Tabs"), Some("win.tab_close_others"));
+    tab_view.set_menu_model(Some(&tab_menu));
+
+    let tc_setup = title_cell.clone();
+    tab_view.connect_setup_menu(move |_tv, page| {
+        if let Some(page) = page {
+            if let Some(chrome) = tc_setup.borrow().as_ref() {
+                *chrome.context_menu_page.borrow_mut() = Some(page.clone());
+            }
+        }
+    });
+
+    let st_sel_tab = state.clone();
+    let lc_sel_tab = layers_cell.clone();
+    let cv_sel_tab = canvas_cell.clone();
+    let tc_sel_tab = title_cell.clone();
+    let win_sel_tab = window.clone();
+    tab_view.connect_selected_page_notify(move |tv| {
+        let Some(chrome) = tc_sel_tab.borrow().clone() else {
+            return;
+        };
+        if chrome.suppress_select_sync.get() {
+            return;
+        }
+        let Some(page) = tv.selected_page() else {
+            return;
+        };
+        let target_id = find_tab_id_for_page(&chrome.pages.borrow(), &page);
+        let Some(target_id) = target_id else {
+            return;
+        };
+        if st_sel_tab.borrow().active_tab_id == target_id {
+            return;
+        }
+        cancel_active_canvas_input(&tc_sel_tab);
+        st_sel_tab.borrow_mut().switch_to_tab(target_id);
+        if st_sel_tab.borrow().active_tab_needs_fit {
+            zoom_to_fit(&st_sel_tab, &cv_sel_tab);
+        }
+        sync_all_tab_chrome(&st_sel_tab, &tc_sel_tab);
+        refresh_layers_list(&st_sel_tab, &lc_sel_tab, &cv_sel_tab, &tc_sel_tab);
+        queue_canvas(&cv_sel_tab);
+        if window_focus_is_editable(&win_sel_tab) {
+            if let Some(ref da) = *cv_sel_tab.borrow() {
+                da.grab_focus();
+            }
+        }
+    });
+
+    let win_close_tab = window.clone();
+    let st_close_tab = state.clone();
+    let lc_close_tab = layers_cell.clone();
+    let cv_close_tab = canvas_cell.clone();
+    let tc_close_tab = title_cell.clone();
+    tab_view.connect_close_page(move |_tv, page| {
+        let on_done = tc_close_tab.borrow().as_ref().and_then(|chrome| {
+            let tab_id = find_tab_id_for_page(&chrome.pages.borrow(), page)?;
+            chrome.close_page_completions.borrow_mut().remove(&tab_id)
+        });
+        request_close_tab_page(
+            &win_close_tab,
+            page,
+            &st_close_tab,
+            &lc_close_tab,
+            &cv_close_tab,
+            &tc_close_tab,
+            on_done,
+        );
+        glib::Propagation::Stop
+    });
+
+    let st_reorder = state.clone();
+    let tc_reorder = title_cell.clone();
+    tab_view.connect_page_reordered(move |_tv, page, position| {
+        let tab_id = tc_reorder
+            .borrow()
+            .as_ref()
+            .and_then(|chrome| find_tab_id_for_page(&chrome.pages.borrow(), page));
+        if let Some(tab_id) = tab_id {
+            st_reorder
+                .borrow_mut()
+                .reorder_tab(tab_id, position.max(0) as usize);
+        }
+    });
 
     register_window_menu_actions(
         &window,
@@ -6672,17 +7604,50 @@ fn build_ui(app: &Application) {
     // End box uses append: last packed sits at the outer trailing edge (zoom far right).
     header.pack_end(&toggle_layers);
     header.pack_end(&zoom_bar);
-    let window_title = libadwaita::WindowTitle::new("Wooly Paint", "");
-    window_title.set_valign(gtk::Align::Center);
     header.set_title_widget(Some(&window_title));
-    *title_cell.borrow_mut() = Some(window_title);
-    sync_window_title(&state, &title_cell);
+    sync_all_tab_chrome(&state, &title_cell);
 
     let toolbar_view = libadwaita::ToolbarView::new();
     toolbar_view.add_top_bar(&header);
+    toolbar_view.add_top_bar(&tab_bar_widget);
     toolbar_view.add_top_bar(&options_bar);
     toolbar_view.set_content(Some(&split));
     window.set_content(Some(&toolbar_view));
+
+    let tab_nav_key = gtk::EventControllerKey::new();
+    tab_nav_key.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let st_tn = state.clone();
+    let lc_tn = layers_cell.clone();
+    let cv_tn = canvas_cell.clone();
+    let tc_tn = title_cell.clone();
+    tab_nav_key.connect_key_pressed(move |_c, keyval, _code, state_m| {
+        let ctrl = state_m.contains(gdk::ModifierType::CONTROL_MASK);
+        let shift = state_m.contains(gdk::ModifierType::SHIFT_MASK);
+        match keyval {
+            gdk::Key::ISO_Left_Tab if ctrl => {
+                select_relative_tab(-1, &st_tn, &lc_tn, &cv_tn, &tc_tn);
+                glib::Propagation::Stop
+            }
+            gdk::Key::Tab if ctrl && shift => {
+                select_relative_tab(-1, &st_tn, &lc_tn, &cv_tn, &tc_tn);
+                glib::Propagation::Stop
+            }
+            gdk::Key::Tab if ctrl => {
+                select_relative_tab(1, &st_tn, &lc_tn, &cv_tn, &tc_tn);
+                glib::Propagation::Stop
+            }
+            gdk::Key::Page_Up if ctrl => {
+                select_relative_tab(-1, &st_tn, &lc_tn, &cv_tn, &tc_tn);
+                glib::Propagation::Stop
+            }
+            gdk::Key::Page_Down if ctrl => {
+                select_relative_tab(1, &st_tn, &lc_tn, &cv_tn, &tc_tn);
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    });
+    window.add_controller(tab_nav_key);
 
     let key = gtk::EventControllerKey::new();
     let st_k = state.clone();
@@ -6762,6 +7727,48 @@ fn build_ui(app: &Application) {
             }
             gdk::Key::n | gdk::Key::N if ctrl => {
                 new_document_dialog(&win_k, &st_k, &lc_k, &cv_k, &tc_k);
+                glib::Propagation::Stop
+            }
+            gdk::Key::t | gdk::Key::T if ctrl => {
+                create_tab_ui(
+                    Document::new(800, 600),
+                    false,
+                    false,
+                    true,
+                    &st_k,
+                    &lc_k,
+                    &cv_k,
+                    &tc_k,
+                );
+                glib::Propagation::Stop
+            }
+            gdk::Key::w | gdk::Key::W if ctrl => {
+                close_active_tab(&tc_k);
+                glib::Propagation::Stop
+            }
+            gdk::Key::_1
+            | gdk::Key::_2
+            | gdk::Key::_3
+            | gdk::Key::_4
+            | gdk::Key::_5
+            | gdk::Key::_6
+            | gdk::Key::_7
+            | gdk::Key::_8
+            | gdk::Key::_9
+                if alt || (ctrl && !editing_text) =>
+            {
+                let idx = match keyval {
+                    gdk::Key::_1 => 0,
+                    gdk::Key::_2 => 1,
+                    gdk::Key::_3 => 2,
+                    gdk::Key::_4 => 3,
+                    gdk::Key::_5 => 4,
+                    gdk::Key::_6 => 5,
+                    gdk::Key::_7 => 6,
+                    gdk::Key::_8 => 7,
+                    _ => 8,
+                };
+                select_tab_by_index(idx, &st_k, &lc_k, &cv_k, &tc_k);
                 glib::Propagation::Stop
             }
             gdk::Key::a | gdk::Key::A if ctrl && !editing_text => {
@@ -6899,28 +7906,71 @@ fn build_ui(app: &Application) {
     let st_shutdown = state.clone();
     let da_shutdown = drawing_area.clone();
     let preview_shutdown = fg_bg_da.clone();
+    let tc_shutdown = title_cell.clone();
     app.connect_shutdown(move |_app| {
         crate::settings::persist(&st_shutdown.borrow());
         da_shutdown.unset_draw_func();
         preview_shutdown.unset_draw_func();
+        if let Some(chrome) = tc_shutdown.borrow_mut().take() {
+            chrome.pages.borrow_mut().clear();
+            chrome.pending_close_tabs.borrow_mut().clear();
+            chrome.close_page_completions.borrow_mut().clear();
+            *chrome.context_menu_page.borrow_mut() = None;
+            *chrome.cancel_canvas_input.borrow_mut() = None;
+        }
         st_shutdown.borrow_mut().release_drawing_caches();
     });
 
+    let close_prompt_open = Rc::new(Cell::new(false));
     let st_close = state.clone();
+    let lc_close = layers_cell.clone();
     let cv_close = canvas_cell.clone();
     let tc_close = title_cell.clone();
+    let cpo_close = close_prompt_open.clone();
     window.connect_close_request(move |win| {
-        if !st_close.borrow().modified {
+        if cpo_close.get() {
+            return glib::Propagation::Stop;
+        }
+        let dirty_ids = st_close.borrow().modified_tab_ids();
+        if dirty_ids.is_empty() {
             return glib::Propagation::Proceed;
         }
-        let dlg = libadwaita::AlertDialog::new(
-            Some("Save changes before closing?"),
-            Some("If you don't save, your changes will be lost."),
-        );
+        cpo_close.set(true);
+        let (heading, body) = {
+            let st = st_close.borrow();
+            if dirty_ids.len() == 1 {
+                let name = st.tab_display_base_name(dirty_ids[0]);
+                (
+                    format!("Save changes to \"{name}\" before closing?"),
+                    "If you don't save, your changes will be lost.".to_string(),
+                )
+            } else {
+                let names: Vec<String> = dirty_ids
+                    .iter()
+                    .map(|&id| format!("• {}", st.tab_display_base_name(id)))
+                    .collect();
+                (
+                    format!("Save changes to {} unsaved tabs before closing?", dirty_ids.len()),
+                    format!(
+                        "If you don't save, your changes will be lost:\n{}",
+                        names.join("\n")
+                    ),
+                )
+            }
+        };
+        if dirty_ids.len() == 1 {
+            select_tab_by_id(dirty_ids[0], &st_close, &lc_close, &cv_close, &tc_close);
+        }
+        let dlg = libadwaita::AlertDialog::new(Some(&heading), Some(&body));
+        let save_label = if dirty_ids.len() == 1 {
+            "Save and quit"
+        } else {
+            "Save all and quit"
+        };
         dlg.add_responses(&[
             ("cancel", "Cancel"),
             ("discard", "Quit without saving"),
-            ("save", "Save and quit"),
+            ("save", save_label),
         ]);
         dlg.set_close_response("cancel");
         dlg.set_default_response(Some("cancel"));
@@ -6930,39 +7980,40 @@ fn build_ui(app: &Application) {
         let win_parent = win.clone();
         let win = win.clone();
         let st = st_close.clone();
+        let lc = lc_close.clone();
         let cv = cv_close.clone();
         let tc = tc_close.clone();
+        let cpo = cpo_close.clone();
         dlg.choose(
             Some(&win_parent),
             None::<&gio::Cancellable>,
             move |response| match response.as_str() {
                 "save" => {
-                    if let Some(path) = st.borrow().doc.path.clone() {
-                        let win_done = win.clone();
-                        save_document_to_path_async(
-                            &win,
-                            path,
-                            &st,
-                            &cv,
-                            &tc,
-                            Some(Rc::new(move || win_done.close())),
-                        );
-                    } else {
-                        let win_done = win.clone();
-                        save_file_as(
-                            &win,
-                            &st,
-                            &cv,
-                            &tc,
-                            Some(Rc::new(move || win_done.close())),
-                        );
-                    }
+                    let win_done = win.clone();
+                    let cpo_done = cpo.clone();
+                    save_tabs_sequentially_then(
+                        Rc::new(RefCell::new(VecDeque::from(dirty_ids.clone()))),
+                        win,
+                        st.clone(),
+                        lc.clone(),
+                        cv.clone(),
+                        tc.clone(),
+                        Rc::new(move |ok| {
+                            cpo_done.set(false);
+                            if ok {
+                                win_done.close();
+                            }
+                        }),
+                    );
                 }
                 "discard" => {
-                    st.borrow_mut().modified = false;
+                    st.borrow_mut().clear_all_modified();
+                    cpo.set(false);
                     win.close();
                 }
-                _ => {}
+                _ => {
+                    cpo.set(false);
+                }
             },
         );
         glib::Propagation::Stop
@@ -6978,6 +8029,25 @@ fn build_ui(app: &Application) {
         zoom_to_fit(&st_fit, &cv_fit);
         queue_canvas(&cv_fit);
     });
+
+    let win_open = window.clone();
+    let st_open = state.clone();
+    let lc_open = layers_cell.clone();
+    let cv_open = canvas_cell.clone();
+    let recent_open = recent_files_menu.clone();
+    let tc_open = title_cell.clone();
+    let opener: Rc<dyn Fn(Vec<PathBuf>)> = Rc::new(move |paths| {
+        open_documents_from_paths(
+            &win_open,
+            paths,
+            &st_open,
+            &lc_open,
+            &cv_open,
+            &recent_open,
+            &tc_open,
+        );
+    });
+    (window, opener)
 }
 
 fn schedule_launch_update_check(window: &libadwaita::ApplicationWindow) {
@@ -7149,6 +8219,12 @@ fn build_menu_model(ui_dark: bool, recent_menu: &gio::Menu) -> gio::Menu {
 
     let file = gio::Menu::new();
     file.append_item(&menu_row_with_icon("New…", "win.new", "new", ui_dark));
+    file.append_item(&menu_row_with_icon(
+        "New Tab",
+        "win.new_tab",
+        "new",
+        ui_dark,
+    ));
     file.append_item(&menu_row_with_icon("Open…", "win.open", "open", ui_dark));
     file.append_item(&menu_submenu_row(
         "Recent Files",
@@ -7161,6 +8237,12 @@ fn build_menu_model(ui_dark: bool, recent_menu: &gio::Menu) -> gio::Menu {
         "Save As…",
         "win.save_as",
         "save_as",
+        ui_dark,
+    ));
+    file.append_item(&menu_row_with_icon(
+        "Close Tab",
+        "win.close_tab",
+        "close",
         ui_dark,
     ));
     menu.append_item(&menu_root_submenu_row("_File", &file, "file", ui_dark));
@@ -7294,6 +8376,85 @@ fn register_window_menu_actions(
         new_document_dialog(&w, &st, &lc, &cv, &tc);
     });
     app_add_action(window, &new_act);
+
+    let st = state.clone();
+    let lc = layers_cell.clone();
+    let cv = canvas.clone();
+    let tc = title_cell.clone();
+    let new_tab_act = gio::SimpleAction::new("new_tab", None);
+    new_tab_act.connect_activate(move |_, _| {
+        create_tab_ui(Document::new(800, 600), false, false, true, &st, &lc, &cv, &tc);
+    });
+    app_add_action(window, &new_tab_act);
+
+    let tc = title_cell.clone();
+    let close_tab_act = gio::SimpleAction::new("close_tab", None);
+    close_tab_act.connect_activate(move |_, _| {
+        close_active_tab(&tc);
+    });
+    app_add_action(window, &close_tab_act);
+
+    let st = state.clone();
+    let cv = canvas.clone();
+    let tc = title_cell.clone();
+    let w = window.clone();
+    let tab_save_act = gio::SimpleAction::new("tab_save", None);
+    tab_save_act.connect_activate(move |_, _| {
+        let tab_id = tc.borrow().as_ref().and_then(|chrome| {
+            let page = chrome.context_menu_page.borrow().clone()?;
+            find_tab_id_for_page(&chrome.pages.borrow(), &page)
+        });
+        if let Some(tab_id) = tab_id {
+            save_tab(&w, tab_id, &st, &cv, &tc, None);
+        }
+    });
+    app_add_action(window, &tab_save_act);
+
+    let tc = title_cell.clone();
+    let tab_close_ctx_act = gio::SimpleAction::new("tab_close_ctx", None);
+    tab_close_ctx_act.connect_activate(move |_, _| {
+        let target = tc.borrow().as_ref().and_then(|chrome| {
+            let page = chrome.context_menu_page.borrow().clone()?;
+            Some((chrome.tab_view.clone(), page))
+        });
+        if let Some((tab_view, page)) = target {
+            tab_view.close_page(&page);
+        }
+    });
+    app_add_action(window, &tab_close_ctx_act);
+
+    let st = state.clone();
+    let lc = layers_cell.clone();
+    let cv = canvas.clone();
+    let tc = title_cell.clone();
+    let w = window.clone();
+    let tab_close_others_act = gio::SimpleAction::new("tab_close_others", None);
+    tab_close_others_act.connect_activate(move |_, _| {
+        let keep_id = tc.borrow().as_ref().and_then(|chrome| {
+            let page = chrome.context_menu_page.borrow().clone()?;
+            find_tab_id_for_page(&chrome.pages.borrow(), &page)
+        });
+        let Some(keep_id) = keep_id else {
+            return;
+        };
+        let others: VecDeque<u64> = st
+            .borrow()
+            .tab_ids()
+            .into_iter()
+            .filter(|&id| id != keep_id)
+            .collect();
+        if !others.is_empty() {
+            close_tabs_sequentially(
+                Rc::new(RefCell::new(others)),
+                w.clone(),
+                st.clone(),
+                lc.clone(),
+                cv.clone(),
+                tc.clone(),
+            );
+        }
+    });
+    app_add_action(window, &tab_close_others_act);
 
     let st = state.clone();
     let lc = layers_cell.clone();
