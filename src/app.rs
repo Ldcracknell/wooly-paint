@@ -1171,6 +1171,21 @@ fn install_app_css() {
         popover.wp-menubar-canvas-popover stacksidebar {{
           min-width: 0;
         }}
+        spinbutton.picker-compact-spin {{
+          min-height: 0;
+        }}
+        spinbutton.picker-compact-spin > text {{
+          min-height: 0;
+          padding-top: 0;
+          padding-bottom: 0;
+        }}
+        spinbutton.picker-compact-spin > button {{
+          min-height: 0;
+          padding-top: 0;
+          padding-bottom: 0;
+          margin-top: 0;
+          margin-bottom: 0;
+        }}
         ",
         hex = CANVAS_CHROME_HEX
     );
@@ -1664,8 +1679,9 @@ fn make_picker_track(
     fg_bg_da: &gtk::DrawingArea,
 ) -> gtk::DrawingArea {
     let da = gtk::DrawingArea::builder()
-        .height_request(22)
+        .height_request(17)
         .hexpand(true)
+        .valign(gtk::Align::Center)
         .build();
     let st = state.clone();
     let adj_c = adj.clone();
@@ -1745,8 +1761,8 @@ fn make_picker_track(
         };
         let x = t * w;
         cr.move_to(x, 1.5);
-        cr.line_to(x - 5.0, h - 1.5);
-        cr.line_to(x + 5.0, h - 1.5);
+        cr.line_to(x - 4.5, h - 1.5);
+        cr.line_to(x + 4.5, h - 1.5);
         cr.close_path();
         cr.set_source_rgb(0.06, 0.06, 0.06);
         let _ = cr.fill_preserve();
@@ -1831,9 +1847,12 @@ fn picker_gradient_spin_row(
     let l = gtk::Label::new(Some(label));
     l.set_width_request(28);
     l.set_xalign(1.0);
+    l.set_valign(gtk::Align::Center);
     l.add_css_class("wp-readable-dim");
     spin.set_width_request(72);
     spin.set_digits(0);
+    spin.set_valign(gtk::Align::Center);
+    spin.add_css_class("picker-compact-spin");
     row.append(&l);
     track.set_hexpand(true);
     row.append(track);
@@ -2701,6 +2720,36 @@ fn refresh_recent_swatch_row(
         flow.remove(&c);
     }
     let recents: Vec<[u8; 4]> = state.borrow().recent_colors.clone();
+    if recents.is_empty() {
+        // Reserve exact 1-row swatch height so the colour picker starts in its final
+        // position and does not shift when the first colour is added to "Last used".
+        let spacer = gtk::DrawingArea::builder()
+            .width_request(22)
+            .height_request(22)
+            .hexpand(false)
+            .vexpand(false)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .build();
+        let placeholder = gtk::Button::builder()
+            .child(&spacer)
+            .css_classes(["flat"])
+            .hexpand(false)
+            .vexpand(false)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .sensitive(false)
+            .focusable(false)
+            .can_target(false)
+            .opacity(0.0)
+            .build();
+        flow.append(&placeholder);
+        if let Some(child) = flow.first_child() {
+            child.set_focusable(false);
+            child.set_can_target(false);
+        }
+        return;
+    }
     for col in recents {
         let btn = swatch_button(col, false);
         let st = state.clone();
@@ -6546,7 +6595,7 @@ fn build_ui(app: &Application) -> (libadwaita::ApplicationWindow, Rc<dyn Fn(Vec<
 
     let hsv_panel = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
+        .spacing(4)
         .build();
     hsv_panel.append(&picker_gradient_spin_row("H:", &da_h, &spin_h));
     hsv_panel.append(&picker_gradient_spin_row("S:", &da_s, &spin_s));
@@ -6554,7 +6603,7 @@ fn build_ui(app: &Application) -> (libadwaita::ApplicationWindow, Rc<dyn Fn(Vec<
 
     let rgb_panel = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
+        .spacing(4)
         .build();
     rgb_panel.append(&picker_gradient_spin_row("R:", &da_r, &spin_r));
     rgb_panel.append(&picker_gradient_spin_row("G:", &da_g, &spin_g));
@@ -6566,7 +6615,7 @@ fn build_ui(app: &Application) -> (libadwaita::ApplicationWindow, Rc<dyn Fn(Vec<
     alpha_lbl.set_halign(gtk::Align::Start);
     let alpha_panel = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
+        .spacing(4)
         .build();
     alpha_panel.append(&alpha_lbl);
     alpha_panel.append(&picker_gradient_spin_row("A:", &da_a, &spin_a));
