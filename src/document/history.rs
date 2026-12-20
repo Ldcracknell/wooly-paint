@@ -277,4 +277,100 @@ mod tests {
         assert_eq!(doc.layers[0].pixels, orig_top);
         assert_eq!(doc.layers[1].pixels[0..4], [255, 255, 255, 255]);
     }
+
+    #[test]
+    fn t18_full_commit_undo_redo_swap() {
+        let mut doc = Document::new(4, 4);
+        let mut history = History::new();
+        let initial = doc.layers[0].pixels.clone();
+        doc.layers[0].pixels[0..4].copy_from_slice(&[1, 2, 3, 255]);
+        let edited = doc.layers[0].pixels.clone();
+
+        history.commit_change(0, initial.clone());
+        assert!(history.can_undo());
+        assert!(!history.can_redo());
+
+        assert!(history.undo(&mut doc));
+        assert!(!history.can_undo());
+        assert!(history.can_redo());
+        assert_eq!(doc.layers[0].pixels, initial);
+
+        assert!(history.redo(&mut doc));
+        assert!(history.can_undo());
+        assert!(!history.can_redo());
+        assert_eq!(doc.layers[0].pixels, edited);
+    }
+
+    #[test]
+    fn t18_rect_commit_clipping_and_invalid_ignored() {
+        let mut doc = Document::new(4, 4);
+        let mut history = History::new();
+
+        history.commit_rect_change(0, 0, 0, 0, 4, vec![1; 16]);
+        history.commit_rect_change(0, 0, 0, 4, -1, vec![1; 16]);
+        history.commit_rect_change(0, 0, 0, 2, 2, vec![]);
+        assert!(!history.can_undo());
+
+        let orig = doc.layers[0].pixels.clone();
+        // Rect (-1, -1, 3, 3) covers (0..2, 0..2) inside the 4x4 layer
+        let before = vec![255u8; 3 * 3 * 4];
+        doc.layers[0].pixels[0..4].copy_from_slice(&[9, 8, 7, 255]);
+        let edited = doc.layers[0].pixels.clone();
+        history.commit_rect_change(0, -1, -1, 3, 3, before);
+        assert!(history.undo(&mut doc));
+        assert_eq!(doc.layers[0].pixels, orig);
+        assert!(history.redo(&mut doc));
+        assert_eq!(doc.layers[0].pixels, edited);
+    }
+
+    #[test]
+    fn t18_max_undo_entries_eviction() {
+        let mut doc = Document::new(2, 2);
+        let mut history = History::new();
+        for i in 0..(MAX_UNDO_ENTRIES + 5) {
+            let before = doc.layers[0].pixels.clone();
+            doc.layers[0].pixels[0] = i as u8;
+            history.commit_change(0, before);
+        }
+        assert_eq!(history.undo.len(), MAX_UNDO_ENTRIES);
+        let mut count = 0;
+        while history.undo(&mut doc) {
+            count += 1;
+        }
+        assert_eq!(count, MAX_UNDO_ENTRIES);
+        // Entries pushed for i=5..68 are kept; the snapshot before i=5 holds pixels[0] == 4
+        assert_eq!(doc.layers[0].pixels[0], 4);
+    }
+
+    #[test]
+    fn t18_new_commit_clears_redo_and_clear_empties_both() {
+        let mut doc = Document::new(2, 2);
+        let mut history = History::new();
+        history.commit_change(0, doc.layers[0].pixels.clone());
+        assert!(history.undo(&mut doc));
+        assert!(history.can_redo());
+
+        history.commit_change(0, doc.layers[0].pixels.clone());
+        assert!(history.can_undo());
+        assert!(!history.can_redo());
+
+        assert!(history.undo(&mut doc));
+        assert!(history.can_redo());
+        history.clear();
+        assert!(!history.can_undo());
+        assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn t18_invalid_layer_index_returns_false() {
+        let mut doc = Document::new(2, 2);
+        let mut history = History::new();
+        history.commit_change(5, vec![0; 16]);
+        assert!(!history.undo(&mut doc));
+        history.redo.push(LayerUndoEntry::Full {
+            layer_index: 5,
+            pixels: vec![0; 16],
+        });
+        assert!(!history.redo(&mut doc));
+    }
 }

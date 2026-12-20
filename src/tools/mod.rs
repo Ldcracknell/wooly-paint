@@ -1549,4 +1549,237 @@ mod tests {
         assert_eq!(bbox, Some((3, 2, 5, 4)));
         assert_eq!(mask.iter().filter(|&&v| v != 0).count(), 20);
     }
+
+    #[test]
+    fn t21_tool_kind_uniqueness() {
+        use std::collections::HashSet;
+        let all = [
+            ToolKind::Brush,
+            ToolKind::Pixel,
+            ToolKind::Eraser,
+            ToolKind::Eyedropper,
+            ToolKind::Fill,
+            ToolKind::Line,
+            ToolKind::Rect,
+            ToolKind::Ellipse,
+            ToolKind::SelectRect,
+            ToolKind::MagicSelect,
+            ToolKind::Move,
+            ToolKind::Hand,
+        ];
+        let mut names = HashSet::new();
+        let mut indices = HashSet::new();
+        for tool in all {
+            assert!(names.insert(tool.display_name()));
+            assert!(indices.insert(tool.dropdown_index()));
+        }
+        assert_eq!(indices.len(), 12);
+        assert!((0..12).all(|i| indices.contains(&i)));
+    }
+
+    #[test]
+    fn t21_stroke_line_spaced_cached_paint_clip_and_erase() {
+        let mut layer = Layer::new(64, 64, "test");
+        let mut cache = BrushStampCache::new();
+        let mut next_dist = 0.0;
+        let clip = Selection::Rect(0, 0, 40, 64);
+
+        let dirty = stroke_line_spaced_cached(
+            &mut layer,
+            10.0,
+            10.0,
+            55.0,
+            10.0,
+            3.0,
+            0.9,
+            [255, 0, 0, 255],
+            false,
+            Some(&clip),
+            &mut next_dist,
+            &mut cache,
+        );
+        assert!(dirty.is_some());
+        assert_eq!(layer.pixel_premul(20, 10)[3], 255);
+        assert_eq!(layer.pixel_premul(50, 10)[3], 0);
+
+        let mut next_erase = 0.0;
+        stroke_line_spaced_cached(
+            &mut layer,
+            10.0,
+            10.0,
+            30.0,
+            10.0,
+            3.0,
+            0.9,
+            [0, 0, 0, 255],
+            true,
+            None,
+            &mut next_erase,
+            &mut cache,
+        );
+        assert!(layer.pixel_premul(20, 10)[3] < 255);
+    }
+
+    #[test]
+    fn t21_stroke_quadratic_spaced_cached_curve_and_degenerate() {
+        let mut layer = Layer::new(64, 64, "test");
+        let mut cache = BrushStampCache::new();
+        let mut next_dist = 0.0;
+        let dirty = stroke_quadratic_spaced_cached(
+            &mut layer,
+            10.0,
+            50.0,
+            32.0,
+            10.0,
+            54.0,
+            50.0,
+            2.5,
+            1.0,
+            [0, 128, 255, 255],
+            false,
+            None,
+            &mut next_dist,
+            &mut cache,
+        );
+        assert!(dirty.is_some());
+        // Quadratic midpoint at t=0.5 is (32, 30), off the chord y=50
+        assert!(layer.pixel_premul(32, 30)[3] > 0);
+        assert_eq!(layer.pixel_premul(32, 50)[3], 0);
+
+        let mut layer2 = Layer::new(32, 32, "deg");
+        let mut next2 = 0.0;
+        let _ = stroke_quadratic_spaced_cached(
+            &mut layer2,
+            16.0,
+            16.0,
+            16.0,
+            16.0,
+            16.0,
+            16.0,
+            2.0,
+            1.0,
+            [255, 0, 0, 255],
+            false,
+            None,
+            &mut next2,
+            &mut cache,
+        );
+    }
+
+    #[test]
+    fn t21_stroke_line_square_diagonal_clip_and_erase() {
+        let mut layer = Layer::new(40, 40, "sq");
+        let clip = Selection::Rect(0, 0, 30, 40);
+        let dirty = stroke_line_square(
+            &mut layer,
+            5.0,
+            5.0,
+            35.0,
+            35.0,
+            1.0,
+            [255, 0, 0, 255],
+            false,
+            Some(&clip),
+        );
+        assert!(dirty.is_some());
+        assert_eq!(layer.pixel_premul(15, 15), [255, 0, 0, 255]);
+        assert_eq!(layer.pixel_premul(35, 35), [0, 0, 0, 0]);
+
+        stroke_line_square(
+            &mut layer,
+            5.0,
+            5.0,
+            25.0,
+            25.0,
+            1.0,
+            [0, 0, 0, 255],
+            true,
+            None,
+        );
+        assert_eq!(layer.pixel_premul(15, 15)[3], 0);
+    }
+
+    #[test]
+    fn t22_region_tight_bbox_and_hint() {
+        assert_eq!(region_tight_bbox(&[0u8; 16], 4, 4), None);
+
+        let mut mask = vec![0u8; 16];
+        mask[5] = 1; // (1, 1)
+        assert_eq!(region_tight_bbox(&mask, 4, 4), Some((1, 1, 1, 1)));
+        mask[10] = 1; // (2, 2)
+        assert_eq!(region_tight_bbox(&mask, 4, 4), Some((1, 1, 2, 2)));
+
+        assert_eq!(
+            region_tight_bbox_or_hint(&mask, 4, 4, Some((0, 0, 4, 4))),
+            Some((0, 0, 4, 4))
+        );
+        assert_eq!(
+            region_tight_bbox_or_hint(&mask, 4, 4, None),
+            Some((1, 1, 2, 2))
+        );
+    }
+
+    #[test]
+    fn t22_copy_and_clear_region_masked() {
+        let mut layer = Layer::new(4, 4, "mask");
+        layer.pixels = [200, 100, 50, 255].repeat(16);
+        let mut mask = vec![0u8; 16];
+        mask[5] = 1; // (1, 1)
+
+        let copied = copy_region_masked(&layer, &mask, 1, 1, 2, 2);
+        assert_eq!(copied.len(), 16);
+        assert_eq!(&copied[0..4], &[200, 100, 50, 255]);
+        assert_eq!(&copied[4..8], &[0, 0, 0, 0]);
+
+        clear_region_masked_rect(&mut layer, &mask, 0, 0, 10, 10);
+        assert_eq!(layer.pixel_premul(1, 1), [0, 0, 0, 0]);
+        assert_eq!(layer.pixel_premul(0, 0), [200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn t22_copy_clear_paste_rect() {
+        let mut layer = Layer::new(4, 4, "rect");
+        let i = layer.idx(1, 1);
+        layer.pixels[i..i + 4].copy_from_slice(&[10, 20, 30, 255]);
+
+        let copied = copy_rect(&layer, 1, 1, 2, 2);
+        assert_eq!(copied.len(), 16);
+        assert_eq!(&copied[0..4], &[10, 20, 30, 255]);
+
+        clear_rect(&mut layer, 1, 1, 2, 2);
+        assert_eq!(layer.pixel_premul(1, 1), [0, 0, 0, 0]);
+
+        // paste_rect skips alpha == 0 pixels and clamps out-of-bounds
+        let data = [
+            255, 0, 0, 0, // skipped (alpha 0)
+            0, 255, 0, 255, // painted at (2, 1)
+        ];
+        paste_rect(&mut layer, 1, 1, 2, 1, &data);
+        assert_eq!(layer.pixel_premul(1, 1), [0, 0, 0, 0]);
+        assert_eq!(layer.pixel_premul(2, 1), [0, 255, 0, 255]);
+
+        paste_rect(&mut layer, 10, 10, 2, 2, &[255; 16]);
+        assert_eq!(layer.pixel_premul(2, 1), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn t22_sample_composite_premul_cases() {
+        let comp = [
+            0, 0, 0, 0, // (0,0) transparent
+            10, 20, 30, 255, // (1,0) opaque
+            64, 0, 0, 128, // (0,1) semitransparent premul
+            0, 0, 0, 255, // (1,1)
+        ];
+        assert_eq!(sample_composite_premul(&comp, 2, 2, 0, 0), Some([0, 0, 0, 0]));
+        assert_eq!(
+            sample_composite_premul(&comp, 2, 2, 1, 0),
+            Some([10, 20, 30, 255])
+        );
+        let semi = sample_composite_premul(&comp, 2, 2, 0, 1).unwrap();
+        assert_eq!(semi[3], 128);
+        assert!((semi[0] as i32 - 128).abs() <= 1);
+        assert_eq!(sample_composite_premul(&comp, 2, 2, -1, 0), None);
+        assert_eq!(sample_composite_premul(&comp, 2, 2, 2, 0), None);
+        assert_eq!(sample_composite_premul(&comp, 2, 2, 0, 2), None);
+    }
 }

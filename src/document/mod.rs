@@ -516,4 +516,297 @@ mod tests {
         assert_eq!(entries[0].y, 34);
         assert_eq!(entries[0].blend, BlendMode::Multiply);
     }
+
+    #[test]
+    fn t14_add_layer_appends_and_selects() {
+        let mut doc = Document::new(10, 10);
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.active_layer, 0);
+        doc.add_layer();
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(doc.layers[1].name, "Layer 2");
+        assert_eq!(doc.active_layer, 1);
+    }
+
+    #[test]
+    fn t14_remove_layer_bounds_and_active_clamping() {
+        let mut doc = Document::new(10, 10);
+        assert!(!doc.remove_layer(0));
+        doc.add_layer();
+        doc.add_layer();
+        assert!(!doc.remove_layer(10));
+
+        // Active is 2; removing index 0 shifts active to 1
+        assert!(doc.remove_layer(0));
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(doc.active_layer, 1);
+
+        // Removing active last layer clamps active to 0
+        assert!(doc.remove_layer(1));
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.active_layer, 0);
+    }
+
+    #[test]
+    fn t14_move_layer_noop_bounds_and_active_crossing() {
+        let mut doc = Document::new(10, 10);
+        doc.add_layer();
+        doc.add_layer();
+        let ids: Vec<String> = doc.layers.iter().map(|l| l.name.clone()).collect();
+        doc.move_layer(0, 0);
+        doc.move_layer(5, 0);
+        doc.move_layer(0, 5);
+        assert_eq!(
+            doc.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>(),
+            ids
+        );
+
+        // Track active layer when moving active itself
+        doc.active_layer = 2;
+        doc.move_layer(2, 0);
+        assert_eq!(doc.active_layer, 0);
+
+        // Crossing active layer from below -> active decrements
+        doc.active_layer = 1;
+        doc.move_layer(0, 2);
+        assert_eq!(doc.active_layer, 0);
+
+        // Crossing active layer from above -> active increments
+        doc.active_layer = 1;
+        doc.move_layer(2, 0);
+        assert_eq!(doc.active_layer, 2);
+    }
+
+    #[test]
+    fn t14_merge_down_validation_and_active_update() {
+        let mut doc = Document::new(2, 2);
+        assert!(!doc.merge_down(0));
+        assert!(!doc.merge_down(1));
+
+        doc.add_layer();
+        doc.layers[1].pixels.copy_from_slice(&[255, 0, 0, 255].repeat(4));
+        doc.active_layer = 1;
+        assert!(doc.merge_down(1));
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.active_layer, 0);
+        assert_eq!(&doc.layers[0].pixels[0..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn t15_resize_grow_and_shrink_top_left() {
+        let mut doc = Document::new(2, 2);
+        for y in 0..2 {
+            for x in 0..2 {
+                let i = (y * 2 + x) * 4;
+                doc.layers[0].pixels[i..i + 4].copy_from_slice(&[x as u8 + 1, y as u8 + 1, 9, 255]);
+            }
+        }
+        doc.resize_canvas(4, 3);
+        assert_eq!((doc.width, doc.height), (4, 3));
+        assert_eq!(doc.layers[0].pixel_premul(0, 0), [1, 1, 9, 255]);
+        assert_eq!(doc.layers[0].pixel_premul(1, 1), [2, 2, 9, 255]);
+        assert_eq!(doc.layers[0].pixel_premul(2, 0), [0, 0, 0, 0]);
+        assert_eq!(doc.layers[0].pixel_premul(0, 2), [0, 0, 0, 0]);
+
+        doc.resize_canvas(1, 2);
+        assert_eq!((doc.width, doc.height), (1, 2));
+        assert_eq!(doc.layers[0].pixels.len(), 8);
+        assert_eq!(doc.layers[0].pixel_premul(0, 0), [1, 1, 9, 255]);
+        assert_eq!(doc.layers[0].pixel_premul(0, 1), [1, 2, 9, 255]);
+    }
+
+    #[test]
+    fn t15_flip_x_and_flip_y_asymmetric() {
+        let mut doc = Document::new(3, 2);
+        for y in 0..2u32 {
+            for x in 0..3u32 {
+                let i = doc.layers[0].idx(x, y);
+                doc.layers[0].pixels[i..i + 4].copy_from_slice(&[x as u8, y as u8, 50, 255]);
+            }
+        }
+        doc.flip_x();
+        assert_eq!(doc.layers[0].pixel_premul(0, 0), [2, 0, 50, 255]);
+        assert_eq!(doc.layers[0].pixel_premul(1, 0), [1, 0, 50, 255]);
+        assert_eq!(doc.layers[0].pixel_premul(2, 0), [0, 0, 50, 255]);
+
+        doc.flip_y();
+        assert_eq!(doc.layers[0].pixel_premul(0, 0), [2, 1, 50, 255]);
+        assert_eq!(doc.layers[0].pixel_premul(2, 1), [0, 0, 50, 255]);
+    }
+
+    #[test]
+    fn t15_rotate_90cw_exact_and_four_rotations_identity() {
+        let mut doc = Document::new(3, 2);
+        for y in 0..2u32 {
+            for x in 0..3u32 {
+                let i = doc.layers[0].idx(x, y);
+                doc.layers[0].pixels[i..i + 4].copy_from_slice(&[x as u8, y as u8, 77, 255]);
+            }
+        }
+        let orig = doc.layers[0].pixels.clone();
+
+        doc.rotate_90_cw();
+        assert_eq!((doc.width, doc.height), (2, 3));
+        assert_eq!(doc.layers[0].pixel_premul(1, 0), [0, 0, 77, 255]);
+        assert_eq!(doc.layers[0].pixel_premul(1, 2), [2, 0, 77, 255]);
+        assert_eq!(doc.layers[0].pixel_premul(0, 0), [0, 1, 77, 255]);
+        assert_eq!(doc.layers[0].pixel_premul(0, 2), [2, 1, 77, 255]);
+
+        doc.rotate_90_cw();
+        doc.rotate_90_cw();
+        doc.rotate_90_cw();
+        assert_eq!((doc.width, doc.height), (3, 2));
+        assert_eq!(doc.layers[0].pixels, orig);
+    }
+
+    #[test]
+    fn t16_ora_roundtrip() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t16_ora_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("test.ora");
+
+        let mut doc = Document::new(4, 3);
+        doc.add_layer();
+        doc.layers[1].name = "A & <B> \"1\"".to_string();
+        doc.layers[1].opacity = 0.5;
+        doc.layers[1].visible = false;
+        doc.layers[1].blend = BlendMode::Multiply;
+        doc.layers[1].pixels = [200, 100, 50, 255].repeat(12);
+
+        doc.add_layer();
+        doc.layers[2].name = "Additive".to_string();
+        doc.layers[2].blend = BlendMode::Add;
+        doc.layers[2].pixels = [10, 20, 30, 255].repeat(12);
+
+        doc.save_ora(&path).expect("save ora");
+        let loaded = Document::load_ora(&path).expect("load ora");
+
+        assert_eq!((loaded.width, loaded.height), (4, 3));
+        assert_eq!(loaded.layers.len(), 3);
+        assert_eq!(loaded.layers[1].name, "A & <B> \"1\"");
+        assert!((loaded.layers[1].opacity - 0.5).abs() < 1e-6);
+        assert!(!loaded.layers[1].visible);
+        assert_eq!(loaded.layers[1].blend, BlendMode::Multiply);
+        assert_eq!(loaded.layers[1].pixels, doc.layers[1].pixels);
+        assert_eq!(loaded.layers[2].blend, BlendMode::Add);
+        assert_eq!(loaded.layers[2].pixels, doc.layers[2].pixels);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t16_ora_offset_clipping() {
+        use zip::write::{SimpleFileOptions, ZipWriter};
+        use zip::CompressionMethod;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t16_ora_off_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("offset.ora");
+
+        let img: RgbaImage =
+            ImageBuffer::from_raw(2, 2, [255, 0, 0, 255].repeat(4)).expect("2x2 img");
+        let mut png_buf = Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
+        let png_bytes = png_buf.into_inner();
+
+        let xml = r#"<?xml version='1.0' encoding='UTF-8'?>
+<image version="0.0.3" w="4" h="4">
+  <stack>
+    <layer name="Pos" src="data/l.png" x="3" y="2" opacity="1.0" visibility="visible" composite-op="svg:src-over"/>
+    <layer name="Neg" src="data/l.png" x="-1" y="-1" opacity="1.0" visibility="visible" composite-op="svg:src-over"/>
+  </stack>
+</image>"#;
+
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("stack.xml", opts).unwrap();
+        zip.write_all(xml.as_bytes()).unwrap();
+        zip.start_file("data/l.png", opts).unwrap();
+        zip.write_all(&png_bytes).unwrap();
+        zip.finish().unwrap();
+
+        let loaded = Document::load_ora(&path).expect("load offset ora");
+        assert_eq!(loaded.layers.len(), 2);
+        // Bottom layer in stack.xml is reversed to index 0 ("Neg" at -1,-1 -> only (0,0) visible)
+        assert_eq!(loaded.layers[0].pixel_premul(0, 0), [255, 0, 0, 255]);
+        assert_eq!(loaded.layers[0].pixel_premul(1, 0), [0, 0, 0, 0]);
+        assert_eq!(loaded.layers[0].pixel_premul(0, 1), [0, 0, 0, 0]);
+        // Top layer ("Pos" at 3,2 -> only (3,2) and (3,3) visible)
+        assert_eq!(loaded.layers[1].pixel_premul(3, 2), [255, 0, 0, 255]);
+        assert_eq!(loaded.layers[1].pixel_premul(3, 3), [255, 0, 0, 255]);
+        assert_eq!(loaded.layers[1].pixel_premul(2, 2), [0, 0, 0, 0]);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t16_raster_png_and_jpeg_io() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t16_raster_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut doc = Document::new(16, 16);
+        doc.layers[0].pixels.fill(0);
+        let i = doc.layers[0].idx(0, 0);
+        doc.layers[0].pixels[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+
+        let png_path = temp_dir.join("out.png");
+        doc.save_raster_image(&png_path).unwrap();
+        let loaded_png = Document::load_raster_image(&png_path).unwrap();
+        assert_eq!(loaded_png.layers[0].pixel_premul(0, 0), [255, 0, 0, 255]);
+        assert_eq!(loaded_png.layers[0].pixel_premul(15, 15), [0, 0, 0, 0]);
+
+        let jpg_path = temp_dir.join("out.jpg");
+        doc.save_raster_image(&jpg_path).unwrap();
+        let loaded_jpg = Document::load_raster_image(&jpg_path).unwrap();
+        let white_px = loaded_jpg.layers[0].pixel_premul(15, 15);
+        assert!(white_px[0] >= 250 && white_px[1] >= 250 && white_px[2] >= 250 && white_px[3] == 255);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t17_xml_escape_unescape_roundtrip() {
+        assert_eq!(xml_escape("&<>\"'"), "&amp;&lt;&gt;&quot;'");
+        assert_eq!(xml_unescape("&amp;&lt;&gt;&quot;&apos;"), "&<>\"'");
+        let raw = "Layer & <1> \"test\"";
+        assert_eq!(xml_unescape(&xml_escape(raw)), raw);
+    }
+
+    #[test]
+    fn t17_make_thumbnail_sizes() {
+        let small = RgbaImage::from_fn(80, 60, |_x, _y| image::Rgba([255, 0, 0, 255]));
+        assert_eq!(make_thumbnail(&small, 100).dimensions(), (80, 60));
+
+        let large = RgbaImage::from_fn(400, 200, |_x, _y| image::Rgba([0, 255, 0, 255]));
+        assert_eq!(make_thumbnail(&large, 100).dimensions(), (100, 50));
+    }
+
+    #[test]
+    fn t17_parse_image_dims_cases() {
+        assert_eq!(parse_image_dims(r#"<image w='100' h='200' />"#).unwrap(), (100, 200));
+        assert!(parse_image_dims(r#"<other>content</other>"#).is_err());
+        assert!(parse_image_dims(r#"<image h='200' />"#).is_err());
+        assert!(parse_image_dims(r#"<image w='abc' h='200' />"#).is_err());
+    }
+
+    #[test]
+    fn t17_parse_layer_entries_defaults_hidden_and_word_boundary() {
+        let xml = r#"<layer src="img.png" /><layerfoo name="bad"/><layer src="h.png" visibility="hidden" composite-op="svg:plus"/>"#;
+        let entries = parse_layer_entries(xml);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "Layer");
+        assert_eq!(entries[0].opacity, 1.0);
+        assert!(entries[0].visible);
+        assert_eq!(entries[0].blend, BlendMode::Normal);
+        assert_eq!((entries[0].x, entries[0].y), (0, 0));
+        assert!(!entries[1].visible);
+        assert_eq!(entries[1].blend, BlendMode::Add);
+    }
 }

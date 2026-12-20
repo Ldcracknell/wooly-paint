@@ -515,4 +515,125 @@ mod tests {
         assert!(book.entries.iter().any(|e| e.name == "Pico-8"));
         assert!(!book.merge_missing_builtin_presets());
     }
+
+    #[test]
+    fn t19_from_loaded_filters_truncates_clamps_and_falls_back() {
+        let long_colors = vec![[1, 2, 3, 255]; MAX_COLORS_PER_PALETTE + 20];
+        let book = PaletteBook::from_loaded(
+            vec![
+                NamedPalette::new("", vec![[0, 0, 0, 255]]),
+                NamedPalette::new("Empty", vec![]),
+                NamedPalette::new("Valid", long_colors),
+            ],
+            99,
+        );
+        assert_eq!(book.entries.len(), 1);
+        assert_eq!(book.entries[0].name, "Valid");
+        assert_eq!(book.entries[0].colors.len(), MAX_COLORS_PER_PALETTE);
+        assert_eq!(book.active, 0);
+
+        let fallback = PaletteBook::from_loaded(vec![NamedPalette::new("", vec![])], 0);
+        assert_eq!(fallback, PaletteBook::new_builtin_only());
+    }
+
+    #[test]
+    fn t19_append_color_to_active_respects_limit() {
+        let mut book = PaletteBook::new_builtin_only();
+        let initial = book.active_colors().len();
+        for i in 0..(MAX_COLORS_PER_PALETTE - initial) {
+            assert!(book.append_color_to_active([i as u8, 0, 0, 255]));
+        }
+        assert_eq!(book.active_colors().len(), MAX_COLORS_PER_PALETTE);
+        assert!(!book.append_color_to_active([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn t19_push_duplicate_new_rename_and_remove_protections() {
+        let mut book = PaletteBook::new_builtin_only();
+        book.push_palette("  Trimmed  ", vec![[1, 2, 3, 255]]);
+        assert_eq!(book.active_palette().name, "Trimmed");
+        book.push_palette("   ", vec![[4, 5, 6, 255]]);
+        assert_eq!(book.active_palette().name, "Imported");
+
+        assert!(book.duplicate_entry(0));
+        assert_eq!(book.active_palette().name, "Copy of Default");
+        assert!(!book.duplicate_entry(999));
+
+        book.new_empty_swatch();
+        assert_eq!(book.active_palette().name, "New palette");
+        assert_eq!(book.active_colors(), &[[0, 0, 0, 255]]);
+
+        assert!(!book.remove_at(0));
+        let idx = book.active;
+        assert!(book.rename(idx, "  Renamed  "));
+        assert_eq!(book.entries[idx].name, "Renamed");
+        assert!(!book.rename(idx, "   "));
+        assert!(!book.rename(999, "Nope"));
+
+        assert!(book.remove_at(idx));
+        assert_eq!(book.active, idx - 1);
+
+        let custom = book.entries.len();
+        book.push_palette("Two", vec![[0, 0, 0, 255], [255, 255, 255, 255]]);
+        assert!(book.remove_color_at(custom, 0));
+        assert!(!book.remove_color_at(custom, 0));
+        assert_eq!(book.entries[custom].colors.len(), 1);
+    }
+
+    #[test]
+    fn t20_format_hex_palette_roundtrip() {
+        let colors = [
+            [0xff, 0x00, 0x00, 255],
+            [0x12, 0x34, 0x56, 0x80],
+        ];
+        let text = format_hex_palette(&colors);
+        assert_eq!(text, "#ff0000\n#12345680\n");
+        let parsed = parse_hex_palette_text(&text).unwrap();
+        assert_eq!(parsed, colors);
+    }
+
+    #[test]
+    fn t20_parse_hex_palette_text_comments_and_whitespace() {
+        let input = "; comment\n\n#ff0000, #00ff00  0000ff\n#fff";
+        let colors = parse_hex_palette_text(input).unwrap();
+        assert_eq!(
+            colors,
+            vec![
+                [0xff, 0x00, 0x00, 255],
+                [0x00, 0xff, 0x00, 255],
+                [0x00, 0x00, 0xff, 255],
+                [0xff, 0xff, 0xff, 255],
+            ]
+        );
+    }
+
+    #[test]
+    fn t20_parse_hex_palette_text_4digit_rgba() {
+        assert_eq!(
+            parse_hex_palette_text("#f08a").unwrap(),
+            vec![[0xff, 0x00, 0x88, 0xaa]]
+        );
+    }
+
+    #[test]
+    fn t20_parse_hex_palette_text_errors() {
+        assert!(parse_hex_palette_text("").is_err());
+        assert!(parse_hex_palette_text("; only comment\n").is_err());
+        assert!(parse_hex_palette_text("#ffgg00").is_err());
+
+        let too_many: Vec<[u8; 4]> = (0..=MAX_COLORS_PER_PALETTE)
+            .map(|i| [i as u8, 0, 0, 255])
+            .collect();
+        let err = parse_hex_palette_text(&format_hex_palette(&too_many)).unwrap_err();
+        assert!(err.contains("Too many colors"));
+    }
+
+    #[test]
+    fn t20_parse_hex_color_input_edge_cases() {
+        assert_eq!(parse_hex_color_input(""), None);
+        assert_eq!(parse_hex_color_input("   "), None);
+        assert_eq!(parse_hex_color_input("#ab"), None);
+        assert_eq!(parse_hex_color_input("#gg00"), None);
+        assert_eq!(parse_hex_color_input("#f08a"), Some([0xff, 0x00, 0x88, 0xaa]));
+    }
 }

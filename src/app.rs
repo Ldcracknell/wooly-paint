@@ -7564,3 +7564,215 @@ fn register_window_menu_actions(
 fn app_add_action(window: &libadwaita::ApplicationWindow, action: &gio::SimpleAction) {
     window.add_action(action);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t23_rgb_hsv_roundtrip() {
+        let colors = [
+            [255u8, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+            [0, 255, 255, 255],
+            [255, 0, 255, 255],
+            [0, 0, 0, 255],
+            [255, 255, 255, 255],
+            [128, 128, 128, 255],
+        ];
+        for c in colors {
+            let (h, s, v) = rgb_bytes_to_hsv(c);
+            let (r, g, b) = hsv_to_rgb01(h, s, v);
+            assert!((u8_chan(r) as i32 - c[0] as i32).abs() <= 1);
+            assert!((u8_chan(g) as i32 - c[1] as i32).abs() <= 1);
+            assert!((u8_chan(b) as i32 - c[2] as i32).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn t23_sv_on_hue_plane_cases() {
+        assert_eq!(sv_on_hue_plane_for_rgb(0.0, [0, 0, 0, 255]), (0.0, 0.0));
+        assert_eq!(sv_on_hue_plane_for_rgb(0.5, [0, 0, 0, 255]), (0.0, 0.0));
+
+        let (gs, gv) = sv_on_hue_plane_for_rgb(0.25, [128, 128, 128, 255]);
+        assert_eq!(gs, 0.0);
+        assert!((gv - 128.0 / 255.0).abs() < 1e-6);
+
+        let (rs, rv) = sv_on_hue_plane_for_rgb(0.0, [255, 0, 0, 255]);
+        assert!((rs - 1.0).abs() < 1e-6);
+        assert!((rv - 1.0).abs() < 1e-6);
+
+        let (ps, pv) = sv_on_hue_plane_for_rgb(0.33, [255, 100, 50, 255]);
+        assert!((0.0..=1.0).contains(&ps));
+        assert!((0.0..=1.0).contains(&pv));
+    }
+
+    #[test]
+    fn t23_u8_chan_clamping() {
+        assert_eq!(u8_chan(-1.0), 0);
+        assert_eq!(u8_chan(0.0), 0);
+        assert_eq!(u8_chan(0.5), 128);
+        assert_eq!(u8_chan(1.0), 255);
+        assert_eq!(u8_chan(1.5), 255);
+    }
+
+    #[test]
+    fn t23_tool_dropdown_formatting() {
+        let tools = [
+            ToolKind::Brush,
+            ToolKind::Pixel,
+            ToolKind::Eraser,
+            ToolKind::Eyedropper,
+            ToolKind::Fill,
+            ToolKind::Line,
+            ToolKind::Rect,
+            ToolKind::Ellipse,
+            ToolKind::SelectRect,
+            ToolKind::MagicSelect,
+            ToolKind::Move,
+            ToolKind::Hand,
+        ];
+        for tool in tools {
+            assert_eq!(
+                tool_dropdown_model_string(tool, None),
+                format!("{}\t", tool.display_name())
+            );
+            assert_eq!(
+                tool_dropdown_model_string(tool, Some('x')),
+                format!("{}\tX", tool.display_name())
+            );
+            assert_eq!(tool_for_display_name(tool.display_name()), Some(tool));
+        }
+        assert_eq!(tool_for_display_name("Unknown"), None);
+    }
+
+    #[test]
+    fn t23_filename_sanitization_and_recent_label() {
+        assert_eq!(sanitize_palette_filename_base("hello world"), "hello_world");
+        assert_eq!(sanitize_palette_filename_base("test-file_v1"), "test-file_v1");
+        assert_eq!(sanitize_palette_filename_base(""), "palette");
+        assert_eq!(sanitize_palette_filename_base("@#$%"), "____");
+        assert_eq!(recent_file_menu_label(Path::new("/tmp/test.txt")), "test.txt");
+    }
+
+    #[test]
+    fn t23_selection_rects_and_color_scheme_roundtrip() {
+        assert!(selection_rect_clipped(10.0, 10.0, 50.0, 50.0, 100, 100).is_some());
+        assert!(selection_rect_clipped(-20.0, -20.0, -5.0, -5.0, 100, 100).is_none());
+
+        let p = brush_point_rect(50.0, 50.0, 10.0);
+        assert_eq!(p, (38, 38, 24, 24));
+        let s = brush_segment_rect(0.0, 0.0, 100.0, 100.0, 5.0);
+        assert!(s.2 > 100 && s.3 > 100);
+        let q = brush_quadratic_rect(0.0, 0.0, 50.0, -10.0, 100.0, 100.0, 5.0);
+        assert!(q.1 < -10 && q.2 > 100 && q.3 > 110);
+        let l = pixel_line_rect(10.0, 20.0, 30.0, 40.0, 2.0);
+        assert!(l.2 > 20 && l.3 > 20);
+
+        assert_eq!(color_scheme_from_menu_value("light"), ColorScheme::ForceLight);
+        assert_eq!(menu_value_for_color_scheme(ColorScheme::ForceLight), "light");
+        assert_eq!(color_scheme_from_menu_value("dark"), ColorScheme::ForceDark);
+        assert_eq!(menu_value_for_color_scheme(ColorScheme::ForceDark), "dark");
+        assert_eq!(color_scheme_from_menu_value("default"), ColorScheme::Default);
+        assert_eq!(menu_value_for_color_scheme(ColorScheme::Default), "default");
+    }
+
+    #[test]
+    fn t24_quad_doc_rotated_and_zero_scale() {
+        let mut f = FloatingSelection::new_pasted(10, 10, vec![], 0.0, 0.0);
+        f.angle_deg = 90.0;
+        let pts = floating_quad_doc(&f);
+        assert!((pts[0].0 - 10.0).abs() < 1e-6 && (pts[0].1 - 0.0).abs() < 1e-6);
+        assert!((pts[1].0 - 10.0).abs() < 1e-6 && (pts[1].1 - 10.0).abs() < 1e-6);
+        assert!((pts[2].0 - 0.0).abs() < 1e-6 && (pts[2].1 - 10.0).abs() < 1e-6);
+        assert!((pts[3].0 - 0.0).abs() < 1e-6 && (pts[3].1 - 0.0).abs() < 1e-6);
+        assert!(doc_point_in_floating(5.0, 5.0, &f));
+
+        let mut f_zero = FloatingSelection::new_pasted(10, 10, vec![], 0.0, 0.0);
+        f_zero.scale_x = 0.0;
+        assert!(!doc_point_in_floating(5.0, 5.0, &f_zero));
+
+        let mut f_neg = FloatingSelection::new_pasted(10, 10, vec![], 0.0, 0.0);
+        f_neg.scale_x = -1.0;
+        assert!(!doc_point_in_floating(5.0, 5.0, &f_neg));
+    }
+
+    #[test]
+    fn t24_dist_point_seg_and_center() {
+        let a = (0.0, 0.0);
+        let b = (3.0, 4.0);
+        assert!((dist_point(a, b) - 5.0).abs() < 1e-6);
+        assert!((dist_seg((1.5, 2.0), a, b) - 0.0).abs() < 1e-6);
+        assert!((dist_seg((0.0, 5.0), a, a) - 5.0).abs() < 1e-6);
+        let f = FloatingSelection::new_pasted(10, 10, vec![], 2.0, 4.0);
+        let c = floating_transform_center(&f);
+        assert!((c.0 - 7.0).abs() < 1e-6 && (c.1 - 9.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn t24_float_press_types() {
+        let f = FloatingSelection::new_pasted(100, 100, vec![], 0.0, 0.0);
+        assert_eq!(float_press_at(50.0, -22.0, 1.0, &f), FloatPress::Rotate);
+        assert_eq!(float_press_at(100.0, 0.0, 1.0, &f), FloatPress::Corner(1));
+        assert_eq!(float_press_at(100.0, 50.0, 1.0, &f), FloatPress::Edge(1));
+        assert_eq!(float_press_at(50.0, 50.0, 1.0, &f), FloatPress::Body);
+        assert_eq!(float_press_at(200.0, 200.0, 1.0, &f), FloatPress::Outside);
+    }
+
+    #[test]
+    fn t24_resize_corner_and_edge_and_flip() {
+        let f = FloatingSelection::new_pasted(100, 100, vec![], 0.0, 0.0);
+        let m = floating_image_to_doc_matrix(&f);
+        let opp_anchor = m.transform_point(0.0, 100.0); // opposite of corner 1 (100, 0)
+
+        let mut f2 = f.clone();
+        apply_floating_resize_corner(&mut f2, 1, opp_anchor, (200.0, 0.0));
+        assert!((f2.scale_x - 2.0).abs() < 1e-6);
+        assert!((f2.scale_y - 1.0).abs() < 1e-6);
+        assert!(!f2.flip_h && !f2.flip_v);
+        let new_opp = floating_image_to_doc_matrix(&f2).transform_point(0.0, 100.0);
+        assert!((new_opp.0 - opp_anchor.0).abs() < 1e-6 && (new_opp.1 - opp_anchor.1).abs() < 1e-6);
+
+        // Drag corner 1 left past anchor x=0 -> flips horizontally
+        let mut f3 = f.clone();
+        apply_floating_resize_corner(&mut f3, 1, opp_anchor, (-50.0, 0.0));
+        assert!(f3.flip_h);
+
+        // Edge 1 (right edge) anchored at opposite left midpoint
+        let (ax, ay) = edge_anchor_local_for_resize(1, 100.0, 100.0);
+        let edge_anchor = m.transform_point(ax, ay);
+        let mut f4 = f.clone();
+        apply_floating_resize_edge(&mut f4, 1, edge_anchor, (150.0, 50.0));
+        assert!((f4.scale_x - 1.5).abs() < 1e-6);
+        assert!((f4.scale_y - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn t24_cairo_stride_tight() {
+        // 2x1 BGRA with 12-byte stride (4 bytes padding at end of row)
+        let src = vec![
+            0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xAA, 0xDE, 0xAD, 0xBE, 0xEF,
+        ];
+        let out = cairo_stride_to_premul_rgba_tight(&src, 2, 1, 12);
+        assert_eq!(out, vec![0x33, 0x22, 0x11, 0xFF, 0x66, 0x55, 0x44, 0xAA]);
+    }
+
+    #[test]
+    fn t24_rasterize_floating_to_premul_cases() {
+        let data = [200u8, 100, 50, 255].repeat(4);
+        let f = FloatingSelection::new_pasted(2, 2, data.clone(), 5.0, 6.0);
+        let (x, y, rw, rh, premul) = rasterize_floating_to_premul(&f).expect("rasterize");
+        assert_eq!((x, y, rw, rh), (5, 6, 2, 2));
+        assert_eq!(premul, data);
+
+        let mut f_huge = FloatingSelection::new_pasted(10, 10, vec![255u8; 400], 0.0, 0.0);
+        f_huge.scale_x = 1000.0;
+        assert!(rasterize_floating_to_premul(&f_huge).is_none());
+
+        let mut f_neg = FloatingSelection::new_pasted(10, 10, vec![255u8; 400], 0.0, 0.0);
+        f_neg.scale_x = -1.0;
+        assert!(rasterize_floating_to_premul(&f_neg).is_none());
+    }
+}

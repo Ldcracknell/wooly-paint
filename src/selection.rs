@@ -135,3 +135,120 @@ pub fn region_mask_outline_segments(mask: &[u8], rw: u32, rh: u32) -> Vec<Region
 
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t02_rect_bounds_inclusive_exclusive() {
+        let rect = Selection::Rect(10, 10, 5, 5); // [10, 15) x [10, 15)
+        assert!(rect.contains_point(10.0, 10.0));
+        assert!(rect.contains_point(10.0, 10.5));
+        assert!(!rect.contains_point(15.0, 10.0));
+        assert!(!rect.contains_point(10.0, 15.0));
+        assert!(rect.contains_point(12.5, 12.5));
+        assert!(!rect.contains_point(-1.0, 10.0));
+        assert!(!rect.contains_point(10.0, -1.0));
+        assert!(!rect.contains_point(20.0, 10.0));
+        assert!(!rect.contains_point(10.0, 20.0));
+    }
+
+    #[test]
+    fn t02_rect_fractional_floor() {
+        let rect = Selection::Rect(1, 1, 1, 1); // [1, 2) x [1, 2)
+        assert!(rect.contains_point(1.99, 1.99));
+        assert!(!rect.contains_point(2.0, 2.0));
+        assert!(!rect.contains_point(-0.01, 1.5));
+        assert!(rect.contains_point(1.999, 1.999));
+        assert!(!rect.contains_point(2.000, 1.5));
+    }
+
+    #[test]
+    fn t02_region_mask_nonzero_zero() {
+        let mut mask = vec![0u8; 4];
+        mask[3] = 1; // (1, 1)
+        let region = Selection::Region {
+            width: 2,
+            height: 2,
+            mask,
+            tight_bbox: None,
+            outline_segments: vec![],
+        };
+        assert!(region.contains_point(1.0, 1.0));
+        assert!(!region.contains_point(0.0, 1.0));
+        assert!(!region.contains_point(1.0, 0.0));
+        assert!(!region.contains_point(0.0, 0.0));
+        assert!(!region.contains_point(-1.0, 0.0));
+        assert!(!region.contains_point(2.0, 0.0));
+    }
+
+    #[test]
+    fn t02_region_mask_truncated_safe() {
+        let mask = vec![1u8]; // Only index 0 exists
+        let region = Selection::Region {
+            width: 3,
+            height: 3,
+            mask,
+            tight_bbox: None,
+            outline_segments: vec![],
+        };
+        assert!(region.contains_point(0.0, 0.0));
+        assert!(!region.contains_point(1.0, 0.0));
+        assert!(!region.contains_point(2.0, 0.0));
+        assert!(!region.contains_point(0.0, 1.0));
+        assert!(!region.contains_point(-1.0, 0.0));
+    }
+
+    #[test]
+    fn t03_1x1_pixel_outline() {
+        let mask = vec![255u8];
+        let segments = region_mask_outline_segments(&mask, 1, 1);
+        assert_eq!(segments.len(), 4);
+        assert_eq!(
+            segments,
+            vec![(0, 0, 1, 0), (0, 1, 1, 1), (0, 0, 0, 1), (1, 0, 1, 1)]
+        );
+    }
+
+    #[test]
+    fn t03_2x2_solid_block_outline() {
+        let mask = vec![255u8; 4];
+        let segments = region_mask_outline_segments(&mask, 2, 2);
+        assert_eq!(
+            segments,
+            vec![(0, 0, 2, 0), (0, 2, 2, 2), (0, 0, 0, 2), (2, 0, 2, 2)]
+        );
+    }
+
+    #[test]
+    fn t03_3x3_hollow_ring_outline() {
+        let mask = vec![255, 255, 255, 255, 0, 255, 255, 255, 255];
+        let mut segments = region_mask_outline_segments(&mask, 3, 3);
+        segments.sort();
+        let mut expected = vec![
+            (0, 0, 3, 0),
+            (0, 3, 3, 3),
+            (0, 0, 0, 3),
+            (3, 0, 3, 3),
+            (1, 1, 2, 1),
+            (1, 2, 2, 2),
+            (1, 1, 1, 2),
+            (2, 1, 2, 2),
+        ];
+        expected.sort();
+        assert_eq!(segments, expected);
+    }
+
+    #[test]
+    fn t03_invalid_mask_length() {
+        let mask = vec![255u8];
+        assert!(region_mask_outline_segments(&mask, 2, 2).is_empty());
+    }
+
+    #[test]
+    fn t03_empty_mask() {
+        let mask = vec![0u8; 16];
+        assert!(region_mask_outline_segments(&mask, 4, 4).is_empty());
+    }
+}

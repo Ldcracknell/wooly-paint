@@ -540,3 +540,242 @@ impl Default for AppState {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn t11_appstate_new() {
+        let app = AppState::new();
+        assert_eq!(app.doc.width, 800);
+        assert_eq!(app.doc.height, 600);
+        assert_eq!(app.tool, ToolKind::Brush);
+        assert_eq!(app.fg, [0, 0, 0, 255]);
+        assert_eq!(app.bg, [255, 255, 255, 255]);
+        assert_eq!(app.brush_size, 8.0);
+        assert_eq!(app.brush_hardness, 0.85);
+        assert_eq!(app.zoom, 1.0);
+        assert_eq!(app.composite_cache_at_revision, u64::MAX);
+        assert_eq!(app.below_cache_revision, u64::MAX);
+    }
+
+    #[test]
+    fn t11_active_paint_color() {
+        let mut app = AppState::new();
+        assert_eq!(app.active_paint_color(), [0, 0, 0, 255]);
+        app.pointer_drag_button = 2;
+        assert_eq!(app.active_paint_color(), [0, 0, 0, 255]);
+        app.pointer_drag_button = 3;
+        assert_eq!(app.active_paint_color(), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn t11_default_tool_keybinds() {
+        let binds = AppState::default_tool_keybinds();
+        assert_eq!(binds.len(), 12);
+        let mut seen_keys = HashSet::new();
+        let mut seen_tools = HashSet::new();
+        for (tool, key) in binds {
+            assert!(seen_tools.insert(tool.dropdown_index()), "duplicate tool {tool:?}");
+            if let Some(k) = key {
+                assert!(seen_keys.insert(k), "duplicate key {k:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn t11_widget_to_doc() {
+        let mut app = AppState::new();
+        assert_eq!(app.widget_to_doc(10.0, 20.0), (10.0, 20.0));
+        app.pan_x = 100.0;
+        assert_eq!(app.widget_to_doc(100.0, 20.0), (0.0, 20.0));
+        app.pan_x = 0.0;
+        app.zoom = 0.5;
+        assert_eq!(app.widget_to_doc(100.0, 20.0), (200.0, 40.0));
+    }
+
+    #[test]
+    fn t11_normalize_rect() {
+        assert_eq!(AppState::normalize_rect(0.0, 0.0, 10.0, 10.0), (0, 0, 10, 10));
+        assert_eq!(AppState::normalize_rect(10.0, 10.0, 0.0, 0.0), (0, 0, 10, 10));
+        assert_eq!(AppState::normalize_rect(0.5, 0.5, 10.5, 10.5), (0, 0, 11, 11));
+        assert_eq!(AppState::normalize_rect(5.0, 5.0, 5.0, 5.0), (5, 5, 1, 1));
+    }
+
+    #[test]
+    fn t11_floating_selection_ids() {
+        let f1 = FloatingSelection::new_pasted(10, 10, vec![1u8; 400], 0.0, 0.0);
+        let f2 = FloatingSelection::new_lifted(20, 20, vec![2u8; 1600], 1.0, 1.0);
+        assert!(f1.id < f2.id);
+        assert!(!f1.lifted_from_layer);
+        assert!(f2.lifted_from_layer);
+    }
+
+    #[test]
+    fn t12_add_stroke_dirty_rect_ignores_none_and_invalid_and_unions_and_takes() {
+        let mut state = AppState::new();
+        state.add_stroke_dirty_rect(None);
+        state.add_stroke_dirty_rect(Some((0, 0, 0, 10)));
+        state.add_stroke_dirty_rect(Some((0, 0, -5, 10)));
+        state.add_stroke_dirty_rect(Some((0, 0, 10, 0)));
+        state.add_stroke_dirty_rect(Some((0, 0, 10, -5)));
+        assert!(state.stroke_dirty_rect.is_none());
+
+        state.add_stroke_dirty_rect(Some((10, 10, 20, 30)));
+        state.add_stroke_dirty_rect(Some((5, 5, 25, 25)));
+        assert_eq!(state.stroke_dirty_rect, Some((5, 5, 25, 35)));
+
+        state.add_stroke_dirty_rect(Some((100, 100, 10, 10)));
+        assert_eq!(state.stroke_dirty_rect, Some((5, 5, 105, 105)));
+
+        assert_eq!(state.take_stroke_dirty_rect(), Some((5, 5, 105, 105)));
+        assert!(state.stroke_dirty_rect.is_none());
+    }
+
+    #[test]
+    fn t12_bump_revisions() {
+        let mut state = AppState::new();
+        state.bump_document_revision();
+        assert_eq!(state.document_visual_revision, 1);
+        assert_eq!(state.layers_stack_revision, 0);
+
+        state.bump_stack_revision();
+        assert_eq!(state.document_visual_revision, 2);
+        assert_eq!(state.layers_stack_revision, 1);
+    }
+
+    #[test]
+    fn t12_ensure_stroke_composite_below_and_validity() {
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        assert!(!state.below_cache_valid());
+
+        state.ensure_stroke_composite_below();
+        assert!(!state.below_cache_has_content);
+        assert!(state.below_cache_valid());
+
+        // Hidden lower layer -> still no content below active
+        state.doc.add_layer();
+        state.doc.layers[0].visible = false;
+        state.bump_stack_revision();
+        assert!(!state.below_cache_valid());
+        state.ensure_stroke_composite_below();
+        assert!(!state.below_cache_has_content);
+
+        // Visible lower layer with positive opacity -> buffer populated
+        state.doc.layers[0].visible = true;
+        state.doc.layers[0].opacity = 1.0;
+        state.bump_stack_revision();
+        state.ensure_stroke_composite_below();
+        assert!(state.below_cache_has_content);
+        assert!(state.below_cache_valid());
+
+        // Active layer change invalidates cache
+        state.doc.active_layer = 0;
+        assert!(!state.below_cache_valid());
+    }
+
+    #[test]
+    fn t12_release_drawing_caches_clears_buffers_and_resets_sentinels() {
+        let mut state = AppState::new();
+        state.below_cache_buf.resize(400, 1);
+        state.below_cache_has_content = true;
+        state.below_cache_revision = 3;
+        state.composite_cache_premul.resize(400, 2);
+        state.composite_cache_at_revision = 4;
+        state.stroke_dirty_rect = Some((0, 0, 10, 10));
+
+        state.release_drawing_caches();
+        assert!(state.below_cache_buf.is_empty());
+        assert!(!state.below_cache_has_content);
+        assert_eq!(state.below_cache_revision, u64::MAX);
+        assert!(state.composite_cache_premul.is_empty());
+        assert_eq!(state.composite_cache_at_revision, u64::MAX);
+        assert!(state.stroke_dirty_rect.is_none());
+    }
+
+    #[test]
+    fn t13_stroke_undo_sparse_tile_roundtrip() {
+        let mut state = AppState::new();
+        state.doc = Document::new(100, 100);
+        let orig = state.doc.layers[0].pixels.clone();
+
+        state.begin_stroke_undo();
+        state.capture_undo_rect(Some((0, 0, 10, 10)));
+        state.doc.layers[0].pixels[0..4].copy_from_slice(&[1, 2, 3, 255]);
+        let edited = state.doc.layers[0].pixels.clone();
+
+        assert!(state.commit_stroke_undo());
+        assert!(state.modified);
+        assert!(state.undo());
+        assert_eq!(state.doc.layers[0].pixels, orig);
+        assert!(state.redo());
+        assert_eq!(state.doc.layers[0].pixels, edited);
+    }
+
+    #[test]
+    fn t13_stroke_undo_noop_when_unmodified() {
+        let mut state = AppState::new();
+        state.doc = Document::new(64, 64);
+        state.begin_stroke_undo();
+        state.capture_undo_rect(Some((0, 0, 16, 16)));
+        assert!(!state.commit_stroke_undo());
+        assert!(!state.history.can_undo());
+    }
+
+    #[test]
+    fn t13_full_undo_change_detection_and_roundtrip() {
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        let orig = state.doc.layers[0].pixels.clone();
+
+        state.begin_full_undo();
+        assert!(!state.commit_stroke_undo());
+
+        state.begin_full_undo();
+        state.doc.layers[0].pixels[0] = 42;
+        let edited = state.doc.layers[0].pixels.clone();
+        assert!(state.commit_stroke_undo());
+        assert!(state.undo());
+        assert_eq!(state.doc.layers[0].pixels, orig);
+        assert!(state.redo());
+        assert_eq!(state.doc.layers[0].pixels, edited);
+    }
+
+    #[test]
+    fn t13_clip_rect_edge_cases() {
+        assert_eq!(
+            clip_rect_to_layer(100, 100, (-10, -10, 50, 50)),
+            Some((0, 0, 40, 40))
+        );
+        assert_eq!(
+            clip_rect_to_layer(100, 100, (80, 0, 30, 20)),
+            Some((80, 0, 20, 20))
+        );
+        assert_eq!(clip_rect_to_layer(100, 100, (-100, -100, 50, 50)), None);
+        assert_eq!(
+            clip_rect_to_layer(100, 100, (50, 50, 1, 1)),
+            Some((50, 50, 1, 1))
+        );
+    }
+
+    #[test]
+    fn t13_layer_rect_copy_and_differs() {
+        let mut doc = Document::new(100, 100);
+        let rect = (10, 10, 20, 20);
+        let layer = &mut doc.layers[0];
+        let src_idx = layer.idx(10, 10);
+        layer.pixels[src_idx..src_idx + 4].copy_from_slice(&[7, 8, 9, 255]);
+
+        let copied = copy_layer_rect(layer, rect);
+        assert_eq!(copied.len(), 20 * 20 * 4);
+        assert_eq!(&copied[0..4], &[7, 8, 9, 255]);
+        assert!(!layer_rect_differs(layer, rect, &copied));
+        assert!(!layer_rect_differs(layer, rect, &[0u8; 10]));
+
+        layer.pixels[src_idx] = 99;
+        assert!(layer_rect_differs(layer, rect, &copied));
+    }
+}

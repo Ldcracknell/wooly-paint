@@ -276,3 +276,303 @@ pub fn download_and_apply(info: &UpdateInfo) -> Result<()> {
         bail!("self-update is only supported on Linux and Windows x86_64");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    use tar::{Builder, EntryType, Header};
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    #[test]
+    fn t07_packaged_version_parses_cargo_pkg_version() {
+        let expected = Version::parse(env!("CARGO_PKG_VERSION")).expect("semver");
+        assert_eq!(packaged_version(), expected);
+    }
+
+    #[test]
+    fn t07_parse_release_version_accepts_valid_formats() {
+        assert_eq!(parse_release_version("v1.2.3").unwrap(), Version::new(1, 2, 3));
+        assert_eq!(parse_release_version("1.2.3").unwrap(), Version::new(1, 2, 3));
+        assert_eq!(
+            parse_release_version("v2.0.0-alpha.1").unwrap(),
+            Version::parse("2.0.0-alpha.1").unwrap()
+        );
+    }
+
+    #[test]
+    fn t07_parse_release_version_rejects_invalid_tags() {
+        assert!(parse_release_version("").is_err());
+        assert!(parse_release_version("v1.2").is_err());
+        assert!(parse_release_version("not-a-version").is_err());
+    }
+
+    #[test]
+    fn t07_pick_asset_linux_x86_64() {
+        let assets = vec![
+            GhAsset {
+                name: "other.tar.gz".to_string(),
+                browser_download_url: "url1".to_string(),
+            },
+            GhAsset {
+                name: "wooly-paint-1.2.3-linux-arch-x86_64.tar.gz".to_string(),
+                browser_download_url: "url2".to_string(),
+            },
+        ];
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            assert_eq!(
+                pick_asset(&assets).map(|a| a.name.as_str()),
+                Some("wooly-paint-1.2.3-linux-arch-x86_64.tar.gz")
+            );
+            assert!(pick_asset(&assets[..1]).is_none());
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = assets;
+        }
+    }
+
+    #[test]
+    fn t07_pick_asset_windows_x86_64() {
+        let assets = vec![
+            GhAsset {
+                name: "other.zip".to_string(),
+                browser_download_url: "url1".to_string(),
+            },
+            GhAsset {
+                name: "wooly-paint-1.2.3-windows-x86_64.zip".to_string(),
+                browser_download_url: "url2".to_string(),
+            },
+        ];
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            assert_eq!(
+                pick_asset(&assets).map(|a| a.name.as_str()),
+                Some("wooly-paint-1.2.3-windows-x86_64.zip")
+            );
+            assert!(pick_asset(&assets[..1]).is_none());
+        }
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+        {
+            let _ = assets;
+        }
+    }
+
+    fn make_tgz(entries: &[(&str, EntryType, &[u8])]) -> Vec<u8> {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = Builder::new(&mut tar_buf);
+            for (path, etype, data) in entries {
+                let mut header = Header::new_gnu();
+                header.set_entry_type(*etype);
+                header.set_size(if *etype == EntryType::Directory {
+                    0
+                } else {
+                    data.len() as u64
+                });
+                header.set_mode(if *etype == EntryType::Directory {
+                    0o755
+                } else {
+                    0o644
+                });
+                header.set_cksum();
+                if *etype == EntryType::Directory {
+                    builder
+                        .append_data(&mut header, *path, std::io::empty())
+                        .unwrap();
+                } else {
+                    builder.append_data(&mut header, *path, *data).unwrap();
+                }
+            }
+            builder.finish().unwrap();
+        }
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&tar_buf).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn t08_extract_linux_binary_nested_file() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t08_nested_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let payload = b"FAKE_ELF_BINARY_DATA";
+        let tgz = make_tgz(&[("wooly-paint-1.2.3/wooly-paint", EntryType::Regular, payload)]);
+        let dest = temp_dir.join("wooly-paint");
+        extract_linux_binary(&tgz, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::metadata(&dest).unwrap().permissions();
+            assert_eq!(perms.mode() & 0o777, 0o755);
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t08_extract_linux_binary_skip_directory() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t08_skip_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let payload = b"REAL_BIN";
+        let tgz = make_tgz(&[
+            ("dir/wooly-paint", EntryType::Directory, b""),
+            ("pkg/wooly-paint", EntryType::Regular, payload),
+        ]);
+        let dest = temp_dir.join("wooly-paint");
+        extract_linux_binary(&tgz, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t08_extract_linux_binary_missing_file() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t08_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let tgz = make_tgz(&[("other-file", EntryType::Regular, b"nope")]);
+        let dest = temp_dir.join("wooly-paint");
+        let err = extract_linux_binary(&tgz, &dest).unwrap_err();
+        assert!(err.to_string().contains("no wooly-paint binary"));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t09_extract_windows_exe_nested_file() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t09_nested_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let exe_content = b"WOOLY_PAINT_EXE_DATA";
+        let mut buffer = Vec::new();
+        {
+            let mut writer = ZipWriter::new(Cursor::new(&mut buffer));
+            writer
+                .add_directory("bundle/", SimpleFileOptions::default())
+                .unwrap();
+            writer
+                .start_file("bundle/wooly-paint.exe", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(exe_content).unwrap();
+            writer.finish().unwrap();
+        }
+        let dest = temp_dir.join("wooly-paint.exe");
+        extract_windows_exe(&buffer, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), exe_content);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t09_extract_windows_exe_skip_dir() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t09_skip_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut buffer = Vec::new();
+        {
+            let mut writer = ZipWriter::new(Cursor::new(&mut buffer));
+            writer
+                .add_directory("bundle/wooly-paint.exe/", SimpleFileOptions::default())
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let dest = temp_dir.join("wooly-paint.exe");
+        assert!(extract_windows_exe(&buffer, &dest).is_err());
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t09_extract_windows_exe_missing() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t09_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut buffer = Vec::new();
+        {
+            let mut writer = ZipWriter::new(Cursor::new(&mut buffer));
+            writer
+                .start_file("bundle/other.exe", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"OTHER").unwrap();
+            writer.finish().unwrap();
+        }
+        let dest = temp_dir.join("wooly-paint.exe");
+        let err = extract_windows_exe(&buffer, &dest).unwrap_err();
+        assert!(err.to_string().contains("no wooly-paint.exe"));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t10_replace_existing_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wooly_paint_t10_replace_existing_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let current_exe = temp_dir.join("wooly-paint");
+        let new_binary = temp_dir.join("new-wooly-paint");
+        let staged = temp_dir.join(".wooly-paint.update");
+        let backup = temp_dir.join(".wooly-paint.prev");
+
+        std::fs::write(&current_exe, b"existing").unwrap();
+        std::fs::set_permissions(&current_exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&new_binary, b"new_content").unwrap();
+
+        replace_running_binary(&new_binary, &current_exe).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), b"existing");
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&current_exe).unwrap(), b"new_content");
+        assert_eq!(
+            std::fs::metadata(&current_exe).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t10_replace_nonexistent_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wooly_paint_t10_replace_nonexistent_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let current_exe = temp_dir.join("wooly-paint");
+        let new_binary = temp_dir.join("new-wooly-paint");
+        let staged = temp_dir.join(".wooly-paint.update");
+        let backup = temp_dir.join(".wooly-paint.prev");
+
+        std::fs::write(&new_binary, b"new_content").unwrap();
+        replace_running_binary(&new_binary, &current_exe).unwrap();
+        assert!(!backup.exists());
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&current_exe).unwrap(), b"new_content");
+        assert_eq!(
+            std::fs::metadata(&current_exe).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}

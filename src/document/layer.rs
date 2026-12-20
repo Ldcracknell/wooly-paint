@@ -86,5 +86,62 @@ impl Layer {
             self.pixels[i + 3],
         ]
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t01_blendmode_as_str() {
+        assert_eq!(BlendMode::Normal.as_str(), "Normal");
+        assert_eq!(BlendMode::Multiply.as_str(), "Multiply");
+        assert_eq!(BlendMode::Add.as_str(), "Add");
+    }
+
+    #[test]
+    fn t01_blendmode_dropdown_roundtrip() {
+        assert_eq!(BlendMode::Normal.dropdown_index(), 0);
+        assert_eq!(BlendMode::from_dropdown_index(0), BlendMode::Normal);
+        assert_eq!(BlendMode::Multiply.dropdown_index(), 1);
+        assert_eq!(BlendMode::from_dropdown_index(1), BlendMode::Multiply);
+        assert_eq!(BlendMode::Add.dropdown_index(), 2);
+        assert_eq!(BlendMode::from_dropdown_index(2), BlendMode::Add);
+        assert_eq!(BlendMode::from_dropdown_index(99), BlendMode::Normal);
+    }
+
+    #[test]
+    fn t01_blendmode_ora_roundtrip() {
+        assert_eq!(BlendMode::Normal.ora_composite_op(), "svg:src-over");
+        assert_eq!(BlendMode::from_ora("svg:src-over"), BlendMode::Normal);
+        assert_eq!(BlendMode::Multiply.ora_composite_op(), "svg:multiply");
+        assert_eq!(BlendMode::from_ora("svg:multiply"), BlendMode::Multiply);
+        assert_eq!(BlendMode::Add.ora_composite_op(), "svg:plus");
+        assert_eq!(BlendMode::from_ora("svg:plus"), BlendMode::Add);
+        assert_eq!(BlendMode::from_ora("unknown"), BlendMode::Normal);
+    }
+
+    #[test]
+    fn t01_layer_new_initialization() {
+        let layer = Layer::new(4, 3, "test_layer");
+        assert_eq!(layer.width, 4);
+        assert_eq!(layer.height, 3);
+        assert_eq!(layer.pixels.len(), 48);
+        assert!(layer.pixels.iter().all(|&b| b == 0));
+        assert_eq!(layer.name, "test_layer");
+        assert_eq!(layer.opacity, 1.0);
+        assert!(layer.visible);
+        assert_eq!(layer.blend, BlendMode::Normal);
+    }
+
+    #[test]
+    fn t01_layer_idx_and_pixel_premul() {
+        let mut layer = Layer::new(3, 2, "small_layer");
+        assert_eq!(layer.idx(0, 0), 0);
+        assert_eq!(layer.idx(1, 1), 16);
+        assert_eq!(layer.idx(2, 1), 20);
+        layer.pixels[16..20].copy_from_slice(&[10, 20, 30, 40]);
+        assert_eq!(layer.pixel_premul(0, 0), [0, 0, 0, 0]);
+        assert_eq!(layer.pixel_premul(1, 1), [10, 20, 30, 40]);
+    }
 }
