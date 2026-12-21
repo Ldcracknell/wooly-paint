@@ -1196,6 +1196,28 @@ fn paint_color_for_tool(state: &AppState, tool: ToolKind) -> [u8; 4] {
     }
 }
 
+fn conservative_bounds(points: &[(f64, f64)], pad: f64) -> Option<(i32, i32, i32, i32)> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(x, y) in points {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    if !min_x.is_finite() {
+        return None;
+    }
+    let p = pad.ceil().max(1.0) + 2.0;
+    let x0 = (min_x - p).floor() as i32;
+    let y0 = (min_y - p).floor() as i32;
+    let x1 = (max_x + p).ceil() as i32;
+    let y1 = (max_y + p).ceil() as i32;
+    Some((x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)))
+}
+
 fn stamp_brush_point(state: &mut AppState, tool: ToolKind, x: f64, y: f64) -> Option<(i32, i32, i32, i32)> {
     let color = paint_color_for_tool(state, tool);
     let eraser = tool == ToolKind::Eraser;
@@ -1203,6 +1225,8 @@ fn stamp_brush_point(state: &mut AppState, tool: ToolKind, x: f64, y: f64) -> Op
     let size = state.brush_size;
     let hardness = state.brush_hardness;
     let radius = brush_radius(state);
+    let pad = if tool == ToolKind::Pixel { size } else { radius + 2.0 };
+    state.capture_undo_rect(conservative_bounds(&[(x, y)], pad));
     let dirty = {
         let layer = state.doc.active_layer_mut()?;
         match tool {
@@ -1232,7 +1256,6 @@ fn stamp_brush_point(state: &mut AppState, tool: ToolKind, x: f64, y: f64) -> Op
         }
     };
     if let Some(rect) = dirty {
-        state.capture_undo_rect(Some(rect));
         state.add_stroke_dirty_rect(Some(rect));
     }
     dirty
@@ -1251,6 +1274,8 @@ fn stroke_brush_line(
     let size = state.brush_size;
     let hardness = state.brush_hardness;
     let radius = brush_radius(state);
+    let pad = if tool == ToolKind::Pixel { size } else { radius + 2.0 };
+    state.capture_undo_rect(conservative_bounds(&[(x0, y0), (x1, y1)], pad));
     let dirty = {
         let layer = match state.doc.active_layer_mut() {
             Some(l) => l,
@@ -1289,7 +1314,6 @@ fn stroke_brush_line(
         }
     };
     if let Some(rect) = dirty {
-        state.capture_undo_rect(Some(rect));
         state.add_stroke_dirty_rect(Some(rect));
     }
 }
@@ -1453,6 +1477,7 @@ fn drag_brush(state: &mut AppState, tool: ToolKind, doc: (f64, f64)) {
     if !state.stroke_smooth_started {
         let mx = (lx + doc.0) * 0.5;
         let my = (ly + doc.1) * 0.5;
+        state.capture_undo_rect(conservative_bounds(&[(lx, ly), (mx, my)], radius + 2.0));
         let dirty = {
             let Some(layer) = state.doc.active_layer_mut() else {
                 return;
@@ -1473,7 +1498,6 @@ fn drag_brush(state: &mut AppState, tool: ToolKind, doc: (f64, f64)) {
             )
         };
         if let Some(rect) = dirty {
-            state.capture_undo_rect(Some(rect));
             state.add_stroke_dirty_rect(Some(rect));
         }
         state.stroke_smooth_started = true;
@@ -1485,6 +1509,10 @@ fn drag_brush(state: &mut AppState, tool: ToolKind, doc: (f64, f64)) {
     let prev_raw = state.stroke_smooth_prev_doc.unwrap_or((lx, ly));
     let sx = (prev_raw.0 + doc.0) * 0.5;
     let sy = (prev_raw.1 + doc.1) * 0.5;
+    state.capture_undo_rect(conservative_bounds(
+        &[(lx, ly), prev_raw, (sx, sy)],
+        radius + 2.0,
+    ));
     let dirty = {
         let Some(layer) = state.doc.active_layer_mut() else {
             return;
@@ -1507,7 +1535,6 @@ fn drag_brush(state: &mut AppState, tool: ToolKind, doc: (f64, f64)) {
         )
     };
     if let Some(rect) = dirty {
-        state.capture_undo_rect(Some(rect));
         state.add_stroke_dirty_rect(Some(rect));
     }
     state.stroke_smooth_prev_doc = Some(doc);
@@ -1697,6 +1724,7 @@ fn commit_shape(
     let filled = state.shape_filled;
     let clip = state.selection.clone();
     state.begin_stroke_undo();
+    state.capture_undo_rect(conservative_bounds(&[(x0, y0), (x1, y1)], radius + 2.0));
     let dirty = {
         let Some(layer) = state.doc.active_layer_mut() else {
             state.undo_snapshot = None;
@@ -1747,8 +1775,7 @@ fn commit_shape(
             _ => None,
         }
     };
-    if let Some(rect) = dirty {
-        state.capture_undo_rect(Some(rect));
+    if dirty.is_some() {
         if state.commit_stroke_undo() {
             push_recent_color(state, color, outcome);
         }
@@ -2161,5 +2188,47 @@ mod tests {
         assert!(state.drag_start_doc.is_none());
         assert!(state.active_drag_tool.is_none());
         assert!(!state.history.can_undo());
+    }
+
+    #[test]
+    fn undo_restores_exact_pixels_across_multiple_tiles_for_all_draw_tools() {
+        for tool in [
+            ToolKind::Brush,
+            ToolKind::Pixel,
+            ToolKind::Eraser,
+            ToolKind::Line,
+            ToolKind::Rect,
+            ToolKind::Ellipse,
+        ] {
+            let mut state = AppState::new();
+            state.doc = Document::new(240, 200);
+            state.fg = [220, 40, 80, 255];
+            state.brush_size = 12.0;
+            state.brush_hardness = 0.7;
+            state.tool = tool;
+            let original = state.doc.layers[0].pixels.clone();
+            let mut out = CanvasOutcome::default();
+
+            dispatch_press(&mut state, tool, (10.0, 10.0), false, &mut out);
+            dispatch_drag(&mut state, tool, (70.0, 50.0), false, &mut out);
+            dispatch_drag(&mut state, tool, (140.0, 110.0), false, &mut out);
+            dispatch_release(&mut state, tool, (210.0, 175.0), false, &mut out);
+
+            let painted = state.doc.layers[0].pixels.clone();
+            assert_ne!(painted, original, "{tool:?} should mutate pixels");
+            assert!(state.history.can_undo(), "{tool:?} should push undo entry");
+
+            assert!(state.undo(), "{tool:?} undo should succeed");
+            assert_eq!(
+                state.doc.layers[0].pixels, original,
+                "{tool:?} undo must restore canvas bit-for-bit with zero leftover pixels"
+            );
+
+            assert!(state.redo(), "{tool:?} redo should succeed");
+            assert_eq!(
+                state.doc.layers[0].pixels, painted,
+                "{tool:?} redo must restore painted pixels bit-for-bit"
+            );
+        }
     }
 }
