@@ -1,0 +1,1906 @@
+//! Darkline left color & palette sidebar.
+
+use super::theme::ThemeColors;
+use super::widgets;
+use crate::assets_embed::{IconAtlas, UiIcon};
+use crate::palette::NEW_PALETTE_DROPDOWN_LABEL;
+use crate::state::{AppState, ColorSlot};
+use egui::{
+    Color32, ColorImage, CornerRadius, PointerButton, Sense, Stroke, StrokeKind, TextureOptions, Vec2,
+};
+
+const FG_BG_BOX_W: f32 = 42.0;
+const FG_BG_BOX_H: f32 = 38.0;
+const SWATCH_SLOT: f32 = 21.0;
+const SWATCH_PAD: f32 = 3.0;
+const PALETTE_SWATCH: f32 = 18.0;
+const PALETTE_GAP: f32 = 4.0;
+const SLIDER_H: f32 = 20.0;
+const SLIDER_RADIUS: u8 = 4;
+const SV_HEIGHT: f32 = 144.0;
+const SV_TEX: usize = 128;
+const BAR_TEX_W: usize = 128;
+const BAR_TEX_H: usize = 8;
+const LABEL_W: f32 = 26.0;
+const ROW_GAP: f32 = 6.0;
+const DRAG_W: f32 = 38.0;
+const RECENT_CAP: usize = 8;
+const CHECKER_LIGHT: Color32 = Color32::from_rgb(158, 158, 158);
+const CHECKER_DARK: Color32 = Color32::from_rgb(97, 97, 97);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ColorMode {
+    #[default]
+    Hsv,
+    Rgb,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorPanelAction {
+    None,
+    OpenNewPaletteDialog,
+    OpenManagePalettesDialog,
+    PersistSettings,
+}
+
+#[derive(Clone)]
+pub struct ColorPanelState {
+    pub mode: ColorMode,
+    fg_hsv: (f64, f64, f64),
+    bg_hsv: (f64, f64, f64),
+    last_synced_fg: [u8; 4],
+    last_synced_bg: [u8; 4],
+    hex_buf: String,
+    hex_editing: bool,
+    sv_texture: Option<egui::TextureHandle>,
+    sv_hue: f64,
+    bar_textures: [Option<(SliderGradient, egui::TextureHandle)>; 4],
+    checker_texture: Option<egui::TextureHandle>,
+    dragging_swatch: Option<usize>,
+    #[cfg(test)]
+    last_fg_rect: egui::Rect,
+    #[cfg(test)]
+    last_bg_rect: egui::Rect,
+    #[cfg(test)]
+    last_sv_rect: egui::Rect,
+    #[cfg(test)]
+    last_hex_rect: egui::Rect,
+    #[cfg(test)]
+    last_palette_header_rect: egui::Rect,
+    #[cfg(test)]
+    last_used_rect: egui::Rect,
+}
+
+impl Default for ColorPanelState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ColorPanelState {
+    pub fn new() -> Self {
+        let fg = [0, 0, 0, 255];
+        let bg = [255, 255, 255, 255];
+        Self {
+            mode: ColorMode::Hsv,
+            fg_hsv: (0.0, 0.0, 0.0),
+            bg_hsv: (0.0, 0.0, 1.0),
+            last_synced_fg: fg,
+            last_synced_bg: bg,
+            hex_buf: format_hex(fg),
+            hex_editing: false,
+            sv_texture: None,
+            sv_hue: f64::NAN,
+            bar_textures: [None, None, None, None],
+            checker_texture: None,
+            dragging_swatch: None,
+            #[cfg(test)]
+            last_fg_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_bg_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_sv_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_hex_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_palette_header_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_used_rect: egui::Rect::NOTHING,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn last_fg_rect(&self) -> egui::Rect {
+        self.last_fg_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_bg_rect(&self) -> egui::Rect {
+        self.last_bg_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_sv_rect(&self) -> egui::Rect {
+        self.last_sv_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_hex_rect(&self) -> egui::Rect {
+        self.last_hex_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_palette_header_rect(&self) -> egui::Rect {
+        self.last_palette_header_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_used_rect(&self) -> egui::Rect {
+        self.last_used_rect
+    }
+
+    #[cfg(test)]
+    pub fn fg_hsv(&self) -> (f64, f64, f64) {
+        self.fg_hsv
+    }
+
+    #[cfg(test)]
+    pub fn bg_hsv(&self) -> (f64, f64, f64) {
+        self.bg_hsv
+    }
+
+    /// Re-derive HSV only when `state.fg` / `state.bg` changed outside this panel.
+    pub fn sync_from_state(&mut self, state: &AppState) {
+        if state.fg != self.last_synced_fg {
+            self.fg_hsv = hsv_from_external_rgb(state.fg, self.fg_hsv);
+            self.last_synced_fg = state.fg;
+        }
+        if state.bg != self.last_synced_bg {
+            self.bg_hsv = hsv_from_external_rgb(state.bg, self.bg_hsv);
+            self.last_synced_bg = state.bg;
+        }
+        if !self.hex_editing {
+            self.hex_buf = format_hex(active_rgba(state));
+        }
+    }
+
+    pub fn swap_fg_bg(&mut self, state: &mut AppState) {
+        std::mem::swap(&mut state.fg, &mut state.bg);
+        std::mem::swap(&mut self.fg_hsv, &mut self.bg_hsv);
+        std::mem::swap(&mut self.last_synced_fg, &mut self.last_synced_bg);
+        self.hex_editing = false;
+        self.hex_buf = format_hex(active_rgba(state));
+        sync_picker_hue(state, self.active_hsv(state).0);
+    }
+
+    pub fn reset_default_colors(&mut self, state: &mut AppState) {
+        state.fg = [0, 0, 0, 255];
+        state.bg = [255, 255, 255, 255];
+        self.fg_hsv = (0.0, 0.0, 0.0);
+        self.bg_hsv = (0.0, 0.0, 1.0);
+        self.last_synced_fg = state.fg;
+        self.last_synced_bg = state.bg;
+        self.hex_editing = false;
+        self.hex_buf = format_hex(active_rgba(state));
+        sync_picker_hue(state, self.active_hsv(state).0);
+    }
+
+    pub fn push_recent_color(state: &mut AppState, color: [u8; 4]) {
+        state.recent_colors.retain(|c| *c != color);
+        state.recent_colors.insert(0, color);
+        state.recent_colors.truncate(RECENT_CAP);
+    }
+
+    fn active_hsv(&self, state: &AppState) -> (f64, f64, f64) {
+        match state.picker_target {
+            ColorSlot::Left => self.fg_hsv,
+            ColorSlot::Right => self.bg_hsv,
+        }
+    }
+
+    fn set_slot_rgba(
+        &mut self,
+        state: &mut AppState,
+        slot: ColorSlot,
+        rgba: [u8; 4],
+        hsv: (f64, f64, f64),
+    ) {
+        match slot {
+            ColorSlot::Left => {
+                state.fg = rgba;
+                self.fg_hsv = hsv;
+                self.last_synced_fg = rgba;
+            }
+            ColorSlot::Right => {
+                state.bg = rgba;
+                self.bg_hsv = hsv;
+                self.last_synced_bg = rgba;
+            }
+        }
+        if slot == state.picker_target && !self.hex_editing {
+            self.hex_buf = format_hex(rgba);
+        }
+        if slot == state.picker_target {
+            sync_picker_hue(state, hsv.0);
+        }
+    }
+
+    fn apply_hsv_to_slot(&mut self, state: &mut AppState, slot: ColorSlot, hsv: (f64, f64, f64)) {
+        let hsv = clamp_hsv(hsv);
+        let rgb = hsv_to_rgb(hsv.0, hsv.1, hsv.2);
+        let alpha = match slot {
+            ColorSlot::Left => state.fg[3],
+            ColorSlot::Right => state.bg[3],
+        };
+        self.set_slot_rgba(state, slot, [rgb[0], rgb[1], rgb[2], alpha], hsv);
+    }
+
+    fn apply_rgba_to_slot(&mut self, state: &mut AppState, slot: ColorSlot, rgba: [u8; 4]) {
+        let prev = match slot {
+            ColorSlot::Left => self.fg_hsv,
+            ColorSlot::Right => self.bg_hsv,
+        };
+        let hsv = hsv_from_external_rgb(rgba, prev);
+        self.set_slot_rgba(state, slot, rgba, hsv);
+    }
+
+    fn apply_alpha_to_slot(&mut self, state: &mut AppState, slot: ColorSlot, alpha: u8) {
+        let mut rgba = match slot {
+            ColorSlot::Left => state.fg,
+            ColorSlot::Right => state.bg,
+        };
+        rgba[3] = alpha;
+        let hsv = match slot {
+            ColorSlot::Left => self.fg_hsv,
+            ColorSlot::Right => self.bg_hsv,
+        };
+        self.set_slot_rgba(state, slot, rgba, hsv);
+    }
+
+    /// Apply a parsed hex color to the active picker slot, preserving alpha when omitted.
+    pub fn apply_hex_input(&mut self, state: &mut AppState, text: &str) -> bool {
+        let current = active_rgba(state);
+        let Some(parsed) = parse_hex_color(text, current[3]) else {
+            return false;
+        };
+        self.apply_rgba_to_slot(state, state.picker_target, parsed);
+        true
+    }
+
+    pub fn show_color_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut AppState,
+        atlas: &mut IconAtlas,
+        theme: &ThemeColors,
+    ) -> ColorPanelAction {
+        self.sync_from_state(state);
+        self.ensure_checker_texture(ui.ctx());
+        let mut action = ColorPanelAction::None;
+
+        let content_w = ui.available_width().floor().max(120.0);
+        ui.set_max_width(content_w);
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+
+        // 1. FG/BG swatches + Swap + Hex compact row at the top.
+        ui.add_space(2.0);
+        self.fg_bg_and_hex_row(ui, state, atlas, theme, content_w);
+
+        // 2. 2D SV Square (6px item spacing + 4px = 10px > 6.75px crosshair radius at V = 100).
+        ui.add_space(4.0);
+        self.sv_square(ui, state, theme, content_w);
+
+        // 3. Full-width HSV | RGB segmented pill.
+        ui.add_space(2.0);
+        let mut mode_idx = match self.mode {
+            ColorMode::Hsv => 0,
+            ColorMode::Rgb => 1,
+        };
+        widgets::segmented_control_full_width(ui, theme, &["HSV", "RGB"], &mut mode_idx);
+        self.mode = if mode_idx == 0 {
+            ColorMode::Hsv
+        } else {
+            ColorMode::Rgb
+        };
+
+        // 4. Channel sliders (H/S/V/A or R/G/B/A).
+        ui.add_space(2.0);
+        self.channel_sliders(ui, state, theme, content_w);
+
+        // 5. 1px horizontal hairline divider.
+        ui.add_space(4.0);
+        let (sep_rect, _) =
+            ui.allocate_exact_size(Vec2::new(content_w, 1.0), Sense::hover());
+        ui.painter().hline(
+            sep_rect.x_range(),
+            sep_rect.center().y,
+            Stroke::new(1.0, theme.border_subtle),
+        );
+        ui.add_space(4.0);
+
+        // 6. Palette header row (dropdown + manage button).
+        action = merge_action(
+            action,
+            self.palette_header_row(ui, state, atlas, theme, content_w),
+        );
+
+        // 7. Scrollable palette swatch grid filling all remaining vertical height.
+        let (cols, swatch) = palette_grid_metrics(content_w);
+        let recent_reserve = if state.recent_colors.is_empty() {
+            0.0
+        } else {
+            let recent_rows = state.recent_colors.len().div_ceil(cols);
+            let recent_grid_h = recent_rows as f32 * swatch
+                + recent_rows.saturating_sub(1) as f32 * PALETTE_GAP;
+            38.0 + recent_grid_h
+        };
+        let scroll_h = (ui.available_height() - recent_reserve).max(48.0);
+        egui::ScrollArea::vertical()
+            .id_salt("palette_swatch_scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let grid_w = ui.available_width().floor().max(120.0);
+                ui.set_max_width(grid_w);
+                let (pal_action, _) = self.palette_swatch_grid(ui, state, theme, grid_w);
+                action = merge_action(action, pal_action);
+            });
+
+        // 8. Pinned LAST USED footer (only shown when populated).
+        if !state.recent_colors.is_empty() {
+            let (sep_rect, _) =
+                ui.allocate_exact_size(Vec2::new(content_w, 1.0), Sense::hover());
+            ui.painter().hline(
+                sep_rect.x_range(),
+                sep_rect.center().y,
+                Stroke::new(1.0, theme.border_subtle),
+            );
+            self.last_used_row(ui, state, theme, content_w, swatch);
+        } else {
+            #[cfg(test)]
+            {
+                self.last_used_rect = egui::Rect::NOTHING;
+            }
+        }
+
+        action
+    }
+
+    fn fg_bg_and_hex_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut AppState,
+        atlas: &mut IconAtlas,
+        theme: &ThemeColors,
+        content_w: f32,
+    ) {
+        let checker = self.checker_texture.clone();
+        ui.allocate_ui_with_layout(
+            Vec2::new(content_w, 40.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = ROW_GAP;
+                let (box_rect, box_resp) =
+                    ui.allocate_exact_size(Vec2::new(FG_BG_BOX_W, FG_BG_BOX_H), Sense::hover());
+                let inner = box_rect.shrink(SWATCH_PAD);
+                let fg_rect = egui::Rect::from_min_size(inner.min, Vec2::splat(SWATCH_SLOT));
+                let bg_rect = egui::Rect::from_min_size(
+                    egui::pos2(
+                        inner.right() - SWATCH_SLOT,
+                        inner.bottom() - SWATCH_SLOT,
+                    ),
+                    Vec2::splat(SWATCH_SLOT),
+                );
+                #[cfg(test)]
+                {
+                    self.last_fg_rect = fg_rect;
+                    self.last_bg_rect = bg_rect;
+                }
+
+                // Register BG first and FG second so the front FG swatch wins the overlap.
+                let bg_id = box_resp.id.with("bg_slot");
+                let fg_id = box_resp.id.with("fg_slot");
+                let bg_click = ui.interact(bg_rect, bg_id, Sense::click());
+                let fg_click = ui.interact(fg_rect, fg_id, Sense::click());
+                let fg_hovered = fg_click.hovered();
+                let bg_hovered = bg_click.hovered() && !fg_hovered;
+
+                // 1. BG swatch (back layer), including its active ring so it tucks behind FG.
+                paint_slot_swatch(
+                    ui,
+                    bg_rect,
+                    state.bg,
+                    state.picker_target == ColorSlot::Right,
+                    bg_hovered,
+                    checker.as_ref(),
+                    theme,
+                );
+
+                // 2. Knockout halo behind FG so FG cleanly separates from BG and BG's ring.
+                let (halo_expand, halo_radius) = if state.picker_target == ColorSlot::Left {
+                    (3.0, 7)
+                } else {
+                    (2.0, 6)
+                };
+                ui.painter().rect_filled(
+                    fg_rect.expand(halo_expand),
+                    CornerRadius::same(halo_radius),
+                    theme.bg_base,
+                );
+
+                // 3. FG swatch (front layer).
+                paint_slot_swatch(
+                    ui,
+                    fg_rect,
+                    state.fg,
+                    state.picker_target == ColorSlot::Left,
+                    fg_hovered,
+                    checker.as_ref(),
+                    theme,
+                );
+
+                if fg_click.clicked() {
+                    state.picker_target = ColorSlot::Left;
+                    self.hex_editing = false;
+                    self.hex_buf = format_hex(state.fg);
+                    sync_picker_hue(state, self.fg_hsv.0);
+                } else if bg_click.clicked() {
+                    state.picker_target = ColorSlot::Right;
+                    self.hex_editing = false;
+                    self.hex_buf = format_hex(state.bg);
+                    sync_picker_hue(state, self.bg_hsv.0);
+                }
+                fg_click.on_hover_text(format!("Foreground  {}", format_hex(state.fg)));
+                bg_click.on_hover_text(format!("Background  {}", format_hex(state.bg)));
+
+                if widgets::icon_button(ui, atlas, theme, UiIcon::Swap, false, "Swap FG/BG (X)")
+                    .clicked()
+                {
+                    self.swap_fg_bg(state);
+                }
+
+                let (label_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
+                ui.painter().text(
+                    egui::pos2(label_rect.left(), label_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Hex",
+                    egui::FontId::proportional(11.0),
+                    theme.text_muted,
+                );
+                let edit_w = ui.available_width().floor().max(64.0);
+                let edit = ui.add_sized(
+                    Vec2::new(edit_w, 24.0),
+                    egui::TextEdit::singleline(&mut self.hex_buf)
+                        .font(egui::FontId::monospace(12.0))
+                        .background_color(theme.bg_elevated)
+                        .text_color(theme.text_primary),
+                );
+                #[cfg(test)]
+                {
+                    self.last_hex_rect = edit.rect;
+                }
+                ui.painter().rect_stroke(
+                    edit.rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, theme.border_subtle),
+                    StrokeKind::Inside,
+                );
+
+                if edit.has_focus() {
+                    self.hex_editing = true;
+                    if edit.changed() {
+                        let current_alpha = active_rgba(state)[3];
+                        if let Some(parsed) = parse_hex_color(&self.hex_buf, current_alpha) {
+                            self.apply_rgba_to_slot(state, state.picker_target, parsed);
+                        }
+                    }
+                }
+
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if edit.lost_focus() || (edit.has_focus() && enter) {
+                    let text = self.hex_buf.clone();
+                    if self.apply_hex_input(state, &text) {
+                        Self::push_recent_color(state, active_rgba(state));
+                    }
+                    self.hex_buf = format_hex(active_rgba(state));
+                    self.hex_editing = false;
+                }
+                edit.on_hover_text("Hex color (#RRGGBB or #RRGGBBAA)");
+            },
+        );
+    }
+
+    fn palette_header_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut AppState,
+        atlas: &mut IconAtlas,
+        theme: &ThemeColors,
+        content_w: f32,
+    ) -> ColorPanelAction {
+        let mut action = ColorPanelAction::None;
+        let row_resp = ui.allocate_ui_with_layout(
+            Vec2::new(content_w, 28.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = ROW_GAP;
+                state.palette_book.clamp_active();
+                let active_name = state.palette_book.active_palette().name.clone();
+                let combo_w = (ui.available_width() - 28.0 - ROW_GAP).max(48.0);
+                let mut selected = state.palette_book.active;
+                let combo = egui::ComboBox::from_id_salt("palette_dropdown")
+                    .selected_text(active_name)
+                    .width(combo_w)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for (i, entry) in state.palette_book.entries.iter().enumerate() {
+                            ui.selectable_value(&mut selected, i, &entry.name);
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_label(false, NEW_PALETTE_DROPDOWN_LABEL)
+                            .clicked()
+                        {
+                            action = ColorPanelAction::OpenNewPaletteDialog;
+                        }
+                    });
+                if selected != state.palette_book.active {
+                    state.palette_book.active = selected;
+                    action = ColorPanelAction::PersistSettings;
+                }
+                let _ = combo;
+
+                if widgets::icon_button(
+                    ui,
+                    atlas,
+                    theme,
+                    UiIcon::ManagePalettes,
+                    false,
+                    "Manage palettes",
+                )
+                .clicked()
+                {
+                    action = ColorPanelAction::OpenManagePalettesDialog;
+                }
+            },
+        );
+        #[cfg(test)]
+        {
+            self.last_palette_header_rect = row_resp.response.rect;
+        }
+        let _ = row_resp;
+        action
+    }
+
+    fn palette_swatch_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut AppState,
+        theme: &ThemeColors,
+        content_w: f32,
+    ) -> (ColorPanelAction, f32) {
+        state.palette_book.clamp_active();
+        let active_pal = state.palette_book.active;
+        let colors = state.palette_book.active_colors().to_vec();
+        let mut picked = None;
+        let mut remove_idx = None;
+        let mut append = false;
+        let mut persist = false;
+        let (cols, swatch) = palette_grid_metrics(content_w);
+        let total_items = colors.len() + 1;
+        let rows = total_items.div_ceil(cols);
+        let mut tile_rects: Vec<egui::Rect> = Vec::with_capacity(colors.len());
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = PALETTE_GAP;
+            for r in 0..rows {
+                let (row_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(content_w, swatch), Sense::hover());
+                for c in 0..cols {
+                    let idx = r * cols + c;
+                    if idx >= total_items {
+                        break;
+                    }
+                    let x0 = row_rect.left() + c as f32 * (swatch + PALETTE_GAP);
+                    let x1 = if c + 1 == cols {
+                        row_rect.right()
+                    } else {
+                        x0 + swatch
+                    };
+                    let tile_rect =
+                        egui::Rect::from_min_max(egui::pos2(x0, row_rect.top()), egui::pos2(x1, row_rect.bottom()));
+                    if idx < colors.len() {
+                        tile_rects.push(tile_rect);
+                        let color = colors[idx];
+                        let id = ui.scope_id().with(("pal_swatch", idx));
+                        let (slot, middle_clicked, start_drag) = paint_palette_swatch_in_rect(
+                            ui,
+                            id,
+                            tile_rect,
+                            color,
+                            3.0,
+                            self.checker_texture.as_ref(),
+                            theme,
+                        );
+                        if let Some(slot) = slot {
+                            picked = Some((slot, color));
+                        }
+                        if middle_clicked {
+                            remove_idx = Some(idx);
+                        }
+                        if start_drag && colors.len() > 1 {
+                            self.dragging_swatch = Some(idx);
+                        }
+                    } else {
+                        let id = ui.scope_id().with("pal_plus_tile");
+                        let plus = paint_plus_tile_in_rect(ui, id, tile_rect, theme);
+                        append = plus.clicked();
+                        plus.on_hover_text("Add current color to palette");
+                    }
+                }
+            }
+        });
+
+        if let Some(from) = self.dragging_swatch {
+            if from >= tile_rects.len() {
+                self.dragging_swatch = None;
+            } else {
+                let ptr = ui.ctx().pointer_interact_pos();
+                let target = ptr.and_then(|p| tile_rects.iter().position(|r| r.contains(p)));
+                if let Some(t) = target {
+                    ui.painter().rect_stroke(
+                        tile_rects[t].expand(1.0),
+                        CornerRadius::same(4),
+                        Stroke::new(2.0, theme.accent),
+                        StrokeKind::Outside,
+                    );
+                }
+                if let Some(p) = ptr {
+                    ui.painter().circle_filled(p, 6.0, rgba_color(colors[from]));
+                    ui.painter()
+                        .circle_stroke(p, 6.0, Stroke::new(1.0, theme.text_primary));
+                }
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    self.dragging_swatch = None;
+                    if let Some(to) = target {
+                        if state.palette_book.move_color(active_pal, from, to) {
+                            persist = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(idx) = remove_idx {
+            self.dragging_swatch = None;
+            if state.palette_book.remove_color_at(active_pal, idx) {
+                persist = true;
+            }
+        } else if let Some((slot, color)) = picked {
+            if self.dragging_swatch.is_none() {
+                self.pick_swatch(state, slot, color);
+            }
+        }
+        if append
+            && state
+                .palette_book
+                .append_color_to_active(active_rgba(state))
+        {
+            persist = true;
+        }
+        if persist {
+            (ColorPanelAction::PersistSettings, swatch)
+        } else {
+            (ColorPanelAction::None, swatch)
+        }
+    }
+
+    fn pick_swatch(&mut self, state: &mut AppState, slot: ColorSlot, color: [u8; 4]) {
+        state.picker_target = slot;
+        self.apply_rgba_to_slot(state, slot, color);
+        if slot == ColorSlot::Left {
+            Self::push_recent_color(state, color);
+        }
+    }
+
+    fn channel_sliders(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut AppState,
+        theme: &ThemeColors,
+        content_w: f32,
+    ) {
+        let hsv = self.active_hsv(state);
+        let rgba = active_rgba(state);
+
+        match self.mode {
+            ColorMode::Hsv => {
+                let mut h = hsv.0;
+                if let Some(slot) = self.slider_row(
+                    ui,
+                    theme,
+                    content_w,
+                    "H",
+                    &mut h,
+                    0.0,
+                    360.0,
+                    SliderKind::Hue,
+                    hsv,
+                    rgba,
+                    state.picker_target,
+                ) {
+                    let mut next = hsv;
+                    next.0 = h.clamp(0.0, 360.0);
+                    state.picker_target = slot;
+                    self.apply_hsv_to_slot(state, slot, next);
+                }
+                let mut s = self.active_hsv(state).1 * 100.0;
+                if let Some(slot) = self.slider_row(
+                    ui,
+                    theme,
+                    content_w,
+                    "S",
+                    &mut s,
+                    0.0,
+                    100.0,
+                    SliderKind::Sat,
+                    self.active_hsv(state),
+                    active_rgba(state),
+                    state.picker_target,
+                ) {
+                    let mut next = match slot {
+                        ColorSlot::Left => self.fg_hsv,
+                        ColorSlot::Right => self.bg_hsv,
+                    };
+                    next.1 = (s / 100.0).clamp(0.0, 1.0);
+                    state.picker_target = slot;
+                    self.apply_hsv_to_slot(state, slot, next);
+                }
+                let mut v = self.active_hsv(state).2 * 100.0;
+                if let Some(slot) = self.slider_row(
+                    ui,
+                    theme,
+                    content_w,
+                    "V",
+                    &mut v,
+                    0.0,
+                    100.0,
+                    SliderKind::Val,
+                    self.active_hsv(state),
+                    active_rgba(state),
+                    state.picker_target,
+                ) {
+                    let mut next = match slot {
+                        ColorSlot::Left => self.fg_hsv,
+                        ColorSlot::Right => self.bg_hsv,
+                    };
+                    next.2 = (v / 100.0).clamp(0.0, 1.0);
+                    state.picker_target = slot;
+                    self.apply_hsv_to_slot(state, slot, next);
+                }
+            }
+            ColorMode::Rgb => {
+                let mut r = rgba[0] as f64;
+                if let Some(slot) = self.slider_row(
+                    ui,
+                    theme,
+                    content_w,
+                    "R",
+                    &mut r,
+                    0.0,
+                    255.0,
+                    SliderKind::Red,
+                    hsv,
+                    rgba,
+                    state.picker_target,
+                ) {
+                    let mut next = slot_rgba(state, slot);
+                    next[0] = r.round().clamp(0.0, 255.0) as u8;
+                    state.picker_target = slot;
+                    self.apply_rgba_to_slot(state, slot, next);
+                }
+                let mut g = slot_rgba(state, state.picker_target)[1] as f64;
+                if let Some(slot) = self.slider_row(
+                    ui,
+                    theme,
+                    content_w,
+                    "G",
+                    &mut g,
+                    0.0,
+                    255.0,
+                    SliderKind::Green,
+                    self.active_hsv(state),
+                    active_rgba(state),
+                    state.picker_target,
+                ) {
+                    let mut next = slot_rgba(state, slot);
+                    next[1] = g.round().clamp(0.0, 255.0) as u8;
+                    state.picker_target = slot;
+                    self.apply_rgba_to_slot(state, slot, next);
+                }
+                let mut b = slot_rgba(state, state.picker_target)[2] as f64;
+                if let Some(slot) = self.slider_row(
+                    ui,
+                    theme,
+                    content_w,
+                    "B",
+                    &mut b,
+                    0.0,
+                    255.0,
+                    SliderKind::Blue,
+                    self.active_hsv(state),
+                    active_rgba(state),
+                    state.picker_target,
+                ) {
+                    let mut next = slot_rgba(state, slot);
+                    next[2] = b.round().clamp(0.0, 255.0) as u8;
+                    state.picker_target = slot;
+                    self.apply_rgba_to_slot(state, slot, next);
+                }
+            }
+        }
+
+        let mut a = active_rgba(state)[3] as f64;
+        if let Some(slot) = self.slider_row(
+            ui,
+            theme,
+            content_w,
+            "A",
+            &mut a,
+            0.0,
+            255.0,
+            SliderKind::Alpha,
+            self.active_hsv(state),
+            active_rgba(state),
+            state.picker_target,
+        ) {
+            let alpha = a.round().clamp(0.0, 255.0) as u8;
+            state.picker_target = slot;
+            self.apply_alpha_to_slot(state, slot, alpha);
+        }
+    }
+
+    fn slider_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &ThemeColors,
+        content_w: f32,
+        label: &str,
+        value: &mut f64,
+        min: f64,
+        max: f64,
+        kind: SliderKind,
+        hsv: (f64, f64, f64),
+        rgba: [u8; 4],
+        numeric_slot: ColorSlot,
+    ) -> Option<ColorSlot> {
+        let mut edited = None;
+        let bar_w = (content_w - LABEL_W - ROW_GAP - DRAG_W - ROW_GAP).max(40.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(content_w, SLIDER_H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = ROW_GAP;
+                let (label_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(LABEL_W, SLIDER_H), Sense::hover());
+                ui.painter().text(
+                    egui::pos2(label_rect.left(), label_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::monospace(11.0),
+                    theme.text_muted,
+                );
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(bar_w, SLIDER_H), Sense::click_and_drag());
+                self.paint_slider_track(ui, rect, kind, hsv, rgba, theme);
+
+                let t = ((*value - min) / (max - min)).clamp(0.0, 1.0) as f32;
+                paint_slider_thumb(ui, rect, t, theme);
+
+                let pointer_slot = if resp.dragged_by(PointerButton::Secondary)
+                    || resp.clicked_by(PointerButton::Secondary)
+                {
+                    Some(ColorSlot::Right)
+                } else if resp.dragged_by(PointerButton::Primary)
+                    || resp.clicked_by(PointerButton::Primary)
+                {
+                    Some(ColorSlot::Left)
+                } else {
+                    None
+                };
+                if let Some(slot) = pointer_slot {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let nt = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+                        *value = min + nt * (max - min);
+                        edited = Some(slot);
+                    }
+                }
+
+                let mut shown = value.round();
+                let drag = ui.add_sized(
+                    Vec2::new(DRAG_W, SLIDER_H),
+                    egui::DragValue::new(&mut shown)
+                        .range(min..=max)
+                        .speed(1.0)
+                        .max_decimals(0),
+                );
+                if drag.changed() {
+                    *value = shown.clamp(min, max);
+                    edited = Some(numeric_slot);
+                }
+            },
+        );
+        edited
+    }
+
+    fn sv_square(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut AppState,
+        theme: &ThemeColors,
+        content_w: f32,
+    ) {
+        let hsv = self.active_hsv(state);
+        self.ensure_sv_texture(ui.ctx(), hsv.0);
+
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(content_w, SV_HEIGHT), Sense::click_and_drag());
+        #[cfg(test)]
+        {
+            self.last_sv_rect = rect;
+        }
+        if let Some(tex) = self.sv_texture.as_ref() {
+            egui::Image::from_texture(tex)
+                .fit_to_exact_size(rect.size())
+                .corner_radius(6.0)
+                .paint_at(ui, rect);
+        }
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, theme.border_strong),
+            StrokeKind::Inside,
+        );
+
+        let cx = rect.left() + hsv.1 as f32 * rect.width();
+        let cy = rect.top() + (1.0 - hsv.2 as f32) * rect.height();
+        let center = egui::pos2(cx, cy);
+        let ring_painter = ui.painter().with_clip_rect(rect.expand(8.0));
+        ring_painter.circle_stroke(center, 6.0, Stroke::new(1.5, Color32::WHITE));
+        ring_painter.circle_stroke(center, 4.5, Stroke::new(1.0, Color32::BLACK));
+
+        self.handle_sv_pointer(state, rect, resp);
+    }
+
+    fn handle_sv_pointer(
+        &mut self,
+        state: &mut AppState,
+        rect: egui::Rect,
+        resp: egui::Response,
+    ) {
+
+        if resp.dragged_by(PointerButton::Primary)
+            || resp.dragged_by(PointerButton::Secondary)
+            || resp.clicked_by(PointerButton::Primary)
+            || resp.clicked_by(PointerButton::Secondary)
+        {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let s = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+                let v = 1.0 - ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0) as f64;
+                let slot = if resp.dragged_by(PointerButton::Secondary)
+                    || resp.clicked_by(PointerButton::Secondary)
+                {
+                    ColorSlot::Right
+                } else {
+                    ColorSlot::Left
+                };
+                state.picker_target = slot;
+                let mut next = match slot {
+                    ColorSlot::Left => self.fg_hsv,
+                    ColorSlot::Right => self.bg_hsv,
+                };
+                next.1 = s;
+                next.2 = v;
+                self.apply_hsv_to_slot(state, slot, next);
+            }
+        }
+    }
+
+    fn ensure_checker_texture(&mut self, ctx: &egui::Context) {
+        if self.checker_texture.is_some() {
+            return;
+        }
+        const SIZE: usize = 32;
+        const CELL: usize = 4;
+        let mut pixels = Vec::with_capacity(SIZE * SIZE);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let c = if ((x / CELL) + (y / CELL)) & 1 == 0 {
+                    CHECKER_LIGHT
+                } else {
+                    CHECKER_DARK
+                };
+                pixels.push(c);
+            }
+        }
+        let image = ColorImage::new([SIZE, SIZE], pixels);
+        self.checker_texture =
+            Some(ctx.load_texture("wooly_swatch_checker", image, TextureOptions::NEAREST));
+    }
+
+    fn ensure_sv_texture(&mut self, ctx: &egui::Context, hue: f64) {
+        if self.sv_texture.is_some() && (self.sv_hue - hue).abs() < 1e-6 {
+            return;
+        }
+        let mut pixels = Vec::with_capacity(SV_TEX * SV_TEX);
+        let denom = (SV_TEX - 1) as f64;
+        for y in 0..SV_TEX {
+            let v = 1.0 - y as f64 / denom;
+            for x in 0..SV_TEX {
+                let s = x as f64 / denom;
+                let rgb = hsv_to_rgb(hue, s, v);
+                pixels.push(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            }
+        }
+        let image = ColorImage::new([SV_TEX, SV_TEX], pixels);
+        upsert_texture(
+            ctx,
+            &mut self.sv_texture,
+            "wooly_sv_square",
+            image,
+            TextureOptions::LINEAR,
+        );
+        self.sv_hue = hue;
+    }
+
+    fn slider_texture(
+        &mut self,
+        ctx: &egui::Context,
+        kind: SliderKind,
+        hsv: (f64, f64, f64),
+        rgba: [u8; 4],
+    ) -> &egui::TextureHandle {
+        let gradient = SliderGradient::new(kind, hsv, rgba);
+        let slot = &mut self.bar_textures[slider_texture_slot(kind)];
+        let (cached, texture) = slot.get_or_insert_with(|| {
+            let image = slider_bar_image(gradient);
+            let texture =
+                ctx.load_texture(slider_texture_name(kind), image, TextureOptions::LINEAR);
+            (gradient, texture)
+        });
+        if *cached != gradient {
+            texture.set(slider_bar_image(gradient), TextureOptions::LINEAR);
+            *cached = gradient;
+        }
+        texture
+    }
+
+    fn paint_slider_track(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        kind: SliderKind,
+        hsv: (f64, f64, f64),
+        rgba: [u8; 4],
+        theme: &ThemeColors,
+    ) {
+        let tex = self.slider_texture(ui.ctx(), kind, hsv, rgba);
+        egui::Image::from_texture(tex)
+            .fit_to_exact_size(rect.size())
+            .corner_radius(SLIDER_RADIUS)
+            .paint_at(ui, rect);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(SLIDER_RADIUS),
+            Stroke::new(1.0, theme.border_subtle),
+            StrokeKind::Inside,
+        );
+    }
+
+    fn last_used_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut AppState,
+        theme: &ThemeColors,
+        content_w: f32,
+        swatch: f32,
+    ) {
+        #[cfg(test)]
+        let top_y = ui.next_widget_position().y;
+        widgets::section_label(ui, theme, "LAST USED");
+        let recents = &state.recent_colors;
+        let mut picked = None;
+        let cols = ((content_w + PALETTE_GAP) / (swatch + PALETTE_GAP))
+            .floor()
+            .max(1.0) as usize;
+        let rows = recents.len().div_ceil(cols);
+        let grid_resp = ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = PALETTE_GAP;
+            for r in 0..rows {
+                let (row_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(content_w, swatch), Sense::hover());
+                for c in 0..cols {
+                    let idx = r * cols + c;
+                    if idx >= recents.len() {
+                        break;
+                    }
+                    let color = recents[idx];
+                    let x0 = row_rect.left() + c as f32 * (swatch + PALETTE_GAP);
+                    let x1 = if c + 1 == cols {
+                        row_rect.right()
+                    } else {
+                        x0 + swatch
+                    };
+                    let tile_rect = egui::Rect::from_min_max(
+                        egui::pos2(x0, row_rect.top()),
+                        egui::pos2(x1, row_rect.bottom()),
+                    );
+                    let id = ui.scope_id().with(("recent_swatch", idx));
+                    if let Some(slot) = paint_swatch_in_rect(
+                        ui,
+                        id,
+                        tile_rect,
+                        color,
+                        3.0,
+                        self.checker_texture.as_ref(),
+                        theme,
+                    ) {
+                        picked = Some((slot, color));
+                    }
+                }
+            }
+        });
+        if let Some((slot, color)) = picked {
+            self.pick_swatch(state, slot, color);
+        }
+        #[cfg(test)]
+        {
+            let r = grid_resp.response.rect;
+            self.last_used_rect =
+                egui::Rect::from_min_max(egui::pos2(r.left(), top_y), r.max);
+        }
+        let _ = grid_resp;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SliderKind {
+    Hue,
+    Sat,
+    Val,
+    Red,
+    Green,
+    Blue,
+    Alpha,
+}
+
+/// The cache key is also the complete input to gradient generation. The slider's
+/// own value only moves the thumb, and HSV and RGB tracks share texture slots.
+#[derive(Clone, Copy, PartialEq)]
+enum SliderGradient {
+    Hue,
+    Sat { hue: f64, value: f64 },
+    Val { hue: f64, saturation: f64 },
+    Red(u8, u8),
+    Green(u8, u8),
+    Blue(u8, u8),
+    Alpha([u8; 3]),
+}
+
+impl SliderGradient {
+    fn new(kind: SliderKind, (h, s, v): (f64, f64, f64), [r, g, b, _]: [u8; 4]) -> Self {
+        let hue = if h == 360.0 { 0.0 } else { h };
+        match kind {
+            SliderKind::Hue => Self::Hue,
+            SliderKind::Sat => Self::Sat {
+                hue,
+                value: if v <= 1e-6 { 1.0 } else { v },
+            },
+            SliderKind::Val => Self::Val {
+                hue: if s == 0.0 { 0.0 } else { hue },
+                saturation: s,
+            },
+            SliderKind::Red => Self::Red(g, b),
+            SliderKind::Green => Self::Green(r, b),
+            SliderKind::Blue => Self::Blue(r, g),
+            SliderKind::Alpha => Self::Alpha([r, g, b]),
+        }
+    }
+}
+
+fn palette_grid_metrics(width: f32) -> (usize, f32) {
+    let cols = ((width + PALETTE_GAP) / (PALETTE_SWATCH + PALETTE_GAP))
+        .floor()
+        .max(1.0) as usize;
+    let total_gaps = PALETTE_GAP * cols.saturating_sub(1) as f32;
+    let swatch = ((width - total_gaps) / cols as f32).max(14.0);
+    (cols, swatch)
+}
+
+fn merge_action(current: ColorPanelAction, next: ColorPanelAction) -> ColorPanelAction {
+    if next != ColorPanelAction::None {
+        next
+    } else {
+        current
+    }
+}
+
+fn active_rgba(state: &AppState) -> [u8; 4] {
+    slot_rgba(state, state.picker_target)
+}
+
+fn slot_rgba(state: &AppState, slot: ColorSlot) -> [u8; 4] {
+    match slot {
+        ColorSlot::Left => state.fg,
+        ColorSlot::Right => state.bg,
+    }
+}
+
+fn sync_picker_hue(state: &mut AppState, hue_deg: f64) {
+    let h = if (hue_deg - 360.0).abs() < 1e-9 {
+        1.0
+    } else {
+        (hue_deg / 360.0).clamp(0.0, 1.0)
+    };
+    state.picker_hue = h;
+}
+
+fn clamp_hsv(hsv: (f64, f64, f64)) -> (f64, f64, f64) {
+    (
+        hsv.0.clamp(0.0, 360.0),
+        hsv.1.clamp(0.0, 1.0),
+        hsv.2.clamp(0.0, 1.0),
+    )
+}
+
+fn rgba_color(c: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+pub fn format_hex(c: [u8; 4]) -> String {
+    if c[3] == 255 {
+        format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+    } else {
+        format!("#{:02X}{:02X}{:02X}{:02X}", c[0], c[1], c[2], c[3])
+    }
+}
+
+/// Parse `#RGB` / `#RGBA` / `#RRGGBB` / `#RRGGBBAA` (hash optional). Extra tokens ignored.
+/// When alpha digits are omitted, `preserve_alpha` is kept.
+pub fn parse_hex_color(text: &str, preserve_alpha: u8) -> Option<[u8; 4]> {
+    let line = text.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let token = line
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .find(|t| !t.is_empty())?;
+    let mut digits = token;
+    if let Some(rest) = digits.strip_prefix('#') {
+        digits = rest;
+    }
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match digits.len() {
+        3 => {
+            let r = hex_nibble(digits.as_bytes()[0])?;
+            let g = hex_nibble(digits.as_bytes()[1])?;
+            let b = hex_nibble(digits.as_bytes()[2])?;
+            Some([r << 4 | r, g << 4 | g, b << 4 | b, preserve_alpha])
+        }
+        4 => {
+            let r = hex_nibble(digits.as_bytes()[0])?;
+            let g = hex_nibble(digits.as_bytes()[1])?;
+            let b = hex_nibble(digits.as_bytes()[2])?;
+            let a = hex_nibble(digits.as_bytes()[3])?;
+            Some([r << 4 | r, g << 4 | g, b << 4 | b, a << 4 | a])
+        }
+        6 => {
+            let b = digits.as_bytes();
+            Some([
+                hex_pair(b[0], b[1])?,
+                hex_pair(b[2], b[3])?,
+                hex_pair(b[4], b[5])?,
+                preserve_alpha,
+            ])
+        }
+        8 => {
+            let b = digits.as_bytes();
+            Some([
+                hex_pair(b[0], b[1])?,
+                hex_pair(b[2], b[3])?,
+                hex_pair(b[4], b[5])?,
+                hex_pair(b[6], b[7])?,
+            ])
+        }
+        _ => None,
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(10 + (b - b'a')),
+        b'A'..=b'F' => Some(10 + (b - b'A')),
+        _ => None,
+    }
+}
+
+fn hex_pair(hi: u8, lo: u8) -> Option<u8> {
+    Some(hex_nibble(hi)? << 4 | hex_nibble(lo)?)
+}
+
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let r = r as f64 / 255.0;
+    let g = g as f64 / 255.0;
+    let b = b as f64 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let v = max;
+    let s = if max <= 1e-12 { 0.0 } else { d / max };
+    let h = if d <= 1e-12 {
+        0.0
+    } else if (max - r).abs() <= 1e-12 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() <= 1e-12 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    (h, s, v)
+}
+
+pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> [u8; 3] {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (rp, gp, bp) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    [
+        ((rp + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((gp + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((bp + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn hsv_from_external_rgb(rgba: [u8; 4], previous: (f64, f64, f64)) -> (f64, f64, f64) {
+    let (mut h, mut s, v) = rgb_to_hsv(rgba[0], rgba[1], rgba[2]);
+    if s <= 1e-6 {
+        h = previous.0;
+    }
+    if v <= 1e-6 {
+        s = previous.1;
+        h = previous.0;
+    }
+    (h, s, v)
+}
+
+fn paint_rounded_checkerboard(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    radius: u8,
+    checker: Option<&egui::TextureHandle>,
+) {
+    let Some(tex) = checker else {
+        return;
+    };
+    let uv = egui::Rect::from_min_max(
+        egui::pos2(0.0, 0.0),
+        egui::pos2((rect.width() / 32.0).min(1.0), (rect.height() / 32.0).min(1.0)),
+    );
+    egui::Image::from_texture(tex)
+        .uv(uv)
+        .corner_radius(CornerRadius::same(radius))
+        .paint_at(ui, rect);
+}
+
+fn paint_slot_swatch(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    color: [u8; 4],
+    active: bool,
+    hovered: bool,
+    checker: Option<&egui::TextureHandle>,
+    theme: &ThemeColors,
+) {
+    if color[3] < 255 {
+        paint_rounded_checkerboard(ui, rect, 4, checker);
+    }
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(4), rgba_color(color));
+    let border = if hovered {
+        theme.text_secondary
+    } else {
+        theme.border_strong
+    };
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    if active {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(5),
+            Stroke::new(1.5, theme.accent),
+            StrokeKind::Outside,
+        );
+    }
+}
+
+fn paint_palette_swatch_in_rect(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: egui::Rect,
+    color: [u8; 4],
+    radius: f32,
+    checker: Option<&egui::TextureHandle>,
+    theme: &ThemeColors,
+) -> (Option<ColorSlot>, bool, bool) {
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let r = radius as u8;
+    if color[3] < 255 {
+        paint_rounded_checkerboard(ui, rect, r, checker);
+    }
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(r), rgba_color(color));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(r),
+        Stroke::new(1.0, theme.border_subtle),
+        StrokeKind::Inside,
+    );
+    let slot = if resp.clicked() {
+        Some(ColorSlot::Left)
+    } else if resp.secondary_clicked() {
+        Some(ColorSlot::Right)
+    } else {
+        None
+    };
+    let middle_clicked = resp.middle_clicked();
+    let start_drag = resp.dragged_by(PointerButton::Primary)
+        && ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+            (Some(origin), Some(cur)) => origin.distance(cur) >= 4.0,
+            _ => false,
+        });
+    resp.on_hover_ui(|ui| {
+        ui.label(format!(
+            "{}  ·  LMB: FG · RMB: BG · Drag: reorder · MMB: remove",
+            format_hex(color)
+        ));
+    });
+    (slot, middle_clicked, start_drag)
+}
+
+fn paint_swatch_in_rect(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: egui::Rect,
+    color: [u8; 4],
+    radius: f32,
+    checker: Option<&egui::TextureHandle>,
+    theme: &ThemeColors,
+) -> Option<ColorSlot> {
+    let resp = ui.interact(rect, id, Sense::click());
+    let r = radius as u8;
+    if color[3] < 255 {
+        paint_rounded_checkerboard(ui, rect, r, checker);
+    }
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(r), rgba_color(color));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(r),
+        Stroke::new(1.0, theme.border_subtle),
+        StrokeKind::Inside,
+    );
+    let slot = if resp.clicked() {
+        Some(ColorSlot::Left)
+    } else if resp.secondary_clicked() {
+        Some(ColorSlot::Right)
+    } else {
+        None
+    };
+    resp.on_hover_ui(|ui| {
+        ui.label(format_hex(color));
+    });
+    slot
+}
+
+fn paint_plus_tile_in_rect(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: egui::Rect,
+    theme: &ThemeColors,
+) -> egui::Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    let fill = if resp.hovered() {
+        theme.bg_hover
+    } else {
+        theme.bg_elevated
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(3), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, theme.border_subtle),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "+",
+        egui::FontId::proportional(13.0),
+        theme.text_secondary,
+    );
+    resp
+}
+
+fn upsert_texture(
+    ctx: &egui::Context,
+    slot: &mut Option<egui::TextureHandle>,
+    name: &str,
+    image: ColorImage,
+    options: TextureOptions,
+) {
+    match slot {
+        Some(tex) => tex.set(image, options),
+        None => *slot = Some(ctx.load_texture(name, image, options)),
+    }
+}
+
+fn slider_texture_slot(kind: SliderKind) -> usize {
+    match kind {
+        SliderKind::Hue | SliderKind::Red => 0,
+        SliderKind::Sat | SliderKind::Green => 1,
+        SliderKind::Val | SliderKind::Blue => 2,
+        SliderKind::Alpha => 3,
+    }
+}
+
+fn slider_texture_name(kind: SliderKind) -> &'static str {
+    match kind {
+        SliderKind::Hue | SliderKind::Red => "wooly_bar_0",
+        SliderKind::Sat | SliderKind::Green => "wooly_bar_1",
+        SliderKind::Val | SliderKind::Blue => "wooly_bar_2",
+        SliderKind::Alpha => "wooly_bar_3",
+    }
+}
+
+fn slider_bar_image(gradient: SliderGradient) -> ColorImage {
+    let mut pixels = Vec::with_capacity(BAR_TEX_W * BAR_TEX_H);
+    let denom = (BAR_TEX_W - 1) as f64;
+    for y in 0..BAR_TEX_H {
+        for x in 0..BAR_TEX_W {
+            let t = x as f64 / denom;
+            pixels.push(slider_bar_pixel(gradient, t, x, y));
+        }
+    }
+    ColorImage::new([BAR_TEX_W, BAR_TEX_H], pixels)
+}
+
+fn slider_bar_pixel(gradient: SliderGradient, t: f64, x: usize, y: usize) -> Color32 {
+    match gradient {
+        SliderGradient::Hue => {
+            let rgb = hsv_to_rgb(t * 360.0, 1.0, 1.0);
+            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+        }
+        SliderGradient::Sat { hue, value } => {
+            let rgb = hsv_to_rgb(hue, t, value);
+            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+        }
+        SliderGradient::Val { hue, saturation } => {
+            let rgb = hsv_to_rgb(hue, saturation, t);
+            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+        }
+        SliderGradient::Red(g, b) => Color32::from_rgb((t * 255.0).round() as u8, g, b),
+        SliderGradient::Green(r, b) => Color32::from_rgb(r, (t * 255.0).round() as u8, b),
+        SliderGradient::Blue(r, g) => Color32::from_rgb(r, g, (t * 255.0).round() as u8),
+        SliderGradient::Alpha([r, g, b]) => {
+            let checker = if ((x / 4) + (y / 4)) & 1 == 0 {
+                CHECKER_LIGHT
+            } else {
+                CHECKER_DARK
+            };
+            let alpha = t;
+            let inv = 1.0 - alpha;
+            Color32::from_rgb(
+                (r as f64 * alpha + checker.r() as f64 * inv).round() as u8,
+                (g as f64 * alpha + checker.g() as f64 * inv).round() as u8,
+                (b as f64 * alpha + checker.b() as f64 * inv).round() as u8,
+            )
+        }
+    }
+}
+
+fn paint_slider_thumb(ui: &mut egui::Ui, rect: egui::Rect, t: f32, theme: &ThemeColors) {
+    let x = rect.left() + t.clamp(0.0, 1.0) * rect.width();
+    let thumb = egui::Rect::from_center_size(
+        egui::pos2(x, rect.center().y),
+        Vec2::new(4.0, rect.height() + 2.0),
+    );
+    ui.painter()
+        .rect_filled(thumb, CornerRadius::same(2), Color32::WHITE);
+    ui.painter().rect_stroke(
+        thumb,
+        CornerRadius::same(2),
+        Stroke::new(
+            1.0,
+            if theme.dark {
+                Color32::BLACK
+            } else {
+                theme.border_strong
+            },
+        ),
+        StrokeKind::Outside,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_uploads_follow_gradient_inputs_and_mode_switches() {
+        use SliderKind::*;
+        let ctx = egui::Context::default();
+        let mut panel = ColorPanelState::new();
+        let mut uploads = |kinds: [SliderKind; 4], hsv, rgba| {
+            let ids = kinds.map(|kind| panel.slider_texture(&ctx, kind, hsv, rgba).id());
+            let mut delta = ctx.tex_manager().write().take_delta();
+            let changed: Vec<_> = kinds
+                .into_iter()
+                .zip(ids)
+                .filter_map(|(kind, id)| delta.set.contains_key(&id).then_some(kind))
+                .collect();
+            delta.clear();
+            changed
+        };
+        let hsva = [Hue, Sat, Val, Alpha];
+        let rgba = [Red, Green, Blue, Alpha];
+        let color = [12, 34, 56, 78];
+        let hsv = (0.0, 0.5, 1.0);
+        assert_eq!(uploads(hsva, hsv, color), hsva);
+        assert!(uploads(hsva, hsv, color).is_empty());
+        // The saturation track displays full brightness for black.
+        assert!(uploads(hsva, (360.0, 0.5, 0.0), color).is_empty());
+        assert_eq!(uploads(hsva, (0.0, 0.5, 0.7), color), [Sat]);
+        assert_eq!(uploads(hsva, (0.0, 0.2, 0.7), color), [Val]);
+        assert_eq!(uploads(hsva, (90.0, 0.2, 0.7), color), [Sat, Val]);
+
+        assert_eq!(uploads(rgba, hsv, color), [Red, Green, Blue]);
+        assert!(uploads(rgba, hsv, [12, 34, 56, 0]).is_empty());
+        assert_eq!(uploads(rgba, hsv, [13, 34, 56, 0]), [Green, Blue, Alpha]);
+        assert_eq!(uploads(rgba, hsv, [13, 35, 56, 0]), [Red, Blue, Alpha]);
+        assert_eq!(uploads(rgba, hsv, [13, 35, 57, 0]), [Red, Green, Alpha]);
+        assert_eq!(uploads(hsva, hsv, [13, 35, 57, 0]), [Hue, Sat, Val]);
+    }
+
+    #[test]
+    fn picking_swatches_only_promotes_foreground_to_recents() {
+        let mut state = AppState::new();
+        let mut panel = ColorPanelState::new();
+        let first = [11, 22, 33, 44];
+        let second = [99, 88, 77, 66];
+        state.recent_colors = vec![first, second];
+        panel.pick_swatch(&mut state, ColorSlot::Right, second);
+        assert_eq!(state.bg, second);
+        assert_eq!(state.picker_target, ColorSlot::Right);
+        assert_eq!(state.recent_colors, [first, second]);
+        panel.pick_swatch(&mut state, ColorSlot::Left, second);
+        assert_eq!(state.fg, second);
+        assert_eq!(state.picker_target, ColorSlot::Left);
+        assert_eq!(state.recent_colors, [second, first]);
+    }
+
+    #[test]
+    fn hsv_round_trip_stable_on_black_and_gray() {
+        let mut state = AppState::new();
+        let mut panel = ColorPanelState::new();
+        panel.sync_from_state(&state);
+        assert_eq!(state.fg, [0, 0, 0, 255]);
+
+        panel.apply_hsv_to_slot(&mut state, ColorSlot::Left, (210.0, 0.85, 0.0));
+        assert_eq!(state.fg, [0, 0, 0, 255]);
+        panel.sync_from_state(&state);
+        let (h, s, v) = panel.fg_hsv();
+        assert!((h - 210.0).abs() < 1e-9, "hue snapped: {h}");
+        assert!((s - 0.85).abs() < 1e-9, "sat snapped: {s}");
+        assert!(v.abs() < 1e-9);
+
+        panel.apply_hsv_to_slot(&mut state, ColorSlot::Left, (210.0, 0.85, 1.0));
+        let rgb = hsv_to_rgb(210.0, 0.85, 1.0);
+        assert_eq!(&state.fg[0..3], &rgb);
+
+        // External grayscale pick preserves hue.
+        state.fg = [128, 128, 128, 255];
+        panel.sync_from_state(&state);
+        let (h, s, v) = panel.fg_hsv();
+        assert!((h - 210.0).abs() < 1e-9, "gray pick lost hue: {h}");
+        assert!(s.abs() < 1e-6);
+        assert!((v - 128.0 / 255.0).abs() < 1e-6);
+
+        // H = 360 stays distinct from 0 while stored.
+        panel.apply_hsv_to_slot(&mut state, ColorSlot::Left, (360.0, 1.0, 1.0));
+        panel.sync_from_state(&state);
+        assert!((panel.fg_hsv().0 - 360.0).abs() < 1e-9);
+        assert_eq!(&state.fg[0..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn hex_parsing_rgb_rgba_and_invalid() {
+        assert_eq!(parse_hex_color("#f00", 255), Some([255, 0, 0, 255]));
+        assert_eq!(parse_hex_color("#f008", 255), Some([255, 0, 0, 136]));
+        assert_eq!(parse_hex_color("#FF0000", 128), Some([255, 0, 0, 128]));
+        assert_eq!(parse_hex_color("#ff000080", 255), Some([255, 0, 0, 128]));
+        assert_eq!(parse_hex_color("00ff00", 255), Some([0, 255, 0, 255]));
+        assert_eq!(parse_hex_color("#ff0000 extra", 64), Some([255, 0, 0, 64]));
+        assert_eq!(parse_hex_color("#gg0000", 255), None);
+        assert_eq!(parse_hex_color("not-a-color", 255), None);
+        assert_eq!(parse_hex_color("", 255), None);
+        assert_eq!(parse_hex_color("#ff00z", 255), None);
+        assert_eq!(parse_hex_color("#12345", 255), None);
+
+        let mut state = AppState::new();
+        state.fg = [10, 20, 30, 77];
+        let mut panel = ColorPanelState::new();
+        panel.sync_from_state(&state);
+        assert!(panel.apply_hex_input(&mut state, "#112233"));
+        assert_eq!(state.fg, [0x11, 0x22, 0x33, 77]);
+        assert!(!panel.apply_hex_input(&mut state, "nope"));
+        assert_eq!(state.fg, [0x11, 0x22, 0x33, 77]);
+        assert!(panel.apply_hex_input(&mut state, "#aabbccdd"));
+        assert_eq!(state.fg, [0xaa, 0xbb, 0xcc, 0xdd]);
+    }
+
+    #[test]
+    fn swap_and_reset_default_colors() {
+        let mut state = AppState::new();
+        state.fg = [1, 2, 3, 255];
+        state.bg = [4, 5, 6, 128];
+        let mut panel = ColorPanelState::new();
+        panel.sync_from_state(&state);
+        panel.swap_fg_bg(&mut state);
+        assert_eq!(state.fg, [4, 5, 6, 128]);
+        assert_eq!(state.bg, [1, 2, 3, 255]);
+
+        panel.reset_default_colors(&mut state);
+        assert_eq!(state.fg, [0, 0, 0, 255]);
+        assert_eq!(state.bg, [255, 255, 255, 255]);
+        assert_eq!(panel.fg_hsv(), (0.0, 0.0, 0.0));
+        assert_eq!(panel.bg_hsv().2, 1.0);
+    }
+
+    #[test]
+    fn recent_colors_newest_first_deduped_capped() {
+        let mut state = AppState::new();
+        for i in 0..10u8 {
+            ColorPanelState::push_recent_color(&mut state, [i, 0, 0, 255]);
+        }
+        assert_eq!(state.recent_colors.len(), 8);
+        assert_eq!(state.recent_colors[0], [9, 0, 0, 255]);
+        ColorPanelState::push_recent_color(&mut state, [5, 0, 0, 255]);
+        assert_eq!(state.recent_colors[0], [5, 0, 0, 255]);
+        assert_eq!(state.recent_colors.len(), 8);
+    }
+
+    #[test]
+    fn palette_swatch_grid_supports_middle_click_remove_and_drag_reorder() {
+        let ctx = egui::Context::default();
+        let theme = ThemeColors::dark();
+        let mut panel = ColorPanelState::new();
+        let mut state = AppState::new();
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [0, 0, 255, 255];
+        state.palette_book.entries[0].colors = vec![red, green, blue];
+        state.palette_book.active = 0;
+
+        let content_w = 200.0;
+        let (_cols, swatch) = palette_grid_metrics(content_w);
+        let tile_center = |idx: usize| -> egui::Pos2 {
+            egui::pos2(idx as f32 * (swatch + PALETTE_GAP) + swatch * 0.5, swatch * 0.5)
+        };
+        let mut time = 0.0;
+        let mut step = |panel: &mut ColorPanelState,
+                        state: &mut AppState,
+                        events: Vec<egui::Event>|
+         -> ColorPanelAction {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(content_w, 80.0),
+                )),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            };
+            let mut action = ColorPanelAction::None;
+            let mut out = ctx.run_ui(input, |ui| {
+                let (a, _) = panel.palette_swatch_grid(ui, state, &theme, content_w);
+                action = a;
+            });
+            out.textures_delta.clear();
+            action
+        };
+
+        step(&mut panel, &mut state, vec![]);
+        let p0 = tile_center(0);
+        let p2 = tile_center(2);
+        // Drag red from slot 0 to slot 2.
+        step(
+            &mut panel,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step(&mut panel, &mut state, vec![egui::Event::PointerMoved(p2)]);
+        let a = step(
+            &mut panel,
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: p2,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(a, ColorPanelAction::PersistSettings);
+        assert_eq!(state.palette_book.active_colors(), &[green, blue, red]);
+
+        // Middle-click middle swatch (blue) to remove it.
+        let p1 = tile_center(1);
+        step(
+            &mut panel,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(p1),
+                egui::Event::PointerButton {
+                    pos: p1,
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let a = step(
+            &mut panel,
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(a, ColorPanelAction::PersistSettings);
+        assert_eq!(state.palette_book.active_colors(), &[green, red]);
+    }
+}

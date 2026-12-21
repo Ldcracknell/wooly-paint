@@ -1,26 +1,139 @@
-use super::Document;
+use super::{
+    pixels::{LayerPixels, SIDE, TILE_BYTES},
+    BlendMode, Document, Layer,
+};
+use crate::tools::{union_dirty, DirtyRect};
 use std::collections::VecDeque;
 
-/// Maximum undo steps retained (oldest dropped). Bounds memory from unbounded layer buffer copies.
+/// Per-document limits. Always keep the newest edit, even if it alone exceeds the budget.
 const MAX_UNDO_ENTRIES: usize = 64;
+const MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
 
-/// Tile edge in document pixels for sparse stroke undo snapshots.
-pub const UNDO_TILE_SIZE: i32 = 64;
-
-#[derive(Clone)]
-pub struct UndoTile {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-    pub pixels: Vec<u8>,
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerMetaSnapshot {
+    pub name: String,
+    pub opacity: f32,
+    pub visible: bool,
+    pub blend: BlendMode,
+    pub alpha_lock: bool,
+    pub locked: bool,
 }
 
-#[derive(Clone)]
-pub enum LayerUndoEntry {
+impl LayerMetaSnapshot {
+    pub fn from_layer(layer: &Layer) -> Self {
+        Self {
+            name: layer.name.clone(),
+            opacity: layer.opacity,
+            visible: layer.visible,
+            blend: layer.blend,
+            alpha_lock: layer.alpha_lock,
+            locked: layer.locked,
+        }
+    }
+
+    pub fn swap_with(&mut self, layer: &mut Layer) {
+        std::mem::swap(&mut self.name, &mut layer.name);
+        std::mem::swap(&mut self.opacity, &mut layer.opacity);
+        std::mem::swap(&mut self.visible, &mut layer.visible);
+        std::mem::swap(&mut self.blend, &mut layer.blend);
+        std::mem::swap(&mut self.alpha_lock, &mut layer.alpha_lock);
+        std::mem::swap(&mut self.locked, &mut layer.locked);
+    }
+
+    fn bytes(&self) -> usize {
+        self.name.capacity()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryRestore {
+    Pixels { layer: usize, bounds: DirtyRect },
+    LayerProperties(usize),
+    StackChanged,
+    GeometryChanged,
+}
+
+/// XOR is its own inverse: undo and redo share the same bytes, including for
+/// semi-transparent pixels. Store only runs of non-zero differences.
+struct Run {
+    start: u16,
+    len: u16,
+    xor: [u8; 4],
+}
+
+enum Delta {
+    Runs(Box<[Run]>),
+    Raw(Box<[u8]>),
+}
+
+impl Delta {
+    fn between(a: &[u8; TILE_BYTES], b: &[u8; TILE_BYTES]) -> Self {
+        let mut runs: Vec<Run> = Vec::new();
+        for (i, (a, b)) in a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if a == b {
+                continue;
+            }
+            let xor = (u32::from_ne_bytes(*a) ^ u32::from_ne_bytes(*b)).to_ne_bytes();
+            if let Some(last) = runs.last_mut() {
+                if last.start + last.len == i as u16 && last.xor == xor {
+                    last.len += 1;
+                    continue;
+                }
+            }
+            runs.push(Run {
+                start: i as u16,
+                len: 1,
+                xor,
+            });
+            if runs.len() * size_of::<Run>() >= TILE_BYTES {
+                break;
+            }
+        }
+        if runs.len() * size_of::<Run>() >= TILE_BYTES {
+            Self::Raw(a.iter().zip(b).map(|(x, y)| x ^ y).collect())
+        } else {
+            Self::Runs(runs.into_boxed_slice())
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Runs(runs) => std::mem::size_of_val(&**runs),
+            Self::Raw(bytes) => bytes.len(),
+        }
+    }
+
+    fn apply(&self, tile: &mut [u8; TILE_BYTES]) {
+        match self {
+            Self::Raw(bytes) => {
+                for (dst, xor) in tile.iter_mut().zip(bytes.iter()) {
+                    *dst ^= xor;
+                }
+            }
+            Self::Runs(runs) => {
+                let pixels = tile.as_chunks_mut::<4>().0;
+                for run in runs.iter() {
+                    let start = run.start as usize;
+                    let xor = u32::from_ne_bytes(run.xor);
+                    for p in &mut pixels[start..start + run.len as usize] {
+                        *p = (u32::from_ne_bytes(*p) ^ xor).to_ne_bytes();
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum LayerUndoEntry {
     Full {
         layer_index: usize,
-        pixels: Vec<u8>,
+        pixels: LayerPixels,
     },
     Rect {
         layer_index: usize,
@@ -32,11 +145,28 @@ pub enum LayerUndoEntry {
     },
     Tiles {
         layer_index: usize,
-        tiles: Vec<UndoTile>,
+        bounds: DirtyRect,
+        // A top-left anchored paste expansion can change the tile row stride.
+        // Keep the original document coordinates rather than a linear index.
+        tiles: Vec<(u32, u32, Delta)>,
     },
 }
 
 impl LayerUndoEntry {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Full { pixels, .. } => pixels.len(),
+            Self::Rect { pixels, .. } => pixels.capacity(),
+            Self::Tiles { tiles, .. } => {
+                tiles.capacity() * size_of::<(u32, u32, Delta)>()
+                    + tiles
+                        .iter()
+                        .map(|(_, _, delta)| delta.bytes())
+                        .sum::<usize>()
+            }
+        }
+    }
+
     fn layer_index(&self) -> usize {
         match self {
             Self::Full { layer_index, .. }
@@ -54,9 +184,53 @@ impl LayerUndoEntry {
     }
 }
 
+enum HistoryEntry {
+    Pixels(LayerUndoEntry),
+    LayerMeta {
+        layer_index: usize,
+        meta: LayerMetaSnapshot,
+    },
+    LayerAdded {
+        index: usize,
+        prev_active: usize,
+    },
+    LayerRemoved {
+        index: usize,
+        layer: Box<Layer>,
+        prev_active: usize,
+    },
+    LayerMoved {
+        from: usize,
+        to: usize,
+        prev_active: usize,
+    },
+    DocumentSnapshot {
+        width: u32,
+        height: u32,
+        layers: Vec<Layer>,
+        active_layer: usize,
+    },
+}
+
+impl HistoryEntry {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Pixels(entry) => entry.bytes(),
+            Self::LayerMeta { meta, .. } => meta.bytes(),
+            Self::LayerAdded { .. } | Self::LayerMoved { .. } => 0,
+            Self::LayerRemoved { layer, .. } => layer.pixels.len() + layer.name.capacity(),
+            Self::DocumentSnapshot { layers, .. } => {
+                layers.iter().map(|l| l.pixels.len() + l.name.capacity()).sum()
+            }
+        }
+    }
+}
+
 pub struct History {
-    undo: VecDeque<LayerUndoEntry>,
-    redo: Vec<LayerUndoEntry>,
+    undo: VecDeque<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
+    retained_bytes: usize,
+    byte_limit: usize,
 }
 
 #[allow(dead_code)]
@@ -65,28 +239,57 @@ impl History {
         Self {
             undo: VecDeque::new(),
             redo: Vec::new(),
+            retained_bytes: 0,
+            byte_limit: MAX_HISTORY_BYTES,
         }
     }
 
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.retained_bytes = 0;
     }
 
-    fn push_undo(&mut self, entry: LayerUndoEntry) {
-        if self.undo.len() >= MAX_UNDO_ENTRIES {
-            self.undo.pop_front();
+    fn push_undo(&mut self, entry: HistoryEntry) {
+        for discarded in self.redo.drain(..) {
+            self.retained_bytes = self.retained_bytes.saturating_sub(discarded.bytes());
         }
+        let bytes = entry.bytes();
+        while self.undo.len() >= MAX_UNDO_ENTRIES || self.retained_bytes + bytes > self.byte_limit {
+            let Some(oldest) = self.undo.pop_front() else {
+                break;
+            };
+            self.retained_bytes = self.retained_bytes.saturating_sub(oldest.bytes());
+        }
+        self.retained_bytes += bytes;
         self.undo.push_back(entry);
-        self.redo.clear();
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    /// Discard only the far end of either chain. Keeping a gap in an XOR
+    /// history would make every subsequent restore across that gap incorrect.
+    pub fn evict_oldest(&mut self) -> usize {
+        let entry = self.undo.pop_front().or_else(|| {
+            if self.redo.is_empty() {
+                None
+            } else {
+                Some(self.redo.remove(0))
+            }
+        });
+        let bytes = entry.map_or(0, |e| e.bytes());
+        self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+        bytes
     }
 
     /// `before` is the layer pixel buffer before the edit; call after the edit is applied.
-    pub fn commit_change(&mut self, layer_index: usize, before: Vec<u8>) {
-        self.push_undo(LayerUndoEntry::Full {
+    pub fn commit_change(&mut self, layer_index: usize, before: LayerPixels) {
+        self.push_undo(HistoryEntry::Pixels(LayerUndoEntry::Full {
             layer_index,
             pixels: before,
-        });
+        }));
     }
 
     /// `before` is a tight row-major `w * h * 4` premultiplied buffer for document rect `(x,y,w,h)`.
@@ -102,25 +305,90 @@ impl History {
         if w <= 0 || h <= 0 || before.is_empty() {
             return;
         }
-        self.push_undo(LayerUndoEntry::Rect {
+        self.push_undo(HistoryEntry::Pixels(LayerUndoEntry::Rect {
             layer_index,
             x,
             y,
             w,
             h,
             pixels: before,
+        }));
+    }
+
+    pub fn commit_pixels(
+        &mut self,
+        layer_index: usize,
+        before: &LayerPixels,
+        after: &mut LayerPixels,
+    ) -> Option<DirtyRect> {
+        let mut tiles = Vec::new();
+        let mut bounds = None;
+        for i in 0..after.tile_count() {
+            if before.same_tile(after, i) {
+                continue;
+            }
+            if before.tile(i) == after.tile(i) {
+                after.share_tile(before, i);
+                continue;
+            }
+            let rect = after.tile_bounds(i);
+            bounds = union_dirty(bounds, Some(rect));
+            tiles.push((
+                rect.0 as u32,
+                rect.1 as u32,
+                Delta::between(before.tile(i), after.tile(i)),
+            ));
+            after.compact(i);
+        }
+        let bounds = bounds?;
+        self.push_undo(HistoryEntry::Pixels(LayerUndoEntry::Tiles {
+            layer_index,
+            tiles,
+            bounds,
+        }));
+        Some(bounds)
+    }
+
+    pub fn push_layer_meta(&mut self, layer_index: usize, before: LayerMetaSnapshot) {
+        self.push_undo(HistoryEntry::LayerMeta {
+            layer_index,
+            meta: before,
         });
     }
 
-    /// Commit sparse tile snapshots captured before a stroke.
-    pub fn commit_tiles_change(&mut self, layer_index: usize, tiles: Vec<UndoTile>) {
-        if tiles.is_empty() {
-            return;
-        }
-        self.push_undo(LayerUndoEntry::Tiles { layer_index, tiles });
+    pub fn push_layer_added(&mut self, index: usize, prev_active: usize) {
+        self.push_undo(HistoryEntry::LayerAdded { index, prev_active });
     }
 
-    /// Keep layer indices valid after `Document::move_layer(from, to)`.
+    pub fn push_layer_removed(&mut self, index: usize, layer: Layer, prev_active: usize) {
+        self.push_undo(HistoryEntry::LayerRemoved {
+            index,
+            layer: Box::new(layer),
+            prev_active,
+        });
+    }
+
+    pub fn push_layer_moved(&mut self, from: usize, to: usize, prev_active: usize) {
+        if from == to {
+            return;
+        }
+        self.push_undo(HistoryEntry::LayerMoved {
+            from,
+            to,
+            prev_active,
+        });
+    }
+
+    pub fn push_document_snapshot(&mut self, doc: &Document) {
+        self.push_undo(HistoryEntry::DocumentSnapshot {
+            width: doc.width,
+            height: doc.height,
+            layers: doc.layers.clone(),
+            active_layer: doc.active_layer,
+        });
+    }
+
+    /// Keep layer indices valid after `Document::move_layer(from, to)` when not recording a move entry.
     pub fn remap_layer_move(&mut self, from: usize, to: usize) {
         if from == to {
             return;
@@ -137,10 +405,18 @@ impl History {
             };
         };
         for entry in &mut self.undo {
-            remap(entry.layer_index_mut());
+            match entry {
+                HistoryEntry::Pixels(p) => remap(p.layer_index_mut()),
+                HistoryEntry::LayerMeta { layer_index, .. } => remap(layer_index),
+                _ => {}
+            }
         }
         for entry in &mut self.redo {
-            remap(entry.layer_index_mut());
+            match entry {
+                HistoryEntry::Pixels(p) => remap(p.layer_index_mut()),
+                HistoryEntry::LayerMeta { layer_index, .. } => remap(layer_index),
+                _ => {}
+            }
         }
     }
 
@@ -153,33 +429,144 @@ impl History {
     }
 
     pub fn undo(&mut self, doc: &mut Document) -> bool {
-        let Some(mut entry) = self.undo.pop_back() else {
-            return false;
-        };
-        let idx = entry.layer_index();
-        let Some(layer) = doc.layers.get_mut(idx) else {
-            return false;
-        };
-        apply_swap(layer, &mut entry);
-        self.redo.push(entry);
-        true
+        self.restore_entry(doc, false).is_some()
     }
 
     pub fn redo(&mut self, doc: &mut Document) -> bool {
-        let Some(mut entry) = self.redo.pop() else {
-            return false;
+        self.restore_entry(doc, true).is_some()
+    }
+
+    pub fn restore_entry(&mut self, doc: &mut Document, redo: bool) -> Option<HistoryRestore> {
+        let entry = if redo {
+            self.redo.pop()
+        } else {
+            self.undo.pop_back()
+        }?;
+        self.retained_bytes = self.retained_bytes.saturating_sub(entry.bytes());
+
+        let (result, inverse) = match entry {
+            HistoryEntry::Pixels(mut px_entry) => {
+                let idx = px_entry.layer_index();
+                let Some(layer) = doc.layers.get_mut(idx) else {
+                    return None;
+                };
+                let bounds = match &px_entry {
+                    LayerUndoEntry::Tiles { bounds, .. } => *bounds,
+                    LayerUndoEntry::Rect { x, y, w, h, .. } => (*x, *y, *w, *h),
+                    LayerUndoEntry::Full { .. } => (0, 0, layer.width as i32, layer.height as i32),
+                };
+                apply_swap(layer, &mut px_entry);
+                (
+                    HistoryRestore::Pixels { layer: idx, bounds },
+                    HistoryEntry::Pixels(px_entry),
+                )
+            }
+            HistoryEntry::LayerMeta {
+                layer_index,
+                mut meta,
+            } => {
+                let Some(layer) = doc.layers.get_mut(layer_index) else {
+                    return None;
+                };
+                meta.swap_with(layer);
+                (
+                    HistoryRestore::LayerProperties(layer_index),
+                    HistoryEntry::LayerMeta { layer_index, meta },
+                )
+            }
+            HistoryEntry::LayerAdded { index, prev_active } => {
+                if index >= doc.layers.len() || doc.layers.len() <= 1 {
+                    return None;
+                }
+                let cur_active = doc.active_layer;
+                let removed = doc.layers.remove(index);
+                doc.active_layer = prev_active.min(doc.layers.len() - 1);
+                (
+                    HistoryRestore::StackChanged,
+                    HistoryEntry::LayerRemoved {
+                        index,
+                        layer: Box::new(removed),
+                        prev_active: cur_active,
+                    },
+                )
+            }
+            HistoryEntry::LayerRemoved {
+                index,
+                layer,
+                prev_active,
+            } => {
+                let cur_active = doc.active_layer;
+                let insert_at = index.min(doc.layers.len());
+                doc.layers.insert(insert_at, *layer);
+                doc.active_layer = prev_active.min(doc.layers.len() - 1);
+                (
+                    HistoryRestore::StackChanged,
+                    HistoryEntry::LayerAdded {
+                        index: insert_at,
+                        prev_active: cur_active,
+                    },
+                )
+            }
+            HistoryEntry::LayerMoved {
+                from,
+                to,
+                prev_active,
+            } => {
+                if from >= doc.layers.len() || to >= doc.layers.len() {
+                    return None;
+                }
+                let cur_active = doc.active_layer;
+                doc.move_layer(to, from);
+                doc.active_layer = prev_active.min(doc.layers.len() - 1);
+                (
+                    HistoryRestore::StackChanged,
+                    HistoryEntry::LayerMoved {
+                        from: to,
+                        to: from,
+                        prev_active: cur_active,
+                    },
+                )
+            }
+            HistoryEntry::DocumentSnapshot {
+                mut width,
+                mut height,
+                mut layers,
+                mut active_layer,
+            } => {
+                std::mem::swap(&mut doc.width, &mut width);
+                std::mem::swap(&mut doc.height, &mut height);
+                std::mem::swap(&mut doc.layers, &mut layers);
+                std::mem::swap(&mut doc.active_layer, &mut active_layer);
+                (
+                    HistoryRestore::GeometryChanged,
+                    HistoryEntry::DocumentSnapshot {
+                        width,
+                        height,
+                        layers,
+                        active_layer,
+                    },
+                )
+            }
         };
-        let idx = entry.layer_index();
-        let Some(layer) = doc.layers.get_mut(idx) else {
-            return false;
-        };
-        apply_swap(layer, &mut entry);
-        self.undo.push_back(entry);
-        true
+
+        self.retained_bytes += inverse.bytes();
+        if redo {
+            self.undo.push_back(inverse);
+        } else {
+            self.redo.push(inverse);
+        }
+        Some(result)
+    }
+
+    pub fn restore(&mut self, doc: &mut Document, redo: bool) -> Option<(usize, DirtyRect)> {
+        match self.restore_entry(doc, redo)? {
+            HistoryRestore::Pixels { layer, bounds } => Some((layer, bounds)),
+            _ => None,
+        }
     }
 }
 
-fn apply_swap(layer: &mut crate::document::Layer, entry: &mut LayerUndoEntry) {
+fn apply_swap(layer: &mut Layer, entry: &mut LayerUndoEntry) {
     match entry {
         LayerUndoEntry::Full { pixels, .. } => {
             std::mem::swap(&mut layer.pixels, pixels);
@@ -188,15 +575,18 @@ fn apply_swap(layer: &mut crate::document::Layer, entry: &mut LayerUndoEntry) {
             x, y, w, h, pixels, ..
         } => swap_rect_pixels(layer, *x, *y, *w, *h, pixels),
         LayerUndoEntry::Tiles { tiles, .. } => {
-            for tile in tiles.iter_mut() {
-                swap_rect_pixels(layer, tile.x, tile.y, tile.w, tile.h, &mut tile.pixels);
+            let cols = (layer.width as usize).div_ceil(SIDE);
+            for &(x, y, ref delta) in tiles.iter() {
+                let i = y as usize / SIDE * cols + x as usize / SIDE;
+                delta.apply(layer.pixels.tile_mut(i));
+                layer.pixels.compact(i);
             }
         }
     }
 }
 
 fn swap_rect_pixels(
-    layer: &mut crate::document::Layer,
+    layer: &mut Layer,
     x: i32,
     y: i32,
     w: i32,
@@ -219,9 +609,12 @@ fn swap_rect_pixels(
     for row in row_start..row_end {
         let sy = (y + row) as u32;
         let sx = (x + col_start) as u32;
-        let li = layer.idx(sx, sy);
+        let li = ((sy * lw as u32 + sx) * 4) as usize;
         let pi = ((row * w + col_start) * 4) as usize;
-        layer.pixels[li..li + span_bytes].swap_with_slice(&mut pixels[pi..pi + span_bytes]);
+        layer.pixels.edit(li..li + span_bytes, |at, span| {
+            let src = pi + (at - li);
+            span.swap_with_slice(&mut pixels[src..src + span.len()]);
+        });
     }
 }
 
@@ -236,25 +629,58 @@ mod tests {
     use super::*;
     use crate::document::Document;
 
+    fn sum_bytes(h: &History) -> usize {
+        h.undo.iter().map(HistoryEntry::bytes).sum::<usize>()
+            + h.redo.iter().map(HistoryEntry::bytes).sum::<usize>()
+    }
+
+    #[test]
+    fn tile_delta_is_reversible_and_never_larger_than_raw_pixel_data() {
+        let original = [255; TILE_BYTES];
+        let mut noisy = original;
+        for (i, px) in noisy.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = (i as u32).to_ne_bytes();
+        }
+        for (edited, expected) in [(noisy, TILE_BYTES), ([0; TILE_BYTES], size_of::<Run>())] {
+            let delta = Delta::between(&original, &edited);
+            assert_eq!(delta.bytes(), expected);
+            let mut pixels = edited;
+            delta.apply(&mut pixels);
+            assert!(pixels == original);
+            delta.apply(&mut pixels);
+            assert!(pixels == edited);
+        }
+    }
+
+    #[test]
+    fn history_survives_top_left_canvas_expansion_across_tile_columns() {
+        let mut doc = Document::new(65, 100);
+        let mut history = History::new();
+        let before = doc.layers[0].pixels.clone();
+        let i = doc.layers[0].idx(64, 99);
+        doc.layers[0].pixels[i] = 13;
+        history.commit_pixels(0, &before, &mut doc.layers[0].pixels);
+        doc.resize_canvas(200, 150);
+        assert!(history.undo(&mut doc));
+        assert_eq!(doc.layers[0].pixel_premul(64, 99), [255; 4]);
+        assert_eq!(doc.layers[0].pixel_premul(65, 99), [0; 4]);
+        assert!(history.redo(&mut doc));
+        assert_eq!(doc.layers[0].pixel_premul(64, 99)[0], 13);
+    }
+
     #[test]
     fn tile_undo_redo_round_trip() {
         let mut doc = Document::new(128, 128);
         let orig = doc.layers[0].pixels.clone();
-        let tile_before = vec![255u8; 64 * 64 * 4];
         doc.layers[0].pixels[0..4].copy_from_slice(&[10, 20, 30, 255]);
         let edited = doc.layers[0].pixels.clone();
 
         let mut history = History::new();
-        history.commit_tiles_change(
-            0,
-            vec![UndoTile {
-                x: 0,
-                y: 0,
-                w: 64,
-                h: 64,
-                pixels: tile_before,
-            }],
+        assert_eq!(
+            history.commit_pixels(0, &orig, &mut doc.layers[0].pixels),
+            Some((0, 0, 64, 64))
         );
+        assert!(history.retained_bytes() < 256);
         assert!(history.undo(&mut doc));
         assert_eq!(doc.layers[0].pixels, orig);
         assert!(history.redo(&mut doc));
@@ -312,7 +738,6 @@ mod tests {
         assert!(!history.can_undo());
 
         let orig = doc.layers[0].pixels.clone();
-        // Rect (-1, -1, 3, 3) covers (0..2, 0..2) inside the 4x4 layer
         let before = vec![255u8; 3 * 3 * 4];
         doc.layers[0].pixels[0..4].copy_from_slice(&[9, 8, 7, 255]);
         let edited = doc.layers[0].pixels.clone();
@@ -338,7 +763,6 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, MAX_UNDO_ENTRIES);
-        // Entries pushed for i=5..68 are kept; the snapshot before i=5 holds pixels[0] == 4
         assert_eq!(doc.layers[0].pixels[0], 4);
     }
 
@@ -362,15 +786,142 @@ mod tests {
     }
 
     #[test]
+    fn byte_budget_evicts_oldest_and_accounts_for_redo_branches() {
+        let mut history = History::new();
+        let mut doc = Document::new(2, 2);
+        history.byte_limit = 32;
+        for value in 1..=3 {
+            history.commit_change(0, doc.layers[0].pixels.clone());
+            doc.layers[0].pixels[0] = value;
+        }
+        assert_eq!(history.retained_bytes(), 32);
+        assert!(history.undo(&mut doc));
+        assert!(history.undo(&mut doc));
+        assert!(!history.can_undo());
+        assert_eq!(doc.layers[0].pixels[0], 1);
+        assert!(history.redo(&mut doc));
+        assert_eq!(history.retained_bytes(), 32);
+        history.commit_rect_change(0, 0, 0, 1, 1, vec![0; 4]);
+        assert!(!history.can_redo());
+        assert_eq!(history.retained_bytes(), 20);
+
+        let before = doc.layers[0].pixels.clone();
+        doc.layers[0].pixels[0] = 4;
+        history.commit_pixels(0, &before, &mut doc.layers[0].pixels);
+        assert_eq!(history.undo.len(), 1);
+        assert!(history.retained_bytes() > history.byte_limit);
+        assert!(history.undo(&mut doc));
+        assert!(history.redo(&mut doc));
+        history.commit_change(0, doc.layers[0].pixels.clone());
+        assert_eq!(history.retained_bytes(), 16);
+        history.clear();
+        assert_eq!(history.retained_bytes(), 0);
+    }
+
+    #[test]
     fn t18_invalid_layer_index_returns_false() {
         let mut doc = Document::new(2, 2);
         let mut history = History::new();
-        history.commit_change(5, vec![0; 16]);
+        history.commit_change(5, LayerPixels::new(2, 2));
         assert!(!history.undo(&mut doc));
-        history.redo.push(LayerUndoEntry::Full {
-            layer_index: 5,
-            pixels: vec![0; 16],
-        });
+        assert_eq!(history.retained_bytes(), 0);
+        doc.add_layer();
+        history.commit_change(1, doc.layers[1].pixels.clone());
+        assert!(history.undo(&mut doc));
+        doc.remove_layer(1);
         assert!(!history.redo(&mut doc));
+        assert_eq!(history.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn unified_history_roundtrips_meta_stack_and_geometry_with_exact_bytes() {
+        let mut doc = Document::new(4, 4);
+        let mut history = History::new();
+
+        // Layer metadata change
+        let before_meta = LayerMetaSnapshot::from_layer(&doc.layers[0]);
+        doc.layers[0].name = "Painted Background With Long Name".into();
+        doc.layers[0].opacity = 0.5;
+        doc.layers[0].visible = false;
+        doc.layers[0].blend = BlendMode::Overlay;
+        doc.layers[0].alpha_lock = true;
+        doc.layers[0].locked = true;
+        history.push_layer_meta(0, before_meta);
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+
+        assert_eq!(
+            history.restore_entry(&mut doc, false),
+            Some(HistoryRestore::LayerProperties(0))
+        );
+        assert_eq!(doc.layers[0].name, "Background");
+        assert_eq!(doc.layers[0].opacity, 1.0);
+        assert!(doc.layers[0].visible);
+        assert_eq!(doc.layers[0].blend, BlendMode::Normal);
+        assert!(!doc.layers[0].alpha_lock);
+        assert!(!doc.layers[0].locked);
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+
+        assert_eq!(
+            history.restore_entry(&mut doc, true),
+            Some(HistoryRestore::LayerProperties(0))
+        );
+        assert_eq!(doc.layers[0].name, "Painted Background With Long Name");
+        assert_eq!(doc.layers[0].blend, BlendMode::Overlay);
+        assert!(doc.layers[0].alpha_lock && doc.layers[0].locked);
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+
+        // Add layer + pixel edit + move + remove + interleaved undo/redo
+        let prev_active = doc.active_layer;
+        doc.add_layer();
+        history.push_layer_added(1, prev_active);
+        doc.layers[1].pixels[0..4].copy_from_slice(&[11, 22, 33, 255]);
+        history.commit_change(1, LayerPixels::new(4, 4));
+
+        let prev_active = doc.active_layer;
+        doc.move_layer(1, 0);
+        history.push_layer_moved(1, 0, prev_active);
+        assert_eq!(doc.layers[0].pixel_premul(0, 0), [11, 22, 33, 255]);
+
+        let prev_active = doc.active_layer;
+        let removed = doc.layers.remove(0);
+        doc.active_layer = 0;
+        history.push_layer_removed(0, removed, prev_active);
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+
+        // Geometry snapshot
+        history.push_document_snapshot(&doc);
+        doc.resize_canvas(8, 6);
+        assert_eq!((doc.width, doc.height), (8, 6));
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+
+        assert_eq!(
+            history.restore_entry(&mut doc, false),
+            Some(HistoryRestore::GeometryChanged)
+        );
+        assert_eq!((doc.width, doc.height), (4, 4));
+        assert_eq!(history.restore_entry(&mut doc, false), Some(HistoryRestore::StackChanged));
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(doc.layers[0].pixel_premul(0, 0), [11, 22, 33, 255]);
+        assert_eq!(history.restore_entry(&mut doc, false), Some(HistoryRestore::StackChanged));
+        assert_eq!(doc.layers[1].pixel_premul(0, 0), [11, 22, 33, 255]);
+        assert!(matches!(
+            history.restore_entry(&mut doc, false),
+            Some(HistoryRestore::Pixels { layer: 1, .. })
+        ));
+        assert_eq!(doc.layers[1].pixel_premul(0, 0), [0, 0, 0, 0]);
+        assert_eq!(history.restore_entry(&mut doc, false), Some(HistoryRestore::StackChanged));
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+
+        // Redo everything forward
+        while history.restore_entry(&mut doc, true).is_some() {
+            assert_eq!(history.retained_bytes(), sum_bytes(&history));
+        }
+        assert_eq!((doc.width, doc.height), (8, 6));
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+        history.clear();
+        assert_eq!(history.retained_bytes(), 0);
     }
 }

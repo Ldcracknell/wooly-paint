@@ -57,7 +57,7 @@ rotate/flip canvas x and y
 everything below here is ai generated, trust it as much as you like
 # _
 
-A small raster paint program for the desktop, built with [GTK 4](https://gtk.org/) and [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/). It supports layered documents, common drawing tools, and follows your system light/dark preference.
+A small raster paint program for the desktop, built with [egui](https://github.com/emilk/egui) and [eframe](https://github.com/emilk/egui/tree/master/crates/eframe) (GPU rendering via [wgpu](https://wgpu.rs/)). It supports layered documents, common drawing tools, and light/dark UI themes.
 
 ## Features
 
@@ -68,6 +68,14 @@ A small raster paint program for the desktop, built with [GTK 4](https://gtk.org
 - **Settings**: custom keyboard shortcuts for tools (Keybinds)
 - **Updates**: official **Linux x86_64** and **Windows x86_64** release bundles can check GitHub Releases from **Settings → Check for Updates…** (including optional self-update where supported)
 
+## Rendering and memory
+
+Use **Menu → Settings → GPU Compositing** to switch without restarting. The setting is saved across sessions and defaults to off. `WOOLY_PAINT_GPU=1` or `WOOLY_PAINT_GPU=0` overrides it at launch until you change it in the menu.
+
+The default compositor uses the CPU, with automatic AVX2 acceleration for Normal blending on supported x86 processors. GPU compositing is separate from wgpu window rendering. It keeps a copy of the active layer stack in GPU memory and is limited to Normal-blend documents with 2–256 layers, a 512 MiB texture budget and the adapter's size limits. Other documents use the CPU. Saving always uses the CPU document.
+
+Layers use shared 64×64 tiles. Undo stores reversible, compressed pixel changes, with a 64-step and 256 MiB per-tab history budget. A 512 MiB combined history budget trims background tabs first. A single oversized newest edit remains undoable. These limits apply to history, not total RAM.
+
 ## Prebuilt binaries
 
 GitHub Actions builds installable bundles on every run of the **Release build** workflow:
@@ -75,9 +83,9 @@ GitHub Actions builds installable bundles on every run of the **Release build** 
 1. Open the **Actions** tab in this repository and select **Release build**.
 2. Open the latest run and download the **artifacts** at the bottom (Linux `.tar.gz`, Windows `.zip`).
 
-**Linux (Arch-first):** The tarball is built in an [Arch Linux](https://archlinux.org/) container so the `wooly-paint` binary matches Arch’s glibc and GTK stack. Extract it, install `gtk4` and `libadwaita` from pacman if needed, then run `./wooly-paint`. If pinning to the taskbar shows a blank icon when the app is closed, run `./install-portable-menu.sh` once if the archive includes it; otherwise use the manual commands in `README.txt`. Older release tarballs may not ship the script yet.
+**Linux (Arch-first):** The tarball is built in an [Arch Linux](https://archlinux.org/) container so the `wooly-paint` binary matches Arch’s glibc. Extract it, install Vulkan/Mesa and Wayland/X11 client libraries if needed (see `README.txt` in the archive), then run `./wooly-paint`. If pinning to the taskbar shows a blank icon when the app is closed, run `./install-portable-menu.sh` once if the archive includes it; otherwise use the manual commands in `README.txt`. Older release tarballs may not ship the script yet.
 
-**Windows:** Unzip and run `run-wooly-paint.cmd` (it sets `PATH` and GTK data dirs). If something is still missing, use [MSYS2](https://www.msys2.org/) MinGW64 with `gtk4` / `libadwaita` as described in the zip’s `README.txt`.
+**Windows:** Unzip and run `wooly-paint.exe`. The release is a single MSVC binary (DirectX 12 / Vulkan via wgpu); no MSYS2 or GTK runtime is required.
 
 **Tagged releases:** Pushing a git tag matching `v*` (for example `v1.0.0`) attaches the same files to a [GitHub Release](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases) automatically. Those builds are what in-app update checks use.
 
@@ -87,7 +95,7 @@ GitHub Actions builds installable bundles on every run of the **Release build** 
 ./scripts/package-linux-release.sh    # Linux tarball under dist/
 ```
 
-On Windows, from an **MSYS2 MinGW64** shell after a release build:
+On Windows, after a release build (Git Bash or WSL):
 
 ```bash
 bash scripts/package-windows-release.sh
@@ -96,7 +104,10 @@ bash scripts/package-windows-release.sh
 ## Requirements
 
 - **Rust** toolchain (2021 edition), e.g. via [rustup](https://rustup.rs/)
-- **GTK 4** and **libadwaita** development packages
+- **Linux (build):** `pkg-config`, `libxkbcommon`, Wayland and X11 client libs (`libx11`, `libxcursor`, `libxi`), and Vulkan loader headers (`vulkan-icd-loader` on Arch). GPU drivers (Mesa/Vulkan) at runtime.
+- **Windows (build):** MSVC toolchain from rustup; recent Windows with DXGI/D3D12 or Vulkan drivers.
+
+Linux file dialogs use **rfd**’s Wayland backend (no GTK). Clipboard uses **arboard** (X11 or Wayland).
 
 ## Build and run
 
@@ -104,8 +115,6 @@ bash scripts/package-windows-release.sh
 cargo build --release
 ./target/release/wooly-paint
 ```
-
-On non-Windows targets, the build writes `target/<profile>/wooly-paint.desktop` next to the binary so you can launch from a file manager with the correct working directory and icon.
 
 ## Optional: user menu entry (Linux)
 
@@ -119,7 +128,7 @@ Pass a path to the binary if it is not under `target/release/` or `target/debug/
 
 ## Windows
 
-Release builds for Windows can embed `src/assets/icon.ico` via the `winres` build dependency when built on Windows with a suitable toolchain.
+Release builds embed `src/assets/icon.ico` via the `winres` build dependency when built on Windows.
 
 ## Credits
 

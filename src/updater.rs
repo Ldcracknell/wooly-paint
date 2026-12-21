@@ -4,12 +4,17 @@ use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use semver::Version;
 use serde::Deserialize;
+use std::ffi::OsString;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use tar::Archive;
 
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 150 * 1024 * 1024;
 
 fn repo_slug() -> &'static str {
     option_env!("WOOLYPAINT_GITHUB_REPO").unwrap_or("Ldcracknell/wooly-paint")
@@ -51,6 +56,17 @@ pub enum UpdateCheckResult {
     },
 }
 
+/// Result of staging a downloaded update. The UI thread should persist settings and exit
+/// (or spawn a relaunch helper, then exit) rather than having the updater kill the process.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum UpdateApplyResult {
+    /// New binary is in place. Caller should save settings, spawn a relaunch helper, and exit.
+    ReadyToRelaunch { exe: PathBuf, args: Vec<OsString> },
+    /// Windows helper is waiting for this process to exit before replacing the locked `.exe`.
+    ExitForWindowsReplace,
+}
+
 pub fn packaged_version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("CARGO_PKG_VERSION must be semver")
 }
@@ -64,7 +80,9 @@ fn pick_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         assets.iter().find(|a| {
-            a.name.ends_with(".tar.gz") && a.name.contains("linux-arch") && a.name.contains("x86_64")
+            a.name.ends_with(".tar.gz")
+                && a.name.contains("linux-arch")
+                && a.name.contains("x86_64")
         })
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -98,7 +116,8 @@ pub fn check_for_update() -> Result<Option<UpdateCheckResult>> {
         "https://api.github.com/repos/{}/releases/latest",
         repo_slug()
     );
-    let release: GhRelease = ureq::get(&url)
+    let release: GhRelease = http_agent()
+        .get(&url)
         .set("Accept", "application/vnd.github+json")
         .set("User-Agent", USER_AGENT)
         .set("X-GitHub-Api-Version", "2022-11-28")
@@ -128,17 +147,53 @@ pub fn check_for_update() -> Result<Option<UpdateCheckResult>> {
     })))
 }
 
-fn download_bytes(url: &str) -> Result<Vec<u8>> {
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .build()
+}
+
+fn read_with_size_cap(mut reader: impl Read, cap: u64) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    ureq::get(url)
+    let mut limited = reader.by_ref().take(cap.saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .context("read release asset")?;
+    if buf.len() as u64 > cap {
+        bail!("release asset exceeds download size cap of {cap} bytes");
+    }
+    Ok(buf)
+}
+
+fn download_bytes(url: &str) -> Result<Vec<u8>> {
+    let response = http_agent()
+        .get(url)
         .set("User-Agent", USER_AGENT)
         .set("Accept", "application/octet-stream")
         .call()
-        .context("download release asset")?
-        .into_reader()
-        .read_to_end(&mut buf)
-        .context("read release asset")?;
-    Ok(buf)
+        .context("download release asset")?;
+    if let Some(len) = response.header("Content-Length") {
+        if let Ok(n) = len.parse::<u64>() {
+            if n > MAX_UPDATE_DOWNLOAD_BYTES {
+                bail!(
+                    "release asset Content-Length {n} exceeds download size cap of {MAX_UPDATE_DOWNLOAD_BYTES} bytes"
+                );
+            }
+        }
+    }
+    read_with_size_cap(response.into_reader(), MAX_UPDATE_DOWNLOAD_BYTES)
+}
+
+fn archive_path_is_safe_binary(path: &str, expected_name: &str) -> bool {
+    if path.is_empty() || path.contains('\0') {
+        return false;
+    }
+    let normalized = path.replace('\\', "/");
+    if normalized.split('/').any(|part| part == "..") {
+        return false;
+    }
+    Path::new(&normalized).file_name().and_then(|n| n.to_str()) == Some(expected_name)
 }
 
 fn extract_linux_binary(tgz: &[u8], dest: &Path) -> Result<()> {
@@ -147,7 +202,8 @@ fn extract_linux_binary(tgz: &[u8], dest: &Path) -> Result<()> {
     for entry in archive.entries().context("read tarball")? {
         let mut entry = entry.context("tar entry")?;
         let path = entry.path().context("tar path")?;
-        if path.file_name().and_then(|n| n.to_str()) != Some("wooly-paint") {
+        let path_str = path.to_string_lossy();
+        if !archive_path_is_safe_binary(&path_str, "wooly-paint") {
             continue;
         }
         if !entry.header().entry_type().is_file() {
@@ -172,12 +228,11 @@ fn extract_linux_binary(tgz: &[u8], dest: &Path) -> Result<()> {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn extract_windows_exe(zip_bytes: &[u8], dest: &Path) -> Result<()> {
     let reader = Cursor::new(zip_bytes);
-    let mut archive =
-        zip::ZipArchive::new(reader).context("open release zip")?;
+    let mut archive = zip::ZipArchive::new(reader).context("open release zip")?;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).context("zip entry")?;
-        let name = file.name();
-        if !name.ends_with("wooly-paint.exe") || name.ends_with('/') {
+        let name = file.name().to_string();
+        if name.ends_with('/') || !archive_path_is_safe_binary(&name, "wooly-paint.exe") {
             continue;
         }
         if let Some(parent) = dest.parent() {
@@ -211,22 +266,90 @@ fn replace_running_binary(new_binary: &Path, current_exe: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn escape_windows_bat_path(path: &str) -> Result<String> {
+    if path.is_empty()
+        || path.contains('"')
+        || path.contains('\n')
+        || path.contains('\r')
+        || path.contains('\0')
+    {
+        bail!("refusing updater path with unsafe characters");
+    }
+    // `%` is expanded even inside quotes; doubling keeps the literal character.
+    Ok(path.replace('%', "%%"))
+}
+
+#[cfg(any(windows, test))]
+fn windows_updater_script(new_exe: &str, current_exe: &str, pid: u32) -> Result<String> {
+    let new_s = escape_windows_bat_path(new_exe)?;
+    let cur_s = escape_windows_bat_path(current_exe)?;
+    Ok(format!(
+        "@echo off\r\n\
+         setlocal DisableDelayedExpansion\r\n\
+         :waitloop\r\n\
+         tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\n\
+         if not errorlevel 1 (\r\n\
+           timeout /t 1 /nobreak >nul\r\n\
+           goto waitloop\r\n\
+         )\r\n\
+         copy /Y \"{new_s}\" \"{cur_s}\"\r\n\
+         if errorlevel 1 exit /b 1\r\n\
+         start \"\" \"{cur_s}\"\r\n\
+         del \"%~f0\"\r\n"
+    ))
+}
+
+/// Spawn a detached helper that waits briefly, then execs the updated binary.
+/// Used after the UI has saved settings and is ready to exit.
+#[allow(dead_code)]
+pub fn spawn_relaunch_helper(exe: &Path, args: &[OsString]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(r#"sleep 0.5; exec "$@""#)
+            .arg("_")
+            .arg(exe);
+        for arg in args {
+            cmd.arg(arg);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("spawn relaunch helper")?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        Command::new(exe)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("spawn relaunch")?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (exe, args);
+        bail!("relaunch is only supported on Linux and Windows");
+    }
+}
+
 #[cfg(windows)]
 fn spawn_windows_updater(new_exe: &Path, current_exe: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let new_s = new_exe.to_string_lossy();
-    let cur_s = current_exe.to_string_lossy();
-    let script = format!(
-        r#"@echo off
-ping 127.0.0.1 -n 3 >nul
-copy /Y "{new_s}" "{cur_s}"
-start "" "{cur_s}"
-del "%~f0"
-"#
-    );
+    let script = windows_updater_script(
+        &new_exe.to_string_lossy(),
+        &current_exe.to_string_lossy(),
+        std::process::id(),
+    )?;
     let bat = std::env::temp_dir().join("wooly-paint-self-update.bat");
     std::fs::write(&bat, script).context("write updater script")?;
     Command::new(std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into()))
@@ -241,9 +364,9 @@ del "%~f0"
     Ok(())
 }
 
-/// Download the selected release asset, extract the app binary, swap it in, and re-launch.
-/// On Windows the process exits after spawning a helper batch file; on Linux the new binary is started here.
-pub fn download_and_apply(info: &UpdateInfo) -> Result<()> {
+/// Download the selected release asset, extract the app binary, and stage/apply the update.
+/// Does **not** exit the process: the UI thread should persist settings and then relaunch.
+pub fn download_and_apply(info: &UpdateInfo) -> Result<UpdateApplyResult> {
     let bytes = download_bytes(&info.download_url)?;
     let current = std::env::current_exe().context("current_exe")?;
     let tmp_dir = std::env::temp_dir().join("wooly-paint-update");
@@ -255,11 +378,10 @@ pub fn download_and_apply(info: &UpdateInfo) -> Result<()> {
         let extracted = tmp_dir.join("wooly-paint");
         extract_linux_binary(&bytes, &extracted)?;
         replace_running_binary(&extracted, &current)?;
-        Command::new(&current)
-            .args(std::env::args().skip(1))
-            .spawn()
-            .context("restart")?;
-        std::process::exit(0);
+        Ok(UpdateApplyResult::ReadyToRelaunch {
+            exe: current,
+            args: std::env::args_os().skip(1).collect(),
+        })
     }
 
     #[cfg(target_os = "windows")]
@@ -267,7 +389,7 @@ pub fn download_and_apply(info: &UpdateInfo) -> Result<()> {
         let extracted = tmp_dir.join("wooly-paint.exe");
         extract_windows_exe(&bytes, &extracted)?;
         spawn_windows_updater(&extracted, &current)?;
-        std::process::exit(0);
+        Ok(UpdateApplyResult::ExitForWindowsReplace)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -295,8 +417,14 @@ mod tests {
 
     #[test]
     fn t07_parse_release_version_accepts_valid_formats() {
-        assert_eq!(parse_release_version("v1.2.3").unwrap(), Version::new(1, 2, 3));
-        assert_eq!(parse_release_version("1.2.3").unwrap(), Version::new(1, 2, 3));
+        assert_eq!(
+            parse_release_version("v1.2.3").unwrap(),
+            Version::new(1, 2, 3)
+        );
+        assert_eq!(
+            parse_release_version("1.2.3").unwrap(),
+            Version::new(1, 2, 3)
+        );
         assert_eq!(
             parse_release_version("v2.0.0-alpha.1").unwrap(),
             Version::parse("2.0.0-alpha.1").unwrap()
@@ -542,7 +670,11 @@ mod tests {
         assert!(!staged.exists());
         assert_eq!(std::fs::read(&current_exe).unwrap(), b"new_content");
         assert_eq!(
-            std::fs::metadata(&current_exe).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&current_exe)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o755
         );
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -570,9 +702,171 @@ mod tests {
         assert!(!staged.exists());
         assert_eq!(std::fs::read(&current_exe).unwrap(), b"new_content");
         assert_eq!(
-            std::fs::metadata(&current_exe).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&current_exe)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o755
         );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t11_archive_path_requires_exact_binary_name_and_rejects_traversal() {
+        assert!(archive_path_is_safe_binary("wooly-paint", "wooly-paint"));
+        assert!(archive_path_is_safe_binary(
+            "wooly-paint-1.2.3/wooly-paint",
+            "wooly-paint"
+        ));
+        assert!(archive_path_is_safe_binary(
+            "bundle/wooly-paint.exe",
+            "wooly-paint.exe"
+        ));
+        assert!(!archive_path_is_safe_binary(
+            "bundle/notwooly-paint.exe",
+            "wooly-paint.exe"
+        ));
+        assert!(!archive_path_is_safe_binary(
+            "bundle/evil-wooly-paint.exe",
+            "wooly-paint.exe"
+        ));
+        assert!(!archive_path_is_safe_binary(
+            "../wooly-paint",
+            "wooly-paint"
+        ));
+        assert!(!archive_path_is_safe_binary(
+            "pkg/../../wooly-paint.exe",
+            "wooly-paint.exe"
+        ));
+        assert!(!archive_path_is_safe_binary(
+            "wooly-paint.sh",
+            "wooly-paint"
+        ));
+    }
+
+    #[test]
+    fn t11_extract_linux_rejects_path_traversal_and_similar_names() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wooly_paint_t11_linux_match_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let tgz = make_tgz(&[("pkg/not-wooly-paint", EntryType::Regular, b"OTHER")]);
+        let dest = temp_dir.join("wooly-paint");
+        let err = extract_linux_binary(&tgz, &dest).unwrap_err();
+        assert!(err.to_string().contains("no wooly-paint binary"));
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t11_extract_windows_rejects_suffix_and_traversal() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wooly_paint_t11_windows_match_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut buffer = Vec::new();
+        {
+            let mut writer = ZipWriter::new(Cursor::new(&mut buffer));
+            writer
+                .start_file("bundle/notwooly-paint.exe", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"FAKE").unwrap();
+            writer
+                .start_file("../wooly-paint.exe", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"TRAVERSAL").unwrap();
+            writer.finish().unwrap();
+        }
+        let dest = temp_dir.join("wooly-paint.exe");
+        let err = extract_windows_exe(&buffer, &dest).unwrap_err();
+        assert!(err.to_string().contains("no wooly-paint.exe"));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t11_download_size_cap_rejects_oversized_payload() {
+        let data = vec![7u8; 32];
+        let err = read_with_size_cap(Cursor::new(data), 16).unwrap_err();
+        assert!(err.to_string().contains("download size cap"));
+        let ok = read_with_size_cap(Cursor::new(vec![1u8; 16]), 16).unwrap();
+        assert_eq!(ok.len(), 16);
+    }
+
+    #[test]
+    fn t11_windows_bat_escapes_percent_and_waits_for_pid() {
+        let script = windows_updater_script(
+            r"C:\Temp\100%done\wooly-paint.exe",
+            r"C:\Apps\wooly & paint\wooly-paint.exe",
+            4242,
+        )
+        .unwrap();
+        assert!(script.contains(r"C:\Temp\100%%done\wooly-paint.exe"));
+        assert!(script.contains(r"C:\Apps\wooly & paint\wooly-paint.exe"));
+        assert!(script.contains("PID eq 4242"));
+        assert!(script.contains("tasklist"));
+        assert!(script.contains("goto waitloop"));
+        assert!(!script.contains("ping 127.0.0.1"));
+        assert!(script.contains(r#"start "" "C:\Apps\wooly & paint\wooly-paint.exe""#));
+        assert!(windows_updater_script("bad\"path.exe", "ok.exe", 1).is_err());
+    }
+
+    #[test]
+    fn t11_http_agent_builds_with_timeouts() {
+        let _agent = http_agent();
+        assert_eq!(MAX_UPDATE_DOWNLOAD_BYTES, 150 * 1024 * 1024);
+    }
+
+    #[test]
+    fn t11_update_apply_result_exposes_relaunch_info() {
+        let ready = UpdateApplyResult::ReadyToRelaunch {
+            exe: PathBuf::from("/tmp/wooly-paint"),
+            args: vec![OsString::from("file.ora")],
+        };
+        match ready {
+            UpdateApplyResult::ReadyToRelaunch { exe, args } => {
+                assert_eq!(exe, PathBuf::from("/tmp/wooly-paint"));
+                assert_eq!(args, vec![OsString::from("file.ora")]);
+            }
+            UpdateApplyResult::ExitForWindowsReplace => panic!("unexpected variant"),
+        }
+        match UpdateApplyResult::ExitForWindowsReplace {
+            UpdateApplyResult::ExitForWindowsReplace => {}
+            UpdateApplyResult::ReadyToRelaunch { .. } => panic!("unexpected variant"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t11_spawn_relaunch_helper_execs_after_delay() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t11_relaunch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let marker = temp_dir.join("relaunched");
+        let script = temp_dir.join("wooly-paint");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho ok > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        spawn_relaunch_helper(&script, &[]).unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(3) {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "ok");
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

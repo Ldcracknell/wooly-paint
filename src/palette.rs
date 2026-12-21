@@ -152,6 +152,23 @@ impl NamedPalette {
 pub struct PaletteBook {
     pub entries: Vec<NamedPalette>,
     pub active: usize,
+    /// Built-in preset names the user deleted; skipped by [`Self::merge_missing_builtin_presets`].
+    pub deleted_builtin_palettes: Vec<String>,
+}
+
+fn builtin_preset_names() -> [&'static str; 6] {
+    [
+        BUILTIN_PALETTE_NAME,
+        "Pico-8",
+        "Endesga 32",
+        "Sweetie 16",
+        "DawnBringer 16",
+        "Game Boy",
+    ]
+}
+
+fn is_builtin_preset_name(name: &str) -> bool {
+    builtin_preset_names().iter().any(|n| *n == name)
 }
 
 impl PaletteBook {
@@ -166,6 +183,7 @@ impl PaletteBook {
                 NamedPalette::new("Game Boy", GAMEBOY_4_COLORS.to_vec()),
             ],
             active: 0,
+            deleted_builtin_palettes: Vec::new(),
         }
     }
 
@@ -179,17 +197,27 @@ impl PaletteBook {
             return Self::new_builtin_only();
         }
         let active = active.min(entries.len() - 1);
-        Self { entries, active }
+        Self {
+            entries,
+            active,
+            deleted_builtin_palettes: Vec::new(),
+        }
     }
 
     /// Append any built-in named palettes that are not already in the book (for upgrades / old settings files).
+    /// Names listed in [`Self::deleted_builtin_palettes`] stay deleted.
     pub fn merge_missing_builtin_presets(&mut self) -> bool {
         let builtins = Self::new_builtin_only().entries;
         let mut names: std::collections::HashSet<String> =
             self.entries.iter().map(|e| e.name.clone()).collect();
+        let deleted: std::collections::HashSet<&str> = self
+            .deleted_builtin_palettes
+            .iter()
+            .map(String::as_str)
+            .collect();
         let mut added = false;
         for bp in builtins {
-            if names.contains(&bp.name) {
+            if names.contains(&bp.name) || deleted.contains(bp.name.as_str()) {
                 continue;
             }
             names.insert(bp.name.clone());
@@ -240,6 +268,7 @@ impl PaletteBook {
         self.clamp_active();
     }
 
+    #[cfg(test)]
     pub fn duplicate_entry(&mut self, index: usize) -> bool {
         if index >= self.entries.len() {
             return false;
@@ -252,6 +281,7 @@ impl PaletteBook {
         true
     }
 
+    #[cfg(test)]
     pub fn new_empty_swatch(&mut self) {
         self.entries
             .push(NamedPalette::new("New palette", vec![[0, 0, 0, 255]]));
@@ -263,7 +293,16 @@ impl PaletteBook {
         if index == 0 || index >= self.entries.len() || self.entries.len() <= 1 {
             return false;
         }
+        let removed_name = self.entries[index].name.clone();
         self.entries.remove(index);
+        if is_builtin_preset_name(&removed_name)
+            && !self
+                .deleted_builtin_palettes
+                .iter()
+                .any(|n| n == &removed_name)
+        {
+            self.deleted_builtin_palettes.push(removed_name);
+        }
         if self.active >= self.entries.len() {
             self.active = self.entries.len() - 1;
         } else if self.active > index {
@@ -292,6 +331,296 @@ impl PaletteBook {
         }
         colors.remove(color_index);
         true
+    }
+
+    pub fn move_color(&mut self, palette_index: usize, from: usize, to: usize) -> bool {
+        let Some(colors) = self.entries.get_mut(palette_index).map(|p| &mut p.colors) else {
+            return false;
+        };
+        if from >= colors.len() || to >= colors.len() || from == to {
+            return false;
+        }
+        let color = colors.remove(from);
+        colors.insert(to, color);
+        true
+    }
+}
+
+pub fn parse_gpl_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
+    let mut lines = text.lines();
+    if !lines
+        .next()
+        .is_some_and(|line| line.trim().eq_ignore_ascii_case("GIMP Palette"))
+    {
+        return Err("Missing GIMP Palette header".into());
+    }
+    let mut colors = Vec::new();
+    for line in lines.map(str::trim) {
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("Name:")
+            || line.starts_with("Columns:")
+        {
+            continue;
+        }
+        let parts: Vec<_> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            return Err(format!("Invalid GPL color: {line}"));
+        }
+        let channel = |s: &str| s.parse::<u16>().ok().and_then(|v| u8::try_from(v).ok());
+        let (Some(r), Some(g), Some(b)) = (channel(parts[0]), channel(parts[1]), channel(parts[2]))
+        else {
+            return Err(format!("Invalid GPL RGB values: {line}"));
+        };
+        if colors.len() == MAX_COLORS_PER_PALETTE {
+            return Err(format!("Too many colors (max {MAX_COLORS_PER_PALETTE})"));
+        }
+        colors.push([r, g, b, 255]);
+    }
+    if colors.is_empty() {
+        Err("GIMP Palette contains no colors".into())
+    } else {
+        Ok(colors)
+    }
+}
+
+pub fn format_gpl_palette(name: &str, colors: &[[u8; 4]]) -> String {
+    let mut out = format!("GIMP Palette\nName: {name}\nColumns: 8\n#\n");
+    for [r, g, b, _] in colors.iter().take(MAX_COLORS_PER_PALETTE) {
+        out.push_str(&format!("{r:3} {g:3} {b:3}\t#{r:02x}{g:02x}{b:02x}\n"));
+    }
+    out
+}
+
+fn ase_u16(b: &[u8], p: &mut usize) -> Result<u16, String> {
+    let s = b.get(*p..*p + 2).ok_or("Truncated ASE data")?;
+    *p += 2;
+    Ok(u16::from_be_bytes([s[0], s[1]]))
+}
+fn ase_u32(b: &[u8], p: &mut usize) -> Result<u32, String> {
+    let s = b.get(*p..*p + 4).ok_or("Truncated ASE data")?;
+    *p += 4;
+    Ok(u32::from_be_bytes(s.try_into().unwrap()))
+}
+fn ase_f32(b: &[u8], p: &mut usize) -> Result<f32, String> {
+    let s = b.get(*p..*p + 4).ok_or("Truncated ASE data")?;
+    *p += 4;
+    Ok(f32::from_bits(u32::from_be_bytes(s.try_into().unwrap())))
+}
+fn unit(v: f32) -> Result<u8, String> {
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err("Invalid ASE channel".into());
+    }
+    Ok((v * 255.0).round() as u8)
+}
+
+pub fn parse_ase_bytes(bytes: &[u8]) -> Result<Vec<[u8; 4]>, String> {
+    if bytes.get(..4) != Some(b"ASEF") {
+        return Err("Invalid ASEF header".into());
+    }
+    let mut p = 4;
+    let major = ase_u16(bytes, &mut p)?;
+    let _minor = ase_u16(bytes, &mut p)?;
+    let count = ase_u32(bytes, &mut p)? as usize;
+    if major != 1 {
+        return Err("Unsupported ASE version".into());
+    }
+    let mut colors = Vec::new();
+    for _ in 0..count {
+        let kind = ase_u16(bytes, &mut p)?;
+        let len = ase_u32(bytes, &mut p)? as usize;
+        let end = p
+            .checked_add(len)
+            .filter(|e| *e <= bytes.len())
+            .ok_or("Truncated ASE block")?;
+        let mut q = p;
+        match kind {
+            0xC001 | 0xC002 => {}
+            0x0001 => {
+                let n = ase_u16(bytes, &mut q)? as usize;
+                let name_bytes = n.checked_mul(2).ok_or("Invalid ASE name")?;
+                bytes
+                    .get(q..q + name_bytes)
+                    .filter(|_| q + name_bytes <= end)
+                    .ok_or("Truncated ASE name")?;
+                q += name_bytes;
+                let model = bytes
+                    .get(q..q + 4)
+                    .filter(|_| q + 4 <= end)
+                    .ok_or("Truncated ASE model")?;
+                q += 4;
+                let rgb = match model {
+                    b"RGB " => [
+                        unit(ase_f32(bytes, &mut q)?)?,
+                        unit(ase_f32(bytes, &mut q)?)?,
+                        unit(ase_f32(bytes, &mut q)?)?,
+                    ],
+                    b"GRAY" => {
+                        let v = unit(ase_f32(bytes, &mut q)?)?;
+                        [v; 3]
+                    }
+                    b"CMYK" => {
+                        let c = ase_f32(bytes, &mut q)?;
+                        let m = ase_f32(bytes, &mut q)?;
+                        let y = ase_f32(bytes, &mut q)?;
+                        let k = ase_f32(bytes, &mut q)?;
+                        [
+                            unit((1. - c) * (1. - k))?,
+                            unit((1. - m) * (1. - k))?,
+                            unit((1. - y) * (1. - k))?,
+                        ]
+                    }
+                    _ => return Err("Unsupported ASE color model".into()),
+                };
+                let _color_type = ase_u16(bytes, &mut q)?;
+                if q > end {
+                    return Err("Truncated ASE color block".into());
+                }
+                if colors.len() == MAX_COLORS_PER_PALETTE {
+                    return Err("Too many ASE colors".into());
+                }
+                colors.push([rgb[0], rgb[1], rgb[2], 255]);
+            }
+            _ => return Err("Unsupported ASE block".into()),
+        }
+        p = end;
+    }
+    if colors.is_empty() {
+        Err("ASE contains no colors".into())
+    } else {
+        Ok(colors)
+    }
+}
+
+pub fn format_ase_palette(name: &str, colors: &[[u8; 4]]) -> Vec<u8> {
+    fn block(out: &mut Vec<u8>, kind: u16, data: &[u8]) {
+        out.extend(kind.to_be_bytes());
+        out.extend((data.len() as u32).to_be_bytes());
+        out.extend(data)
+    }
+    fn encoded_name(name: &str) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut v = Vec::new();
+        v.extend(((units.len() + 1) as u16).to_be_bytes());
+        for u in units {
+            v.extend(u.to_be_bytes())
+        }
+        v.extend(0u16.to_be_bytes());
+        v
+    }
+    let mut blocks = Vec::new();
+    let mut group = encoded_name(name);
+    block(&mut blocks, 0xC001, &group);
+    group.clear();
+    block(&mut blocks, 0xC002, &group);
+    let colors = &colors[..colors.len().min(MAX_COLORS_PER_PALETTE)];
+    for [r, g, b, _] in colors {
+        let mut d = encoded_name("");
+        d.extend(b"RGB ");
+        for c in [r, g, b] {
+            d.extend(((*c as f32 / 255.0).to_bits()).to_be_bytes())
+        }
+        d.extend(2u16.to_be_bytes());
+        block(&mut blocks, 1, &d);
+    }
+    let mut out = b"ASEF".to_vec();
+    out.extend(1u16.to_be_bytes());
+    out.extend(0u16.to_be_bytes());
+    out.extend(((colors.len() + 2) as u32).to_be_bytes());
+    out.extend(blocks);
+    out
+}
+
+pub fn format_jasc_pal(colors: &[[u8; 4]]) -> String {
+    let colors = &colors[..colors.len().min(MAX_COLORS_PER_PALETTE)];
+    let mut s = format!("JASC-PAL\n0100\n{}\n", colors.len());
+    for [r, g, b, _] in colors {
+        s.push_str(&format!("{r} {g} {b}\n"));
+    }
+    s
+}
+
+pub fn parse_palette_bytes(bytes: &[u8]) -> Result<Vec<[u8; 4]>, String> {
+    if bytes.starts_with(b"ASEF") {
+        return parse_ase_bytes(bytes);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("Palette is not UTF-8: {e}"))?;
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    if first.eq_ignore_ascii_case("GIMP Palette") {
+        parse_gpl_text(text)
+    } else if first.eq_ignore_ascii_case("JASC-PAL") {
+        parse_jasc_pal_text(text)
+    } else {
+        parse_hex_palette_text(text)
+    }
+}
+
+#[cfg(test)]
+mod exchange_tests {
+    use super::*;
+    #[test]
+    fn gpl_and_detection() {
+        let p = parse_gpl_text(" gimp palette\nName: x\nColumns: 2\n# hi\n1 2 3 azure\n").unwrap();
+        assert_eq!(p, vec![[1, 2, 3, 255]]);
+        assert_eq!(parse_gpl_text("nope\n").is_err(), true);
+        assert_eq!(
+            parse_gpl_text(&format!("GIMP Palette\n{}", "1 2 3\n".repeat(513))).is_err(),
+            true
+        );
+        assert_eq!(parse_gpl_text(&format_gpl_palette("x", &p)).unwrap(), p);
+        assert_eq!(
+            parse_palette_bytes(format_gpl_palette("x", &p).as_bytes()).unwrap(),
+            p
+        );
+    }
+    #[test]
+    fn ase_jasc_hex_detection() {
+        let p = vec![[255, 0, 128, 255], [2, 3, 4, 255]];
+        let ase = format_ase_palette("test", &p);
+        assert_eq!(parse_ase_bytes(&ase).unwrap(), p);
+        assert_eq!(parse_palette_bytes(&ase).unwrap(), p);
+        assert!(parse_ase_bytes(&ase[..ase.len() - 1]).is_err());
+        assert!(parse_ase_bytes(b"ASEF").is_err());
+        for model in [(*b"RGB ", 3usize), (*b"CMYK", 4), (*b"GRAY", 1)] {
+            let mut d = 1u16.to_be_bytes().to_vec();
+            d.extend([0, 0]);
+            d.extend(model.0);
+            for _ in 0..model.1 {
+                d.extend(0.5f32.to_bits().to_be_bytes())
+            }
+            d.extend(2u16.to_be_bytes());
+            let mut b = b"ASEF\0\x01\0\0\0\0\0\x01\0\x01".to_vec();
+            b.extend((d.len() as u32).to_be_bytes());
+            b.extend(d);
+            assert_eq!(parse_ase_bytes(&b).unwrap().len(), 1)
+        }
+        let j = format_jasc_pal(&p);
+        assert_eq!(parse_jasc_pal_text(&j).unwrap(), p);
+        assert_eq!(parse_palette_bytes(j.as_bytes()).unwrap(), p);
+        assert_eq!(
+            parse_palette_bytes(b"#ff0080\n").unwrap(),
+            vec![[255, 0, 128, 255]]
+        );
+        assert!(parse_palette_bytes(&[0xff]).is_err());
+    }
+    #[test]
+    fn reorders() {
+        let mut b = PaletteBook::from_loaded(
+            vec![NamedPalette::new(
+                "x",
+                vec![[1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0]],
+            )],
+            0,
+        );
+        assert!(b.move_color(0, 0, 2));
+        assert_eq!(b.entries[0].colors[2][0], 1);
+        assert!(b.move_color(0, 2, 0));
+        assert!(!b.move_color(0, 8, 0));
+        assert!(!b.move_color(0, 0, 0));
     }
 }
 
@@ -372,11 +701,20 @@ fn trim_ascii(mut s: &[u8]) -> &[u8] {
 /// One token: optional `#` prefix, then 3/4/6/8 hex digits.
 fn color_from_token(mut token: &[u8]) -> Option<[u8; 4]> {
     token = trim_ascii(token);
-    if token.first() == Some(&b'#') {
+    let had_hash = token.first() == Some(&b'#');
+    if had_hash {
         token = &token[1..];
     }
     token = trim_ascii(token);
     if token.is_empty() {
+        return None;
+    }
+    // Bare 3/4-digit tokens (`255`, `add`, `cafe`) are not palette colors; require `#`.
+    if !had_hash && (token.len() == 3 || token.len() == 4) {
+        return None;
+    }
+    // Skip English hex-letter words such as `facade` / `decade` written without `#`.
+    if !had_hash && token.iter().all(|b| b.is_ascii_alphabetic()) {
         return None;
     }
     parse_hex_color_digits(token)
@@ -396,7 +734,17 @@ fn colors_from_line(line: &[u8]) -> Vec<[u8; 4]> {
     out
 }
 
-/// Parse hex palette text: lines of `#RRGGBB` or plain `RRGGBB` (Pico-8 export), optional `#RRGGBBAA` / `RRGGBBAA`, `#RGB`, `;` comments, comma/whitespace-separated tokens.
+fn line_is_hash_comment(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('#') else {
+        return false;
+    };
+    if rest.starts_with(|c: char| c.is_whitespace()) {
+        return true;
+    }
+    colors_from_line(line.as_bytes()).is_empty()
+}
+
+/// Parse hex palette text: lines of `#RRGGBB` or plain `RRGGBB` (Pico-8 export), optional `#RRGGBBAA` / `RRGGBBAA`, `#RGB`, `;` / `# ` comments, comma/whitespace-separated tokens.
 pub fn parse_hex_palette_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
     let mut colors = Vec::new();
     for raw in text.lines() {
@@ -404,15 +752,13 @@ pub fn parse_hex_palette_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
         if line.is_empty() {
             continue;
         }
-        if line.starts_with(';') {
+        if line.starts_with(';') || line_is_hash_comment(line) {
             continue;
         }
         let bytes = line.as_bytes();
         for rgba in colors_from_line(bytes) {
             if colors.len() >= MAX_COLORS_PER_PALETTE {
-                return Err(format!(
-                    "Too many colors (max {MAX_COLORS_PER_PALETTE})"
-                ));
+                return Err(format!("Too many colors (max {MAX_COLORS_PER_PALETTE})"));
             }
             colors.push(rgba);
         }
@@ -424,13 +770,110 @@ pub fn parse_hex_palette_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
     }
 }
 
+fn parse_jasc_channel(token: &str) -> Option<u8> {
+    token.parse::<u16>().ok().and_then(|v| u8::try_from(v).ok())
+}
+
+/// Parse a JASC-PAL (`*.pal`) file: `JASC-PAL` header, version, count, then `R G B` decimal triples.
+pub fn parse_jasc_pal_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(header) = lines.next() else {
+        return Err("Empty JASC-PAL file".to_string());
+    };
+    if !header.eq_ignore_ascii_case("JASC-PAL") {
+        return Err("Not a JASC-PAL file (missing JASC-PAL header)".to_string());
+    }
+    let Some(_version) = lines.next() else {
+        return Err("JASC-PAL missing version line".to_string());
+    };
+    let Some(count_line) = lines.next() else {
+        return Err("JASC-PAL missing color count".to_string());
+    };
+    let declared: usize = count_line
+        .parse()
+        .map_err(|_| format!("JASC-PAL invalid color count: {count_line}"))?;
+    if declared > MAX_COLORS_PER_PALETTE {
+        return Err(format!("Too many colors (max {MAX_COLORS_PER_PALETTE})"));
+    }
+    let mut colors = Vec::with_capacity(declared);
+    for line in lines {
+        if line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let (Some(r), Some(g), Some(b)) = (
+            parse_jasc_channel(parts[0]),
+            parse_jasc_channel(parts[1]),
+            parse_jasc_channel(parts[2]),
+        ) else {
+            return Err(format!("JASC-PAL invalid RGB triple: {line}"));
+        };
+        if colors.len() >= MAX_COLORS_PER_PALETTE {
+            return Err(format!("Too many colors (max {MAX_COLORS_PER_PALETTE})"));
+        }
+        colors.push([r, g, b, 255]);
+        if colors.len() == declared {
+            break;
+        }
+    }
+    if colors.is_empty() {
+        Err("JASC-PAL contained no colors".to_string())
+    } else {
+        Ok(colors)
+    }
+}
+
+/// Auto-detect JASC-PAL vs hex palette text.
+#[cfg(test)]
+pub fn parse_palette_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first.eq_ignore_ascii_case("JASC-PAL") {
+        parse_jasc_pal_text(text)
+    } else {
+        parse_hex_palette_text(text)
+    }
+}
+
+#[cfg(test)]
+fn color_from_token_lenient(mut token: &[u8]) -> Option<[u8; 4]> {
+    token = trim_ascii(token);
+    if token.first() == Some(&b'#') {
+        token = &token[1..];
+    }
+    token = trim_ascii(token);
+    if token.is_empty() {
+        return None;
+    }
+    parse_hex_color_digits(token)
+}
+
 /// Parse a single color from a text field (optional `#`, one token; ignores extra whitespace).
+#[cfg(test)]
 pub fn parse_hex_color_input(text: &str) -> Option<[u8; 4]> {
     let line = text.trim();
     if line.is_empty() {
         return None;
     }
-    colors_from_line(line.as_bytes()).into_iter().next()
+    for raw in line
+        .as_bytes()
+        .split(|b| *b == b',' || b.is_ascii_whitespace())
+    {
+        let raw = trim_ascii(raw);
+        if raw.is_empty() {
+            continue;
+        }
+        if let Some(rgba) = color_from_token_lenient(raw) {
+            return Some(rgba);
+        }
+    }
+    None
 }
 
 /// Export as Lospec-friendly hex: one `#RRGGBB` per line. Uses opaque alpha only; otherwise `#RRGGBBAA`.
@@ -486,11 +929,11 @@ mod tests {
 
     #[test]
     fn single_hex_input_no_hash() {
+        assert_eq!(parse_hex_color_input("FF004D"), Some([255, 0, 77, 255]));
         assert_eq!(
-            parse_hex_color_input("FF004D"),
-            Some([255, 0, 77, 255])
+            parse_hex_color_input("  #abc "),
+            Some([0xaa, 0xbb, 0xcc, 255])
         );
-        assert_eq!(parse_hex_color_input("  #abc "), Some([0xaa, 0xbb, 0xcc, 255]));
     }
 
     #[test]
@@ -505,10 +948,8 @@ mod tests {
 
     #[test]
     fn merge_presets_after_old_save() {
-        let mut book = PaletteBook::from_loaded(
-            vec![NamedPalette::new("Default", vec![[0, 0, 0, 255]])],
-            0,
-        );
+        let mut book =
+            PaletteBook::from_loaded(vec![NamedPalette::new("Default", vec![[0, 0, 0, 255]])], 0);
         assert_eq!(book.entries.len(), 1);
         assert!(book.merge_missing_builtin_presets());
         assert_eq!(book.entries.len(), 6);
@@ -582,10 +1023,7 @@ mod tests {
 
     #[test]
     fn t20_format_hex_palette_roundtrip() {
-        let colors = [
-            [0xff, 0x00, 0x00, 255],
-            [0x12, 0x34, 0x56, 0x80],
-        ];
+        let colors = [[0xff, 0x00, 0x00, 255], [0x12, 0x34, 0x56, 0x80]];
         let text = format_hex_palette(&colors);
         assert_eq!(text, "#ff0000\n#12345680\n");
         let parsed = parse_hex_palette_text(&text).unwrap();
@@ -620,6 +1058,7 @@ mod tests {
         assert!(parse_hex_palette_text("").is_err());
         assert!(parse_hex_palette_text("; only comment\n").is_err());
         assert!(parse_hex_palette_text("#ffgg00").is_err());
+        assert!(parse_hex_palette_text("# comment only\n").is_err());
 
         let too_many: Vec<[u8; 4]> = (0..=MAX_COLORS_PER_PALETTE)
             .map(|i| [i as u8, 0, 0, 255])
@@ -634,6 +1073,49 @@ mod tests {
         assert_eq!(parse_hex_color_input("   "), None);
         assert_eq!(parse_hex_color_input("#ab"), None);
         assert_eq!(parse_hex_color_input("#gg00"), None);
-        assert_eq!(parse_hex_color_input("#f08a"), Some([0xff, 0x00, 0x88, 0xaa]));
+        assert_eq!(
+            parse_hex_color_input("#f08a"),
+            Some([0xff, 0x00, 0x88, 0xaa])
+        );
+    }
+
+    #[test]
+    fn t20_hash_comments_and_english_hex_words_are_skipped() {
+        let input = "# Pico-8 export\n#ff0000\nadd bad fade cafe beef dead\n0000ff\n";
+        let colors = parse_hex_palette_text(input).unwrap();
+        assert_eq!(
+            colors,
+            vec![[0xff, 0x00, 0x00, 255], [0x00, 0x00, 0xff, 255]]
+        );
+    }
+
+    #[test]
+    fn t20_jasc_pal_import() {
+        let text = "JASC-PAL\n0100\n3\n255 0 0\n0 128 0\n0 0 255\n";
+        let colors = parse_jasc_pal_text(text).unwrap();
+        assert_eq!(
+            colors,
+            vec![[255, 0, 0, 255], [0, 128, 0, 255], [0, 0, 255, 255]]
+        );
+        assert_eq!(parse_palette_text(text).unwrap(), colors);
+        // Hex parser must not treat version `0100` or decimal channels as colors.
+        assert!(parse_hex_palette_text(text).is_err());
+    }
+
+    #[test]
+    fn t19_deleted_builtin_presets_are_not_merged_back() {
+        let mut book = PaletteBook::from_loaded(
+            vec![
+                NamedPalette::new("Default", vec![[0, 0, 0, 255]]),
+                NamedPalette::new("Pico-8", PICO8_COLORS.to_vec()),
+                NamedPalette::new("Custom", vec![[1, 2, 3, 255]]),
+            ],
+            0,
+        );
+        assert!(book.remove_at(1));
+        assert!(book.deleted_builtin_palettes.iter().any(|n| n == "Pico-8"));
+        assert!(book.merge_missing_builtin_presets());
+        assert!(!book.entries.iter().any(|e| e.name == "Pico-8"));
+        assert!(book.entries.iter().any(|e| e.name == "Endesga 32"));
     }
 }

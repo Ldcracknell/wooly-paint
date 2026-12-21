@@ -4,7 +4,11 @@ set -euo pipefail
 cd /src
 export CARGO_TERM_COLOR=always
 
-pacman -Sy --noconfirm --needed base-devel gtk4 libadwaita pkgconf curl
+# eframe + wgpu + winit + rfd (Wayland file dialogs) + arboard (X11/Wayland clipboard)
+pacman -Sy --noconfirm --needed \
+  base-devel pkgconf curl \
+  libxkbcommon wayland libx11 libxcursor libxi \
+  vulkan-icd-loader
 
 if [[ ! -f "$HOME/.cargo/env" ]]; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable

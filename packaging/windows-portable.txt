@@ -1,14 +1,12 @@
-Wooly Paint — Windows x86_64 (UCRT64 / MSYS2 GTK)
+Wooly Paint — Windows x86_64
 
-This zip was produced with the same UCRT64 libraries used to build the .exe.
-Unzip anywhere, then run run-wooly-paint.cmd (or wooly-paint.exe after setting
-environment variables as in that script).
+This zip contains a single native wooly-paint.exe (MSVC, egui + wgpu). Unzip
+anywhere and double-click wooly-paint.exe (or run it from a terminal).
 
-If the app fails to start (missing schemas, loaders, or DLLs), install GTK via
-MSYS2 instead and run from a UCRT64 environment:
+You need a recent Windows 10/11 with working graphics drivers (DirectX 12 or
+Vulkan). No extra DLLs or launch scripts are bundled.
 
-  pacman -S mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-libadwaita
-  export PATH="/ucrt64/bin:$PATH"
-  ./wooly-paint.exe
+To build from source on Windows, install Rust via rustup (MSVC toolchain) and
+run: cargo build --release
 
 See the repository README for full build instructions.

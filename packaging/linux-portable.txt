@@ -1,8 +1,8 @@
 Wooly Paint — Linux binary (built on Arch Linux x86_64)
 
-This build is linked against Arch’s glibc and GTK stack. It is intended for Arch
-Linux (and other rolling distros with compatible glibc) when you do not want to
-compile from source.
+This build is linked against Arch’s glibc. It is a single binary (egui + wgpu)
+intended for Arch Linux and other rolling distros with a compatible glibc when
+you do not want to compile from source.
 
 Run
   chmod +x wooly-paint
@@ -35,8 +35,8 @@ cat > ~/.local/share/applications/${APP_ID}.desktop <<EOF
 Type=Application
 Name=Wooly Paint
 Comment=Raster paint
-Exec=$DIR/wooly-paint %F
-TryExec=$DIR/wooly-paint
+Exec="$DIR/wooly-paint" %F
+TryExec="$DIR/wooly-paint"
 Icon=$ICON_DEST
 Path=$DIR
 Terminal=false
@@ -50,12 +50,18 @@ kbuildsycoca6 --noincremental 2>/dev/null || kbuildsycoca5 --noincremental 2>/de
   Then launch Wooly Paint from the app menu (or KRunner) and pin that entry.
   On KDE, remove any old pinned shortcut first, then pin again from the menu.
 
-Dependencies on Arch
-  sudo pacman -S gtk4 libadwaita
+Runtime on Arch (GPU + desktop integration)
+  sudo pacman -S --needed libxkbcommon wayland libx11 libxcursor libxi vulkan-icd-loader mesa
 
-Other distributions need GTK 4 and libadwaita (and a recent enough glibc) from
-their package manager. If the binary fails to start, build from the repository
-instead: cargo build --release
+Other distributions need equivalent packages: Vulkan or Mesa/OpenGL drivers,
+Wayland and/or X11 client libraries, and libxkbcommon. File dialogs use rfd’s
+Wayland backend (no GTK required). Clipboard uses X11 or Wayland via arboard.
+
+Build from source (Arch)
+  sudo pacman -S --needed base-devel pkgconf libxkbcommon wayland libx11 libxcursor libxi vulkan-icd-loader
+  cargo build --release
+
+If the binary fails to start, build from the repository instead.
 
 From a git checkout you can instead run scripts/install-desktop-user.sh (pass the
 path to this binary if needed).

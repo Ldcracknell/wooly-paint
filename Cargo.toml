@@ -11,12 +11,13 @@ usvg = "0.44"
 winres = "0.1"
 
 [dependencies]
-gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
-libadwaita = { version = "0.9", features = ["v1_5"] }
+eframe = "0.38.1"
+egui = "0.38.1"
+rfd = "0.18.0"
+arboard = "3.7.0"
 # Raster import: decode to RGBA via `image` (flat files). ORA stays a separate path (layers + zip).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 anyhow = "1.0"
-gdk-pixbuf = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,3 +26,8 @@ ureq = { version = "2.12", features = ["json"] }
 semver = "1"
 flate2 = "1"
 tar = "0.4"
+ab_glyph = "0.2"
+fontdb = "0.22"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["snapshot", "wgpu"] }

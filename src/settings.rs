@@ -1,17 +1,55 @@
-//! Persistent app preferences (color theme, tool keybinds) under the XDG config directory.
+//! Persistent app preferences (color theme, tool keybinds) under the platform config directory.
 
 use crate::palette::{NamedPalette, PaletteBook};
 use crate::state::AppState;
 use crate::tools::ToolKind;
-use libadwaita::ColorScheme;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Max paths kept in File → Recent Files and in settings.json.
 pub const MAX_RECENT_FILES: usize = 5;
 
 const CONFIG_DIR: &str = "wooly-paint";
 const SETTINGS_FILE: &str = "settings.json";
+
+/// Appearance preference stored as `"default"`, `"light"`, or `"dark"`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum ColorTheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ColorTheme {
+    pub fn from_storage(s: &str) -> Self {
+        match s.trim() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn to_storage(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "default",
+        }
+    }
+}
+
+fn default_left_sidebar_width() -> f32 {
+    236.0
+}
+
+fn default_right_sidebar_width() -> f32 {
+    228.0
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Serialize, Deserialize, Default)]
 struct FileSettings {
@@ -27,6 +65,18 @@ struct FileSettings {
     active_palette: usize,
     #[serde(default)]
     show_pixel_grid: bool,
+    #[serde(default)]
+    gpu_compositing: bool,
+    #[serde(default)]
+    deleted_builtin_palettes: Vec<String>,
+    #[serde(default = "default_left_sidebar_width")]
+    left_sidebar_width: f32,
+    #[serde(default = "default_right_sidebar_width")]
+    right_sidebar_width: f32,
+    #[serde(default = "default_true")]
+    pressure_size: bool,
+    #[serde(default)]
+    pressure_opacity: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -37,17 +87,35 @@ struct StoredBind {
 }
 
 fn config_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let mut h = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."));
-            h.push(".config");
-            h
-        });
-    base.join(CONFIG_DIR).join(SETTINGS_FILE)
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("APPDATA")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let mut h = std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                h.push("AppData");
+                h.push("Roaming");
+                h
+            });
+        return base.join(CONFIG_DIR).join(SETTINGS_FILE);
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let mut h = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                h.push(".config");
+                h
+            });
+        base.join(CONFIG_DIR).join(SETTINGS_FILE)
+    }
 }
 
 fn tool_to_name(t: ToolKind) -> &'static str {
@@ -61,22 +129,21 @@ fn tool_from_name(s: &str) -> Option<ToolKind> {
         "Eraser" => Some(ToolKind::Eraser),
         "Eyedropper" => Some(ToolKind::Eyedropper),
         "Fill" => Some(ToolKind::Fill),
+        "Gradient" => Some(ToolKind::Gradient),
         "Line" => Some(ToolKind::Line),
+        "Curve" => Some(ToolKind::Curve),
         "Rectangle" => Some(ToolKind::Rect),
         "Ellipse" => Some(ToolKind::Ellipse),
+        "Polygon" => Some(ToolKind::Polygon),
+        "Text" => Some(ToolKind::Text),
         "Select" => Some(ToolKind::SelectRect),
+        "Ellipse select" => Some(ToolKind::SelectEllipse),
+        "Lasso" => Some(ToolKind::SelectLasso),
         "Magic select" => Some(ToolKind::MagicSelect),
+        "Crop" => Some(ToolKind::Crop),
         "Move" => Some(ToolKind::Move),
         "Hand" => Some(ToolKind::Hand),
         _ => None,
-    }
-}
-
-fn normalized_theme(s: &str) -> &'static str {
-    match s {
-        "light" => "light",
-        "dark" => "dark",
-        _ => "default",
     }
 }
 
@@ -84,12 +151,12 @@ fn parse_saved_color_scheme(bytes: &[u8]) -> &'static str {
     let Ok(parsed) = serde_json::from_slice::<FileSettings>(bytes) else {
         return "default";
     };
-    normalized_theme(parsed.color_scheme.trim())
+    ColorTheme::from_storage(parsed.color_scheme.trim()).to_storage()
 }
 
 /// Read only the stored appearance value (`"default"`, `"light"`, or `"dark"`) without touching [`AppState`].
-/// Used before `GtkApplication` exists so libadwaita can apply the scheme early.
-pub(crate) fn saved_color_scheme_menu_value() -> &'static str {
+#[allow(dead_code)]
+pub fn saved_color_scheme_menu_value() -> &'static str {
     let path = config_path();
     let Ok(bytes) = std::fs::read(&path) else {
         return "default";
@@ -127,19 +194,10 @@ fn merge_keybinds(stored: &[StoredBind]) -> Vec<(ToolKind, Option<char>)> {
     out
 }
 
-fn color_scheme_to_storage(scheme: ColorScheme) -> &'static str {
-    match scheme {
-        ColorScheme::ForceLight | ColorScheme::PreferLight => "light",
-        ColorScheme::ForceDark | ColorScheme::PreferDark => "dark",
-        ColorScheme::Default => "default",
-        _ => "default",
-    }
-}
-
-fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (&'static str, bool) {
+fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (ColorTheme, bool) {
     let parsed: FileSettings = match serde_json::from_slice(bytes) {
         Ok(p) => p,
-        Err(_) => return ("default", false),
+        Err(_) => return (ColorTheme::System, false),
     };
     if !parsed.tool_keybinds.is_empty() {
         state.tool_keybinds = merge_keybinds(&parsed.tool_keybinds);
@@ -147,8 +205,22 @@ fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (&'static str, bool) {
     if !parsed.palettes.is_empty() {
         state.palette_book = PaletteBook::from_loaded(parsed.palettes, parsed.active_palette);
     }
+    state.palette_book.deleted_builtin_palettes = parsed.deleted_builtin_palettes;
     let merged_presets = state.palette_book.merge_missing_builtin_presets();
     state.show_pixel_grid = parsed.show_pixel_grid;
+    state.gpu_compositing = parsed.gpu_compositing;
+    state.left_sidebar_width = if parsed.left_sidebar_width.is_finite() {
+        parsed.left_sidebar_width.clamp(196.0, 360.0)
+    } else {
+        default_left_sidebar_width()
+    };
+    state.right_sidebar_width = if parsed.right_sidebar_width.is_finite() {
+        parsed.right_sidebar_width.clamp(196.0, 360.0)
+    } else {
+        default_right_sidebar_width()
+    };
+    state.pressure_size = parsed.pressure_size;
+    state.pressure_opacity = parsed.pressure_opacity;
     state.recent_files = parsed
         .recent_files
         .into_iter()
@@ -156,14 +228,16 @@ fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (&'static str, bool) {
         .filter(|p| p.is_file())
         .take(MAX_RECENT_FILES)
         .collect();
-    (normalized_theme(parsed.color_scheme.trim()), merged_presets)
+    let theme = ColorTheme::from_storage(parsed.color_scheme.trim());
+    state.color_theme = theme;
+    (theme, merged_presets)
 }
 
-/// Load preferences into `state` and return the color theme menu value (`"default"`, `"light"`, or `"dark"`).
-pub fn load_into(state: &mut AppState) -> &'static str {
+/// Load preferences into `state`, including [`AppState::color_theme`].
+pub fn load_into(state: &mut AppState) -> ColorTheme {
     let path = config_path();
     let Ok(bytes) = std::fs::read(&path) else {
-        return "default";
+        return state.color_theme;
     };
     let (theme, merged_presets) = load_from_bytes(state, &bytes);
     if merged_presets {
@@ -172,10 +246,31 @@ pub fn load_into(state: &mut AppState) -> &'static str {
     theme
 }
 
-/// Write current preferences to disk (best-effort; ignores I/O errors).
-pub fn persist(state: &AppState) {
-    let scheme = libadwaita::StyleManager::default().color_scheme();
-    let theme = color_scheme_to_storage(scheme);
+fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(SETTINGS_FILE);
+    let tmp = parent.join(format!(".{file_name}.tmp"));
+    std::fs::write(&tmp, contents)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Windows cannot rename over an existing file.
+            let _ = std::fs::remove_file(path);
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+fn file_settings(state: &AppState) -> FileSettings {
     let binds: Vec<StoredBind> = state
         .tool_keybinds
         .iter()
@@ -189,20 +284,39 @@ pub fn persist(state: &AppState) {
         .iter()
         .filter_map(|p| p.to_str().map(str::to_owned))
         .collect();
-    let data = FileSettings {
-        color_scheme: theme.to_string(),
+    FileSettings {
+        color_scheme: state.color_theme.to_storage().to_string(),
         tool_keybinds: binds,
         recent_files,
         palettes: state.palette_book.entries.clone(),
         active_palette: state.palette_book.active,
         show_pixel_grid: state.show_pixel_grid,
-    };
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        gpu_compositing: state.gpu_compositing,
+        deleted_builtin_palettes: state.palette_book.deleted_builtin_palettes.clone(),
+        left_sidebar_width: state.left_sidebar_width.clamp(196.0, 360.0),
+        right_sidebar_width: state.right_sidebar_width.clamp(196.0, 360.0),
+        pressure_size: state.pressure_size,
+        pressure_opacity: state.pressure_opacity,
     }
-    if let Ok(json) = serde_json::to_string_pretty(&data) {
-        let _ = std::fs::write(path, json);
+}
+
+/// Write current preferences to disk (best-effort; ignores I/O errors).
+pub fn persist(state: &AppState) {
+    #[cfg(test)]
+    {
+        let _ = state;
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        let data = file_settings(state);
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&data) {
+            let _ = atomic_write(&path, &json);
+        }
     }
 }
 
@@ -221,21 +335,7 @@ mod tests {
 
     #[test]
     fn t04_tool_to_name_round_trip() {
-        let variants = [
-            ToolKind::Brush,
-            ToolKind::Pixel,
-            ToolKind::Eraser,
-            ToolKind::Eyedropper,
-            ToolKind::Fill,
-            ToolKind::Line,
-            ToolKind::Rect,
-            ToolKind::Ellipse,
-            ToolKind::SelectRect,
-            ToolKind::MagicSelect,
-            ToolKind::Move,
-            ToolKind::Hand,
-        ];
-        for tool in variants {
+        for tool in ToolKind::ALL {
             let name = tool_to_name(tool);
             assert_eq!(tool_from_name(name), Some(tool), "round-trip {tool:?}");
         }
@@ -251,22 +351,16 @@ mod tests {
     }
 
     #[test]
-    fn t04_normalized_theme_mapping() {
-        assert_eq!(normalized_theme("light"), "light");
-        assert_eq!(normalized_theme("dark"), "dark");
-        assert_eq!(normalized_theme(""), "default");
-        assert_eq!(normalized_theme("default"), "default");
-        assert_eq!(normalized_theme("LIGHT"), "default");
-        assert_eq!(normalized_theme("UNKNOWN"), "default");
-    }
-
-    #[test]
-    fn t04_color_scheme_to_storage_mapping() {
-        assert_eq!(color_scheme_to_storage(ColorScheme::ForceLight), "light");
-        assert_eq!(color_scheme_to_storage(ColorScheme::PreferLight), "light");
-        assert_eq!(color_scheme_to_storage(ColorScheme::ForceDark), "dark");
-        assert_eq!(color_scheme_to_storage(ColorScheme::PreferDark), "dark");
-        assert_eq!(color_scheme_to_storage(ColorScheme::Default), "default");
+    fn t04_color_theme_storage_mapping() {
+        assert_eq!(ColorTheme::from_storage("light"), ColorTheme::Light);
+        assert_eq!(ColorTheme::from_storage("dark"), ColorTheme::Dark);
+        assert_eq!(ColorTheme::from_storage("default"), ColorTheme::System);
+        assert_eq!(ColorTheme::from_storage(""), ColorTheme::System);
+        assert_eq!(ColorTheme::from_storage("LIGHT"), ColorTheme::System);
+        assert_eq!(ColorTheme::from_storage("UNKNOWN"), ColorTheme::System);
+        assert_eq!(ColorTheme::Light.to_storage(), "light");
+        assert_eq!(ColorTheme::Dark.to_storage(), "dark");
+        assert_eq!(ColorTheme::System.to_storage(), "default");
     }
 
     #[test]
@@ -326,9 +420,31 @@ mod tests {
             },
         ];
         let result = merge_keybinds(&stored);
-        assert_eq!(result.len(), 12);
+        assert_eq!(result.len(), ToolKind::ALL.len());
         assert_eq!(result[0], (ToolKind::Brush, Some('q')));
         assert_eq!(result[1], (ToolKind::Pixel, None));
+    }
+
+    #[test]
+    fn sidebar_widths_and_pressure_settings_round_trip_and_clamp() {
+        let mut state = AppState::new();
+        load_from_bytes(&mut state, b"{}");
+        assert_eq!(state.left_sidebar_width, 236.0);
+        assert_eq!(state.right_sidebar_width, 228.0);
+        assert!(state.pressure_size);
+        assert!(!state.pressure_opacity);
+
+        state.left_sidebar_width = 999.0;
+        state.right_sidebar_width = 50.0;
+        state.pressure_size = false;
+        state.pressure_opacity = true;
+        let bytes = serde_json::to_vec(&file_settings(&state)).unwrap();
+        let mut restored = AppState::new();
+        load_from_bytes(&mut restored, &bytes);
+        assert_eq!(restored.left_sidebar_width, 360.0);
+        assert_eq!(restored.right_sidebar_width, 196.0);
+        assert!(!restored.pressure_size);
+        assert!(restored.pressure_opacity);
     }
 
     #[test]
@@ -349,7 +465,7 @@ mod tests {
     fn t06_load_bytes_corrupt_json() {
         let mut state = AppState::default();
         let (theme, merged) = load_from_bytes(&mut state, b"{corrupt");
-        assert_eq!(theme, "default");
+        assert_eq!(theme, ColorTheme::System);
         assert!(!merged);
         assert_eq!(state.palette_book.entries.len(), 6);
     }
@@ -366,7 +482,8 @@ mod tests {
         });
         let bytes = settings.to_string();
         let (theme, merged) = load_from_bytes(&mut state, bytes.as_bytes());
-        assert_eq!(theme, "dark");
+        assert_eq!(theme, ColorTheme::Dark);
+        assert_eq!(state.color_theme, ColorTheme::Dark);
         assert!(merged);
         assert!(state.show_pixel_grid);
         assert_eq!(state.tool_keybinds[0], (ToolKind::Brush, Some('z')));
@@ -375,11 +492,52 @@ mod tests {
     }
 
     #[test]
+    fn gpu_compositing_round_trips_without_persisting_session_overrides() {
+        let mut state = AppState::new();
+        load_from_bytes(&mut state, b"{}");
+        assert!(!state.gpu_compositing_enabled());
+        for enabled in [true, false] {
+            state.gpu_compositing = enabled;
+            state.gpu_compositing_override = Some(!enabled);
+            assert_eq!(state.gpu_compositing_enabled(), !enabled);
+            let bytes = serde_json::to_vec(&file_settings(&state)).unwrap();
+            let mut restored = AppState::new();
+            load_from_bytes(&mut restored, &bytes);
+            assert_eq!(restored.gpu_compositing_enabled(), enabled);
+        }
+    }
+
+    #[test]
     fn t06_load_bytes_partial_empty_json() {
         let mut state = AppState::default();
         let (theme, merged) = load_from_bytes(&mut state, b"{}");
-        assert_eq!(theme, "default");
+        assert_eq!(theme, ColorTheme::System);
         assert!(!merged);
+    }
+
+    #[test]
+    fn t06_deleted_builtin_palette_stays_deleted() {
+        let mut state = AppState::default();
+        let settings = serde_json::json!({
+            "color_scheme": "light",
+            "palettes": [
+                {"name": "Default", "colors": [[0, 0, 0, 255]]},
+                {"name": "Custom", "colors": [[255, 0, 0, 255]]}
+            ],
+            "active_palette": 0,
+            "deleted_builtin_palettes": ["Pico-8", "Game Boy"]
+        });
+        let (theme, merged) = load_from_bytes(&mut state, settings.to_string().as_bytes());
+        assert_eq!(theme, ColorTheme::Light);
+        assert!(merged);
+        assert!(!state.palette_book.entries.iter().any(|p| p.name == "Pico-8"));
+        assert!(!state.palette_book.entries.iter().any(|p| p.name == "Game Boy"));
+        assert!(state.palette_book.entries.iter().any(|p| p.name == "Endesga 32"));
+        assert!(state
+            .palette_book
+            .deleted_builtin_palettes
+            .iter()
+            .any(|n| n == "Pico-8"));
     }
 
     #[test]
@@ -405,11 +563,43 @@ mod tests {
         });
         let mut state = AppState::default();
         let (theme, merged) = load_from_bytes(&mut state, settings.to_string().as_bytes());
-        assert_eq!(theme, "light");
+        assert_eq!(theme, ColorTheme::Light);
         assert!(!merged);
         assert_eq!(state.recent_files.len(), MAX_RECENT_FILES);
         assert_eq!(state.recent_files, existing[..MAX_RECENT_FILES].to_vec());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t06_atomic_write_replaces_existing_file() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t06_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("settings.json");
+        fs::write(&path, b"old").unwrap();
+        atomic_write(&path, "new-contents").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new-contents");
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t06_config_path_uses_platform_config_dir() {
+        let path = config_path();
+        let s = path.to_string_lossy();
+        assert!(s.ends_with("wooly-paint/settings.json") || s.ends_with("wooly-paint\\settings.json"));
+        #[cfg(windows)]
+        {
+            assert!(
+                std::env::var_os("APPDATA").is_some()
+                    || s.contains("AppData")
+                    || path.starts_with(".")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(s.contains(".config") || std::env::var_os("XDG_CONFIG_HOME").is_some());
+        }
     }
 }

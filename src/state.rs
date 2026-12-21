@@ -1,15 +1,33 @@
 use crate::document::{
-    composite_layers_prefix_into, Document, History, UndoTile, UNDO_TILE_SIZE,
+    composite_layers_prefix_into, pixels::LayerPixels, BlendMode, Document, History,
+    HistoryRestore, LayerMetaSnapshot,
 };
 use crate::palette::PaletteBook;
-use crate::tools::{BrushStampCache, ToolKind};
-use gtk::cairo::ImageSurface;
+use crate::selection::SelectionOp;
+use crate::settings::ColorTheme;
+use crate::text::TextStyle;
+use crate::tools::{
+    union_dirty, BrushStampCache, DirtyRect, FillScratch, GradientColorMode, GradientKind,
+    ShapeFillMode, ToolKind,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_FLOATING_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+const GLOBAL_HISTORY_BYTES: usize = 512 * 1024 * 1024;
+
+/// These buffers are overwritten in full. Don't copy their old contents on growth,
+/// or keep a large document's high-water allocation after switching to a small one.
+pub(crate) fn prepare_render_buffer(buffer: &mut Vec<u8>, len: usize) {
+    const MAX_UNUSED_BYTES: usize = 16 * 1024 * 1024;
+    if buffer.capacity() < len || buffer.capacity() - len > MAX_UNUSED_BYTES {
+        *buffer = vec![0; len];
+    } else {
+        buffer.resize(len, 0);
+    }
+}
 
 #[derive(Clone)]
 pub struct FloatingSelection {
@@ -27,6 +45,8 @@ pub struct FloatingSelection {
     pub flip_v: bool,
     /// True when lifted via Move tool (cut pushed an undo entry); false when pasted.
     pub lifted_from_layer: bool,
+    /// Original layer index and full pre-lift pixels for single-step Move undo/cancel.
+    pub lifted_before: Option<(usize, LayerPixels)>,
 }
 
 impl FloatingSelection {
@@ -44,6 +64,7 @@ impl FloatingSelection {
             flip_h: false,
             flip_v: false,
             lifted_from_layer: false,
+            lifted_before: None,
         }
     }
 
@@ -52,6 +73,86 @@ impl FloatingSelection {
         f.lifted_from_layer = true;
         f
     }
+
+    pub fn new_lifted_with_backup(
+        w: i32,
+        h: i32,
+        data: Vec<u8>,
+        x: f64,
+        y: f64,
+        layer_index: usize,
+        before: LayerPixels,
+    ) -> Self {
+        let mut f = Self::new_lifted(w, h, data, x, y);
+        f.lifted_before = Some((layer_index, before));
+        f
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveStage {
+    DraggingEndpoints,
+    AdjustingControl,
+}
+
+#[derive(Clone, Debug)]
+pub struct CurveDraft {
+    pub start: (f64, f64),
+    pub end: (f64, f64),
+    pub control: (f64, f64),
+    pub stage: CurveStage,
+    pub dragging_control: bool,
+    pub color: [u8; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct PolygonDraft {
+    pub points: Vec<(f64, f64)>,
+    pub hover: Option<(f64, f64)>,
+    pub color: [u8; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct TextDraft {
+    pub x: f64,
+    pub y: f64,
+    pub text: String,
+    pub color: [u8; 4],
+    pub focus_requested: bool,
+    pub dragging: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CropDrag {
+    Moving {
+        grab_off_x: f64,
+        grab_off_y: f64,
+    },
+    ResizeCorner {
+        anchor: (f64, f64),
+    },
+    ResizeEdge {
+        edge: u8,
+        anchor: (f64, f64),
+    },
+    Creating {
+        start: (f64, f64),
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CropDraft {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub drag: Option<CropDrag>,
+}
+
+#[derive(Clone)]
+pub struct LiveFilterBackup {
+    pub layer_index: usize,
+    pub before: LayerPixels,
 }
 
 pub use crate::selection::Selection;
@@ -86,10 +187,16 @@ pub enum ColorSlot {
 }
 
 pub struct PendingUndoSnapshot {
-    pub layer_index: usize,
-    pub full_pixels: Option<Vec<u8>>,
-    /// Sparse 64×64 tile snapshots keyed by `(tile_x, tile_y)`.
-    pub tiles: HashMap<(u32, u32), UndoTile>,
+    layer_index: usize,
+    before: LayerPixels,
+}
+
+/// Damage for one visual revision. Consumers that missed a revision must refresh fully.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisualChange {
+    Full,
+    LayerProperties,
+    Pixels { layer: usize, bounds: DirtyRect },
 }
 
 /// Per-tab document and viewport state parked while another tab is active.
@@ -105,6 +212,7 @@ pub struct InactiveTabData {
     pub floating: Option<FloatingSelection>,
     pub document_visual_revision: u64,
     pub layers_stack_revision: u64,
+    pub save_revision: u64,
 }
 
 /// Metadata and optional parked payload for an open tab.
@@ -140,8 +248,31 @@ pub struct AppState {
     /// Remembered size for Pixel tool when toggling to/from other tools.
     pub saved_pixel_size: f64,
     pub brush_hardness: f64,
+    pub brush_opacity: f32,
+    pub eraser_opacity: f32,
+    pub eraser_pixel_mode: bool,
     pub fill_tolerance: u8,
-    pub shape_filled: bool,
+    pub fill_contiguous: bool,
+    pub fill_sample_all_layers: bool,
+    pub eyedropper_sample_all_layers: bool,
+    pub shape_fill_mode: ShapeFillMode,
+    pub shape_anti_alias: bool,
+    pub gradient_kind: GradientKind,
+    pub gradient_mode: GradientColorMode,
+    pub selection_op: SelectionOp,
+    pub text_style: TextStyle,
+    pub text_draft: Option<TextDraft>,
+    pub curve_draft: Option<CurveDraft>,
+    pub polygon_draft: Option<PolygonDraft>,
+    pub lasso_points: Vec<(f64, f64)>,
+    pub crop_draft: Option<CropDraft>,
+    pub pressure_size: bool,
+    pub pressure_opacity: bool,
+    pub current_pressure: f32,
+    pub left_sidebar_width: f32,
+    pub right_sidebar_width: f32,
+    pub live_filter_backup: Option<LiveFilterBackup>,
+    pub autosaved_revisions: HashMap<u64, u64>,
     pub zoom: f64,
     pub pan_x: f64,
     pub pan_y: f64,
@@ -165,20 +296,28 @@ pub struct AppState {
     pub palette_book: PaletteBook,
     /// Recently opened documents (paths), newest first; at most 5 kept.
     pub recent_files: Vec<PathBuf>,
+    /// Appearance preference persisted with other settings.
+    pub color_theme: ColorTheme,
+    /// Global preference, independent of the current tab's blend modes.
+    pub gpu_compositing: bool,
+    /// A launch override must not rewrite the saved preference.
+    pub gpu_compositing_override: Option<bool>,
+    /// Tool captured at pointer-down so mid-drag tool switches cannot corrupt the stroke.
+    pub active_drag_tool: Option<ToolKind>,
+    /// Monotonically bumped on every document mutation, including incremental stroke commits.
+    pub save_revision: u64,
     /// Bumped when layer pixels, stack, visibility, opacity, or canvas size change (not selection/pan/zoom).
     pub document_visual_revision: u64,
-    /// Bumped when layers other than the active layer (or stack structure/visibility/opacity/blend/size) change.
+    last_change: VisualChange,
+    /// Generation of the layer stack, including committed pixel edits.
     pub layers_stack_revision: u64,
     /// Cached full-document composite (premultiplied RGBA), valid when `composite_cache_at_revision == document_visual_revision`.
     pub composite_cache_premul: Vec<u8>,
-    /// Cairo `ImageSurface` for painting the flattened document (BGRA premul); pixels updated from `composite_cache_premul`.
-    pub composite_cache_surface: Option<ImageSurface>,
     pub composite_cache_at_revision: u64,
-    /// Cached Cairo `ImageSurface` for the current `FloatingSelection`, keyed by `FloatingSelection::id`.
-    pub floating_surface_cache: Option<ImageSurface>,
-    pub floating_surface_id: Option<u64>,
     /// Persistent brush falloff + subpixel mask cache across drag events and strokes.
     pub brush_stamp_cache: BrushStampCache,
+    /// Reused across fills, not retained per tab.
+    pub fill_scratch: FillScratch,
     /// While true, incremental dirty-rect compositing is used during brush/pixel/eraser strokes.
     pub brush_stroke_in_progress: bool,
     /// Distance from the latest stroke sample to the next brush dab, carried across drag events.
@@ -200,6 +339,10 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn gpu_compositing_enabled(&self) -> bool {
+        self.gpu_compositing_override.unwrap_or(self.gpu_compositing)
+    }
+
     /// Paint color for the active pointer drag (left → [`Self::fg`], right → [`Self::bg`]).
     pub fn active_paint_color(&self) -> [u8; 4] {
         if self.pointer_drag_button == 3 {
@@ -216,11 +359,18 @@ impl AppState {
             (ToolKind::Eraser, Some('e')),
             (ToolKind::Eyedropper, Some('k')),
             (ToolKind::Fill, Some('f')),
+            (ToolKind::Gradient, Some('g')),
             (ToolKind::Line, Some('l')),
-            (ToolKind::Rect, None),
-            (ToolKind::Ellipse, None),
+            (ToolKind::Curve, None),
+            (ToolKind::Rect, Some('r')),
+            (ToolKind::Ellipse, Some('o')),
+            (ToolKind::Polygon, None),
+            (ToolKind::Text, Some('t')),
             (ToolKind::SelectRect, Some('s')),
+            (ToolKind::SelectEllipse, None),
+            (ToolKind::SelectLasso, Some('a')),
             (ToolKind::MagicSelect, Some('w')),
+            (ToolKind::Crop, Some('c')),
             (ToolKind::Move, Some('m')),
             (ToolKind::Hand, Some('h')),
         ]
@@ -250,8 +400,31 @@ impl AppState {
             saved_brush_size: 8.0,
             saved_pixel_size: 1.0,
             brush_hardness: 0.85,
+            brush_opacity: 1.0,
+            eraser_opacity: 1.0,
+            eraser_pixel_mode: false,
             fill_tolerance: 32,
-            shape_filled: false,
+            fill_contiguous: true,
+            fill_sample_all_layers: false,
+            eyedropper_sample_all_layers: true,
+            shape_fill_mode: ShapeFillMode::Outline,
+            shape_anti_alias: true,
+            gradient_kind: GradientKind::Linear,
+            gradient_mode: GradientColorMode::FgToBg,
+            selection_op: SelectionOp::Replace,
+            text_style: TextStyle::default(),
+            text_draft: None,
+            curve_draft: None,
+            polygon_draft: None,
+            lasso_points: Vec::new(),
+            crop_draft: None,
+            pressure_size: true,
+            pressure_opacity: false,
+            current_pressure: 1.0,
+            left_sidebar_width: 236.0,
+            right_sidebar_width: 228.0,
+            live_filter_backup: None,
+            autosaved_revisions: HashMap::new(),
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
@@ -269,14 +442,18 @@ impl AppState {
             recent_colors: Vec::new(),
             palette_book: PaletteBook::new_builtin_only(),
             recent_files: Vec::new(),
+            color_theme: ColorTheme::System,
+            gpu_compositing: false,
+            gpu_compositing_override: None,
+            active_drag_tool: None,
+            save_revision: 0,
             document_visual_revision: 0,
+            last_change: VisualChange::Full,
             layers_stack_revision: 0,
             composite_cache_premul: Vec::new(),
-            composite_cache_surface: None,
             composite_cache_at_revision: u64::MAX,
-            floating_surface_cache: None,
-            floating_surface_id: None,
             brush_stamp_cache: BrushStampCache::new(),
+            fill_scratch: FillScratch::default(),
             brush_stroke_in_progress: false,
             stroke_next_dab_distance: 0.0,
             stroke_smooth_prev_doc: None,
@@ -315,9 +492,10 @@ impl AppState {
 
         if !any_visible_below {
             self.below_cache_has_content = false;
+            prepare_render_buffer(&mut self.below_cache_buf, 0);
         } else {
             let len = (w * h * 4) as usize;
-            self.below_cache_buf.resize(len, 0);
+            prepare_render_buffer(&mut self.below_cache_buf, len);
             composite_layers_prefix_into(&mut self.below_cache_buf, w, h, &self.doc.layers, active);
             self.below_cache_has_content = true;
         }
@@ -334,36 +512,56 @@ impl AppState {
             && (!self.below_cache_has_content || self.below_cache_buf.len() == (dw * dh * 4) as usize)
     }
 
+    fn bump_save_revision(&mut self) {
+        self.save_revision = self.save_revision.wrapping_add(1);
+    }
+
     /// Invalidate composite cache (call after any change that affects flattened pixels).
     pub fn bump_document_revision(&mut self) {
+        self.last_change = VisualChange::Full;
         self.document_visual_revision = self.document_visual_revision.wrapping_add(1);
+        self.bump_save_revision();
     }
 
     /// Invalidate both composite cache AND the cached "layers below active" composite
     /// (call on layer stack edits, visibility/opacity/blend changes, undo/redo, resize, open/new).
     pub fn bump_stack_revision(&mut self) {
-        self.document_visual_revision = self.document_visual_revision.wrapping_add(1);
+        self.bump_document_revision();
         self.layers_stack_revision = self.layers_stack_revision.wrapping_add(1);
     }
 
+    pub fn bump_layer_properties(&mut self, layer: usize) {
+        self.bump_document_revision();
+        self.advance_layer_revision(layer);
+        self.last_change = VisualChange::LayerProperties;
+    }
+
+    fn advance_layer_revision(&mut self, layer: usize) {
+        // Never promote a stale prefix or one containing the edited layer.
+        let reuse_prefix = self.below_cache_revision == self.layers_stack_revision
+            && layer >= self.below_cache_active_layer;
+        self.layers_stack_revision = self.layers_stack_revision.wrapping_add(1);
+        if reuse_prefix {
+            self.below_cache_revision = self.layers_stack_revision;
+        }
+    }
+
+    pub fn change_since(&self, revision: u64) -> VisualChange {
+        if revision.wrapping_add(1) == self.document_visual_revision {
+            self.last_change
+        } else {
+            VisualChange::Full
+        }
+    }
+
     pub fn add_stroke_dirty_rect(&mut self, rect: Option<(i32, i32, i32, i32)>) {
-        let Some((x, y, w, h)) = rect else {
+        let Some((_, _, w, h)) = rect else {
             return;
         };
         if w <= 0 || h <= 0 {
             return;
         }
-        let incoming = (x, y, w, h);
-        self.stroke_dirty_rect = Some(match self.stroke_dirty_rect {
-            None => incoming,
-            Some((ax, ay, aw, ah)) => {
-                let x0 = ax.min(x);
-                let y0 = ay.min(y);
-                let x1 = (ax + aw).max(x + w);
-                let y1 = (ay + ah).max(y + h);
-                (x0, y0, x1 - x0, y1 - y0)
-            }
-        });
+        self.stroke_dirty_rect = union_dirty(self.stroke_dirty_rect, rect);
     }
 
     pub fn take_stroke_dirty_rect(&mut self) -> Option<(i32, i32, i32, i32)> {
@@ -371,147 +569,457 @@ impl AppState {
     }
 
     /// Drop GPU-adjacent composite caches on application shutdown so heap blocks are freed before exit.
+    #[cfg(test)]
     pub fn release_drawing_caches(&mut self) {
+        self.fill_scratch = FillScratch::default();
         self.below_cache_buf.clear();
         self.below_cache_buf.shrink_to_fit();
         self.below_cache_has_content = false;
         self.below_cache_revision = u64::MAX;
         self.stroke_dirty_rect = None;
-        self.composite_cache_surface = None;
         self.composite_cache_premul.clear();
         self.composite_cache_premul.shrink_to_fit();
         self.composite_cache_at_revision = u64::MAX;
-        self.floating_surface_cache = None;
-        self.floating_surface_id = None;
     }
 
     pub fn widget_to_doc(&self, wx: f64, wy: f64) -> (f64, f64) {
         ((wx - self.pan_x) / self.zoom, (wy - self.pan_y) / self.zoom)
     }
 
+    #[cfg(test)]
     pub fn begin_full_undo(&mut self) {
-        if let Some(layer) = self.doc.active_layer_ref() {
-            self.undo_snapshot = Some(PendingUndoSnapshot {
-                layer_index: self.doc.active_layer,
-                full_pixels: Some(layer.pixels.clone()),
-                tiles: HashMap::new(),
-            });
-        }
+        self.begin_stroke_undo();
     }
 
+    /// Pin the tile directory. The first write to each tile detaches it, so even
+    /// very long diagonal strokes snapshot only the tiles actually touched.
     pub fn begin_stroke_undo(&mut self) {
-        if self.doc.active_layer_ref().is_some() {
-            self.undo_snapshot = Some(PendingUndoSnapshot {
-                layer_index: self.doc.active_layer,
-                full_pixels: None,
-                tiles: HashMap::new(),
-            });
+        self.undo_snapshot = self.doc.active_layer_ref().map(|layer| PendingUndoSnapshot {
+            layer_index: self.doc.active_layer,
+            before: layer.pixels.clone(),
+        });
+    }
+
+    /// Keep the active tab's per-document allowance. Trim the heaviest
+    /// background history first; an oversized newest edit is still undoable.
+    fn trim_histories(&mut self, limit: usize) {
+        let available = limit.saturating_sub(self.history.retained_bytes());
+        let mut parked: usize = self.tabs.iter()
+            .filter_map(|t| t.inactive.as_ref())
+            .map(|d| d.history.retained_bytes())
+            .sum();
+        while parked > available {
+            let Some(history) = self.tabs.iter_mut()
+                .filter_map(|t| t.inactive.as_mut())
+                .map(|d| &mut d.history)
+                .max_by_key(|h| h.retained_bytes())
+            else { break };
+            parked -= history.evict_oldest();
         }
     }
 
-    /// Snapshot only untouched 64×64 tiles overlapping `rect` (O(newly-touched tiles), zero reallocation).
-    pub fn capture_undo_rect(&mut self, rect: Option<(i32, i32, i32, i32)>) {
-        let Some(rect) = rect else {
-            return;
-        };
-        let Some(snapshot) = self.undo_snapshot.as_mut() else {
-            return;
-        };
-        if snapshot.full_pixels.is_some() || snapshot.layer_index != self.doc.active_layer {
-            return;
-        }
-        let Some(layer) = self.doc.layers.get(snapshot.layer_index) else {
-            return;
-        };
-        let Some((rx0, ry0, rw, rh)) = clip_rect_to_layer(layer.width, layer.height, rect) else {
-            return;
-        };
-        let tx0 = (rx0 / UNDO_TILE_SIZE) as u32;
-        let ty0 = (ry0 / UNDO_TILE_SIZE) as u32;
-        let tx1 = ((rx0 + rw - 1) / UNDO_TILE_SIZE) as u32;
-        let ty1 = ((ry0 + rh - 1) / UNDO_TILE_SIZE) as u32;
-        let lw = layer.width as i32;
-        let lh = layer.height as i32;
-
-        for ty in ty0..=ty1 {
-            let y = ty as i32 * UNDO_TILE_SIZE;
-            let th = (lh - y).min(UNDO_TILE_SIZE);
-            for tx in tx0..=tx1 {
-                snapshot.tiles.entry((tx, ty)).or_insert_with(|| {
-                    let x = tx as i32 * UNDO_TILE_SIZE;
-                    let tw = (lw - x).min(UNDO_TILE_SIZE);
-                    let pixels = copy_layer_rect(layer, (x, y, tw, th));
-                    UndoTile {
-                        x,
-                        y,
-                        w: tw,
-                        h: th,
-                        pixels,
-                    }
-                });
-            }
-        }
-    }
-
-    /// Commit pending undo snapshot. When `bump_revision` is `false`, caller is responsible for keeping
-    /// the composite cache synchronized (used on brush stroke end after incremental dirty-rect updates).
+    /// When `bump_revision` is false, the caller owns visual cache synchronization.
     pub fn commit_stroke_undo_with_revision(&mut self, bump_revision: bool) -> bool {
         let Some(snapshot) = self.undo_snapshot.take() else {
             return false;
         };
-        let Some(layer) = self.doc.layers.get(snapshot.layer_index) else {
+        let Some(layer) = self.doc.layers.get_mut(snapshot.layer_index) else {
             return false;
         };
-        if let Some(before) = snapshot.full_pixels {
-            if layer.pixels != before {
-                self.history.commit_change(snapshot.layer_index, before);
-                self.modified = true;
-                if bump_revision {
-                    self.bump_document_revision();
-                }
-                return true;
-            }
+        let Some(bounds) = self.history.commit_pixels(
+            snapshot.layer_index, &snapshot.before, &mut layer.pixels,
+        ) else {
             return false;
-        }
-        let changed_tiles: Vec<UndoTile> = snapshot
-            .tiles
-            .into_values()
-            .filter(|t| layer_rect_differs(layer, (t.x, t.y, t.w, t.h), &t.pixels))
-            .collect();
-        if !changed_tiles.is_empty() {
-            self.history
-                .commit_tiles_change(snapshot.layer_index, changed_tiles);
-            self.modified = true;
-            if bump_revision {
-                self.bump_document_revision();
+        };
+        self.trim_histories(GLOBAL_HISTORY_BYTES);
+        self.modified = true;
+        self.advance_layer_revision(snapshot.layer_index);
+        if bump_revision {
+            self.bump_document_revision();
+            self.last_change = VisualChange::Pixels {
+                layer: snapshot.layer_index,
+                bounds,
+            };
+            // Brushes already queue each sample. Only the tail still needs uploading.
+            if !self.brush_stroke_in_progress {
+                self.add_stroke_dirty_rect(Some(bounds));
             }
-            return true;
+        } else {
+            self.bump_save_revision();
         }
-        false
+        true
     }
 
     pub fn commit_stroke_undo(&mut self) -> bool {
         self.commit_stroke_undo_with_revision(true)
     }
 
+    #[cfg(test)]
     pub fn undo(&mut self) -> bool {
-        if self.history.undo(&mut self.doc) {
-            self.modified = true;
-            self.bump_stack_revision();
-            true
-        } else {
-            false
-        }
+        self.restore_history(false).is_some()
     }
 
+    #[cfg(test)]
     pub fn redo(&mut self) -> bool {
-        if self.history.redo(&mut self.doc) {
-            self.modified = true;
-            self.bump_stack_revision();
-            true
-        } else {
-            false
+        self.restore_history(true).is_some()
+    }
+
+    pub fn undo_restore(&mut self) -> Option<HistoryRestore> {
+        self.restore_history(false)
+    }
+
+    pub fn redo_restore(&mut self) -> Option<HistoryRestore> {
+        self.restore_history(true)
+    }
+
+    fn restore_history(&mut self, redo: bool) -> Option<HistoryRestore> {
+        let prev_dims = (self.doc.width, self.doc.height);
+        let outcome = self.history.restore_entry(&mut self.doc, redo)?;
+        self.modified = true;
+        match outcome {
+            HistoryRestore::Pixels { layer, bounds } => {
+                self.advance_layer_revision(layer);
+                self.bump_document_revision();
+                self.last_change = VisualChange::Pixels { layer, bounds };
+                self.add_stroke_dirty_rect(Some(bounds));
+            }
+            HistoryRestore::LayerProperties(layer) => {
+                self.bump_layer_properties(layer);
+            }
+            HistoryRestore::StackChanged => {
+                self.bump_stack_revision();
+            }
+            HistoryRestore::GeometryChanged => {
+                if (self.doc.width, self.doc.height) != prev_dims {
+                    self.selection = None;
+                    self.active_tab_needs_fit = true;
+                }
+                self.bump_stack_revision();
+            }
         }
+        Some(outcome)
+    }
+
+    pub fn active_layer_locked(&self) -> bool {
+        self.doc.active_layer_ref().is_some_and(|l| l.locked)
+    }
+
+    pub fn finish_history_mutation(&mut self) {
+        self.trim_histories(GLOBAL_HISTORY_BYTES);
+        self.modified = true;
+    }
+
+    pub fn add_layer_above_active_undoable(&mut self) -> usize {
+        let prev_active = self.doc.active_layer;
+        let insert_at = (self.doc.active_layer + 1).min(self.doc.layers.len());
+        self.doc.add_layer();
+        let last = self.doc.layers.len() - 1;
+        if last != insert_at {
+            self.doc.move_layer(last, insert_at);
+        }
+        self.doc.active_layer = insert_at;
+        self.history.push_layer_added(insert_at, prev_active);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        insert_at
+    }
+
+    pub fn duplicate_active_layer_undoable(&mut self) -> Option<usize> {
+        let i = self.doc.active_layer;
+        if i >= self.doc.layers.len() {
+            return None;
+        }
+        let prev_active = i;
+        let mut clone = self.doc.layers[i].clone();
+        if clone.name.is_empty() {
+            clone.name = format!("Layer {}", i + 1);
+        }
+        clone.name = format!("{} copy", clone.name);
+        let insert_at = i + 1;
+        self.doc.layers.insert(insert_at, clone);
+        self.doc.active_layer = insert_at;
+        self.history.push_layer_added(insert_at, prev_active);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        Some(insert_at)
+    }
+
+    pub fn remove_layer_undoable(&mut self, index: usize) -> bool {
+        if self.doc.layers.len() <= 1 || index >= self.doc.layers.len() {
+            return false;
+        }
+        let prev_active = self.doc.active_layer;
+        let removed = self.doc.layers[index].clone();
+        if !self.doc.remove_layer(index) {
+            return false;
+        }
+        self.history.push_layer_removed(index, removed, prev_active);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    pub fn move_layer_undoable(&mut self, from: usize, to: usize) -> bool {
+        let len = self.doc.layers.len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let prev_active = self.doc.active_layer;
+        self.doc.move_layer(from, to);
+        self.history.push_layer_moved(from, to, prev_active);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    pub fn merge_down_undoable(&mut self, index: usize) -> bool {
+        let before = self.doc.clone();
+        if !self.doc.merge_down(index) {
+            return false;
+        }
+        self.history.push_document_snapshot(&before);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    pub fn merge_visible_undoable(&mut self) -> bool {
+        let before = self.doc.clone();
+        if !self.doc.merge_visible() {
+            return false;
+        }
+        self.history.push_document_snapshot(&before);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    pub fn flatten_visible_undoable(&mut self) -> bool {
+        let before = self.doc.clone();
+        if !self.doc.flatten_visible() {
+            return false;
+        }
+        self.history.push_document_snapshot(&before);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    pub fn clear_layer_undoable(&mut self, index: usize) -> bool {
+        let Some(layer) = self.doc.layers.get(index) else {
+            return false;
+        };
+        if layer.locked {
+            return false;
+        }
+        let before = layer.pixels.clone();
+        if !self.doc.clear_layer(index) {
+            return false;
+        }
+        if let Some(bounds) =
+            self.history
+                .commit_pixels(index, &before, &mut self.doc.layers[index].pixels)
+        {
+            self.finish_history_mutation();
+            self.advance_layer_revision(index);
+            self.bump_document_revision();
+            self.last_change = VisualChange::Pixels {
+                layer: index,
+                bounds,
+            };
+            self.add_stroke_dirty_rect(Some(bounds));
+            return true;
+        }
+        false
+    }
+
+    pub fn set_layer_visible_undoable(&mut self, index: usize, visible: bool) -> bool {
+        let Some(layer) = self.doc.layers.get_mut(index) else {
+            return false;
+        };
+        if layer.visible == visible {
+            return false;
+        }
+        let before = LayerMetaSnapshot::from_layer(layer);
+        layer.visible = visible;
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_layer_properties(index);
+        true
+    }
+
+    pub fn set_layer_blend_undoable(&mut self, index: usize, blend: BlendMode) -> bool {
+        let Some(layer) = self.doc.layers.get_mut(index) else {
+            return false;
+        };
+        if layer.blend == blend {
+            return false;
+        }
+        let before = LayerMetaSnapshot::from_layer(layer);
+        layer.blend = blend;
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_layer_properties(index);
+        true
+    }
+
+    pub fn set_layer_alpha_lock_undoable(&mut self, index: usize, alpha_lock: bool) -> bool {
+        let Some(layer) = self.doc.layers.get_mut(index) else {
+            return false;
+        };
+        if layer.alpha_lock == alpha_lock {
+            return false;
+        }
+        let before = LayerMetaSnapshot::from_layer(layer);
+        layer.alpha_lock = alpha_lock;
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_save_revision();
+        true
+    }
+
+    pub fn set_layer_locked_undoable(&mut self, index: usize, locked: bool) -> bool {
+        let Some(layer) = self.doc.layers.get_mut(index) else {
+            return false;
+        };
+        if layer.locked == locked {
+            return false;
+        }
+        let before = LayerMetaSnapshot::from_layer(layer);
+        layer.locked = locked;
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_save_revision();
+        true
+    }
+
+    pub fn rename_layer_undoable(&mut self, index: usize, new_name: String) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(layer) = self.doc.layers.get_mut(index) else {
+            return false;
+        };
+        if layer.name == trimmed {
+            return false;
+        }
+        let before = LayerMetaSnapshot::from_layer(layer);
+        layer.name = trimmed.to_string();
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_save_revision();
+        true
+    }
+
+    pub fn commit_layer_meta_undoable(&mut self, index: usize, before: LayerMetaSnapshot) -> bool {
+        let Some(layer) = self.doc.layers.get(index) else {
+            return false;
+        };
+        if before == LayerMetaSnapshot::from_layer(layer) {
+            return false;
+        }
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_layer_properties(index);
+        true
+    }
+
+    pub fn push_document_snapshot_and_apply(
+        &mut self,
+        clear_selection: bool,
+        f: impl FnOnce(&mut Document) -> bool,
+    ) -> bool {
+        let before = self.doc.clone();
+        if !f(&mut self.doc) {
+            return false;
+        }
+        self.history.push_document_snapshot(&before);
+        if clear_selection {
+            self.selection = None;
+        }
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    fn transform_layer_undoable(
+        &mut self,
+        index: usize,
+        op: impl FnOnce(&mut Document, usize) -> bool,
+    ) -> bool {
+        let Some(layer) = self.doc.layers.get(index) else {
+            return false;
+        };
+        if layer.locked {
+            return false;
+        }
+        let before = layer.pixels.clone();
+        if !op(&mut self.doc, index) {
+            return false;
+        }
+        if let Some(bounds) =
+            self.history
+                .commit_pixels(index, &before, &mut self.doc.layers[index].pixels)
+        {
+            self.finish_history_mutation();
+            self.advance_layer_revision(index);
+            self.bump_document_revision();
+            self.last_change = VisualChange::Pixels {
+                layer: index,
+                bounds,
+            };
+            self.add_stroke_dirty_rect(Some(bounds));
+            return true;
+        }
+        false
+    }
+
+    pub fn flip_layer_x_undoable(&mut self, index: usize) -> bool {
+        self.transform_layer_undoable(index, |doc, i| doc.flip_layer_x(i))
+    }
+
+    pub fn flip_layer_y_undoable(&mut self, index: usize) -> bool {
+        self.transform_layer_undoable(index, |doc, i| doc.flip_layer_y(i))
+    }
+
+    pub fn rotate_layer_90_cw_undoable(&mut self, index: usize) -> bool {
+        self.transform_layer_undoable(index, |doc, i| doc.rotate_layer_90_cw(i))
+    }
+
+    pub fn rotate_layer_90_ccw_undoable(&mut self, index: usize) -> bool {
+        self.transform_layer_undoable(index, |doc, i| doc.rotate_layer_90_ccw(i))
+    }
+
+    pub fn rotate_layer_180_undoable(&mut self, index: usize) -> bool {
+        self.transform_layer_undoable(index, |doc, i| doc.rotate_layer_180(i))
+    }
+
+    pub fn paste_as_new_layer_undoable(
+        &mut self,
+        w: i32,
+        h: i32,
+        premul: &[u8],
+        x: i32,
+        y: i32,
+    ) -> Option<usize> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let prev_active = self.doc.active_layer;
+        let insert_at = (prev_active + 1).min(self.doc.layers.len());
+        let mut layer = crate::document::Layer::new(
+            self.doc.width,
+            self.doc.height,
+            format!("Pasted {}", self.doc.layers.len() + 1),
+        );
+        crate::tools::paste_rect(&mut layer, x, y, w, h, premul);
+        self.doc.layers.insert(insert_at, layer);
+        self.doc.active_layer = insert_at;
+        self.history.push_layer_added(insert_at, prev_active);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        Some(insert_at)
     }
 
     pub fn tab_count(&self) -> usize {
@@ -636,6 +1144,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub fn tab_title(&self, id: u64) -> String {
         let base = self.tab_display_base_name(id);
         if self.tab_modified(id).unwrap_or(false) {
@@ -725,6 +1234,7 @@ impl AppState {
         None
     }
 
+    #[cfg(test)]
     pub fn modified_tab_ids(&self) -> Vec<u64> {
         self.tabs
             .iter()
@@ -746,6 +1256,23 @@ impl AppState {
         }
     }
 
+    pub fn tab_save_revision(&self, id: u64) -> Option<u64> {
+        if id == self.active_tab_id {
+            Some(self.save_revision)
+        } else {
+            self.tabs
+                .iter()
+                .find(|t| t.id == id)?
+                .inactive
+                .as_ref()
+                .map(|d| d.save_revision)
+        }
+    }
+
+    pub fn tab_needs_save_prompt(&self, id: u64) -> bool {
+        self.tab_modified(id).unwrap_or(false) || self.tab_has_floating(id)
+    }
+
     #[cfg(test)]
     pub fn any_tab_modified(&self) -> bool {
         self.tabs
@@ -753,6 +1280,7 @@ impl AppState {
             .any(|t| self.tab_modified(t.id) == Some(true))
     }
 
+    #[cfg(test)]
     pub fn clear_all_modified(&mut self) {
         self.modified = false;
         for slot in &mut self.tabs {
@@ -805,6 +1333,7 @@ impl AppState {
     }
 
     fn clear_transient_interaction_and_caches(&mut self) {
+        self.last_change = VisualChange::Full;
         self.undo_snapshot = None;
         self.last_doc_pos = None;
         self.drag_start_doc = None;
@@ -821,8 +1350,14 @@ impl AppState {
         self.below_cache_active_layer = usize::MAX;
         self.below_cache_doc_wh = (0, 0);
         self.below_cache_has_content = false;
-        self.floating_surface_cache = None;
-        self.floating_surface_id = None;
+        self.active_drag_tool = None;
+        self.text_draft = None;
+        self.curve_draft = None;
+        self.polygon_draft = None;
+        self.lasso_points.clear();
+        self.crop_draft = None;
+        self.current_pressure = 1.0;
+        self.live_filter_backup = None;
     }
 
     pub fn switch_to_tab(&mut self, target_id: u64) -> bool {
@@ -856,6 +1391,7 @@ impl AppState {
                 &mut self.layers_stack_revision,
                 incoming.layers_stack_revision,
             ),
+            save_revision: std::mem::replace(&mut self.save_revision, incoming.save_revision),
         };
         self.tabs[prev_idx].inactive = Some(outgoing);
         self.active_tab_id = target_id;
@@ -899,6 +1435,7 @@ impl AppState {
             floating: None,
             document_visual_revision: 0,
             layers_stack_revision: 0,
+            save_revision: 0,
         };
         self.tabs.push(TabSlot {
             id,
@@ -963,6 +1500,7 @@ impl AppState {
         Some(next_id)
     }
 
+    #[cfg(test)]
     pub fn reorder_tab(&mut self, id: u64, new_pos: usize) -> bool {
         let Some(old_pos) = self.tab_index(id) else {
             return false;
@@ -1012,55 +1550,6 @@ impl AppState {
     }
 }
 
-fn clip_rect_to_layer(
-    width: u32,
-    height: u32,
-    rect: (i32, i32, i32, i32),
-) -> Option<(i32, i32, i32, i32)> {
-    let (x, y, w, h) = rect;
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w).min(width as i32);
-    let y1 = (y + h).min(height as i32);
-    if x1 <= x0 || y1 <= y0 {
-        None
-    } else {
-        Some((x0, y0, x1 - x0, y1 - y0))
-    }
-}
-
-fn copy_layer_rect(layer: &crate::document::Layer, rect: (i32, i32, i32, i32)) -> Vec<u8> {
-    let (x, y, w, h) = rect;
-    let mut out = vec![0u8; (w * h * 4) as usize];
-    for row in 0..h {
-        let src = layer.idx(x as u32, (y + row) as u32);
-        let dst = (row * w * 4) as usize;
-        let len = (w * 4) as usize;
-        out[dst..dst + len].copy_from_slice(&layer.pixels[src..src + len]);
-    }
-    out
-}
-
-fn layer_rect_differs(
-    layer: &crate::document::Layer,
-    rect: (i32, i32, i32, i32),
-    before: &[u8],
-) -> bool {
-    let (x, y, w, h) = rect;
-    if before.len() < (w * h * 4) as usize {
-        return false;
-    }
-    for row in 0..h {
-        let src = layer.idx(x as u32, (y + row) as u32);
-        let old = (row * w * 4) as usize;
-        let len = (w * 4) as usize;
-        if layer.pixels[src..src + len] != before[old..old + len] {
-            return true;
-        }
-    }
-    false
-}
-
 impl Default for AppState {
     fn default() -> Self {
         Self::new()
@@ -1100,7 +1589,7 @@ mod tests {
     #[test]
     fn t11_default_tool_keybinds() {
         let binds = AppState::default_tool_keybinds();
-        assert_eq!(binds.len(), 12);
+        assert_eq!(binds.len(), ToolKind::ALL.len());
         let mut seen_keys = HashSet::new();
         let mut seen_tools = HashSet::new();
         for (tool, key) in binds {
@@ -1166,10 +1655,12 @@ mod tests {
         state.bump_document_revision();
         assert_eq!(state.document_visual_revision, 1);
         assert_eq!(state.layers_stack_revision, 0);
+        assert_eq!(state.save_revision, 1);
 
         state.bump_stack_revision();
         assert_eq!(state.document_visual_revision, 2);
         assert_eq!(state.layers_stack_revision, 1);
+        assert_eq!(state.save_revision, 2);
     }
 
     #[test]
@@ -1229,7 +1720,6 @@ mod tests {
         let orig = state.doc.layers[0].pixels.clone();
 
         state.begin_stroke_undo();
-        state.capture_undo_rect(Some((0, 0, 10, 10)));
         state.doc.layers[0].pixels[0..4].copy_from_slice(&[1, 2, 3, 255]);
         let edited = state.doc.layers[0].pixels.clone();
 
@@ -1246,7 +1736,6 @@ mod tests {
         let mut state = AppState::new();
         state.doc = Document::new(64, 64);
         state.begin_stroke_undo();
-        state.capture_undo_rect(Some((0, 0, 16, 16)));
         assert!(!state.commit_stroke_undo());
         assert!(!state.history.can_undo());
     }
@@ -1271,38 +1760,46 @@ mod tests {
     }
 
     #[test]
-    fn t13_clip_rect_edge_cases() {
-        assert_eq!(
-            clip_rect_to_layer(100, 100, (-10, -10, 50, 50)),
-            Some((0, 0, 40, 40))
-        );
-        assert_eq!(
-            clip_rect_to_layer(100, 100, (80, 0, 30, 20)),
-            Some((80, 0, 20, 20))
-        );
-        assert_eq!(clip_rect_to_layer(100, 100, (-100, -100, 50, 50)), None);
-        assert_eq!(
-            clip_rect_to_layer(100, 100, (50, 50, 1, 1)),
-            Some((50, 50, 1, 1))
-        );
+    fn stroke_history_tracks_partial_edge_tiles_and_not_empty_interior() {
+        let mut state = AppState::new();
+        state.doc = Document::new(513, 257);
+        let before = state.doc.layers[0].pixels.clone();
+        state.begin_stroke_undo();
+        let pixels = &mut state.doc.layers[0].pixels;
+        pixels[0] = 42;
+        let last = pixels.len() - 1;
+        pixels[last] = 90;
+        assert!(state.commit_stroke_undo());
+        let after = state.doc.layers[0].pixels.clone();
+        assert!(after.same_tile(&before, 1));
+        assert!(state.history.retained_bytes() < 512);
+        assert!(state.undo());
+        assert_eq!(state.doc.layers[0].pixels, before);
+        assert!(state.redo());
+        assert_eq!(state.doc.layers[0].pixels, after);
     }
 
     #[test]
-    fn t13_layer_rect_copy_and_differs() {
-        let mut doc = Document::new(100, 100);
-        let rect = (10, 10, 20, 20);
-        let layer = &mut doc.layers[0];
-        let src_idx = layer.idx(10, 10);
-        layer.pixels[src_idx..src_idx + 4].copy_from_slice(&[7, 8, 9, 255]);
-
-        let copied = copy_layer_rect(layer, rect);
-        assert_eq!(copied.len(), 20 * 20 * 4);
-        assert_eq!(&copied[0..4], &[7, 8, 9, 255]);
-        assert!(!layer_rect_differs(layer, rect, &copied));
-        assert!(!layer_rect_differs(layer, rect, &[0u8; 10]));
-
-        layer.pixels[src_idx] = 99;
-        assert!(layer_rect_differs(layer, rect, &copied));
+    fn global_history_budget_trims_parked_tabs_without_breaking_redo() {
+        let mut s = AppState::new();
+        let first = s.active_tab_id;
+        for c in [1, 2, 3] {
+            s.begin_stroke_undo();
+            s.doc.layers[0].pixels[0] = c;
+            assert!(s.commit_stroke_undo());
+        }
+        assert!(s.undo());
+        let bytes = s.history.retained_bytes() / 3;
+        s.add_tab(Document::new(64, 64), false, false, true);
+        s.begin_stroke_undo();
+        s.doc.layers[0].pixels[0] = 4;
+        assert!(s.commit_stroke_undo());
+        s.trim_histories(bytes * 2);
+        assert!(s.history.can_undo());
+        assert!(s.switch_to_tab(first));
+        assert!(!s.history.can_undo());
+        assert!(s.redo());
+        assert_eq!(s.doc.layers[0].pixels[0], 3);
     }
 
     #[test]
@@ -1361,7 +1858,6 @@ mod tests {
         state.below_cache_active_layer = 1;
         state.below_cache_doc_wh = (32, 32);
         state.below_cache_has_content = true;
-        state.floating_surface_id = Some(f1_id);
 
         let mut doc2 = Document::new(64, 48);
         doc2.layers[0].pixels[0..4].copy_from_slice(&[99, 88, 77, 255]);
@@ -1392,7 +1888,6 @@ mod tests {
         assert_eq!(state.below_cache_active_layer, usize::MAX);
         assert_eq!(state.below_cache_doc_wh, (0, 0));
         assert!(!state.below_cache_has_content);
-        assert!(state.floating_surface_id.is_none());
 
         // Edit tab2 and verify history is isolated from tab1.
         state.begin_full_undo();
@@ -1705,5 +2200,48 @@ mod tests {
         assert!(sole.is_pristine_untitled_tab(sole_id));
         assert!(sole.is_blank_untitled_tab(sole_id));
         assert_eq!(sole.next_untitled_number, 2);
+    }
+
+    #[test]
+    fn t12_save_revision_bumps_on_incremental_stroke_commit() {
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        let start_save = state.save_revision;
+        let start_visual = state.document_visual_revision;
+        let start_stack = state.layers_stack_revision;
+
+        state.begin_stroke_undo();
+        state.doc.layers[0].pixels[0..4].copy_from_slice(&[9, 8, 7, 255]);
+        assert!(state.commit_stroke_undo_with_revision(false));
+        assert_eq!(state.document_visual_revision, start_visual);
+        assert_eq!(state.layers_stack_revision, start_stack + 1);
+        assert_eq!(state.save_revision, start_save + 1);
+        assert!(state.modified);
+    }
+
+    #[test]
+    fn t12_below_cache_invalidates_after_lower_layer_edit() {
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        state.doc.add_layer();
+        state.doc.layers[0].pixels[0..4].copy_from_slice(&[1, 2, 3, 255]);
+        state.doc.active_layer = 1;
+        state.bump_stack_revision();
+        state.ensure_stroke_composite_below();
+        assert!(state.below_cache_valid());
+        assert!(state.below_cache_has_content);
+        let cached = state.below_cache_buf.clone();
+
+        // Edit Layer 0, then return to Layer 1: cache must rebuild, not stamp stale pixels.
+        state.doc.active_layer = 0;
+        state.begin_full_undo();
+        state.doc.layers[0].pixels[0..4].copy_from_slice(&[40, 50, 60, 255]);
+        assert!(state.commit_stroke_undo_with_revision(false));
+        state.doc.active_layer = 1;
+        assert!(!state.below_cache_valid());
+        state.ensure_stroke_composite_below();
+        assert!(state.below_cache_valid());
+        assert_ne!(state.below_cache_buf, cached);
+        assert_eq!(&state.below_cache_buf[0..4], &[40, 50, 60, 255]);
     }
 }
