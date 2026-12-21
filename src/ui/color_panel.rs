@@ -56,6 +56,7 @@ pub struct ColorPanelState {
     sv_hue: f64,
     bar_textures: [Option<(SliderGradient, egui::TextureHandle)>; 4],
     checker_texture: Option<egui::TextureHandle>,
+    dragging_swatch: Option<usize>,
     #[cfg(test)]
     last_fg_rect: egui::Rect,
     #[cfg(test)]
@@ -92,6 +93,7 @@ impl ColorPanelState {
             sv_hue: f64::NAN,
             bar_textures: [None, None, None, None],
             checker_texture: None,
+            dragging_swatch: None,
             #[cfg(test)]
             last_fg_rect: egui::Rect::NOTHING,
             #[cfg(test)]
@@ -579,12 +581,16 @@ impl ColorPanelState {
         content_w: f32,
     ) -> (ColorPanelAction, f32) {
         state.palette_book.clamp_active();
-        let colors = state.palette_book.active_colors();
+        let active_pal = state.palette_book.active;
+        let colors = state.palette_book.active_colors().to_vec();
         let mut picked = None;
+        let mut remove_idx = None;
         let mut append = false;
+        let mut persist = false;
         let (cols, swatch) = palette_grid_metrics(content_w);
         let total_items = colors.len() + 1;
         let rows = total_items.div_ceil(cols);
+        let mut tile_rects: Vec<egui::Rect> = Vec::with_capacity(colors.len());
 
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = PALETTE_GAP;
@@ -605,9 +611,10 @@ impl ColorPanelState {
                     let tile_rect =
                         egui::Rect::from_min_max(egui::pos2(x0, row_rect.top()), egui::pos2(x1, row_rect.bottom()));
                     if idx < colors.len() {
+                        tile_rects.push(tile_rect);
                         let color = colors[idx];
                         let id = ui.scope_id().with(("pal_swatch", idx));
-                        if let Some(slot) = paint_swatch_in_rect(
+                        let (slot, middle_clicked, start_drag) = paint_palette_swatch_in_rect(
                             ui,
                             id,
                             tile_rect,
@@ -615,8 +622,15 @@ impl ColorPanelState {
                             3.0,
                             self.checker_texture.as_ref(),
                             theme,
-                        ) {
+                        );
+                        if let Some(slot) = slot {
                             picked = Some((slot, color));
+                        }
+                        if middle_clicked {
+                            remove_idx = Some(idx);
+                        }
+                        if start_drag && colors.len() > 1 {
+                            self.dragging_swatch = Some(idx);
                         }
                     } else {
                         let id = ui.scope_id().with("pal_plus_tile");
@@ -627,14 +641,55 @@ impl ColorPanelState {
                 }
             }
         });
-        if let Some((slot, color)) = picked {
-            self.pick_swatch(state, slot, color);
+
+        if let Some(from) = self.dragging_swatch {
+            if from >= tile_rects.len() {
+                self.dragging_swatch = None;
+            } else {
+                let ptr = ui.ctx().pointer_interact_pos();
+                let target = ptr.and_then(|p| tile_rects.iter().position(|r| r.contains(p)));
+                if let Some(t) = target {
+                    ui.painter().rect_stroke(
+                        tile_rects[t].expand(1.0),
+                        CornerRadius::same(4),
+                        Stroke::new(2.0, theme.accent),
+                        StrokeKind::Outside,
+                    );
+                }
+                if let Some(p) = ptr {
+                    ui.painter().circle_filled(p, 6.0, rgba_color(colors[from]));
+                    ui.painter()
+                        .circle_stroke(p, 6.0, Stroke::new(1.0, theme.text_primary));
+                }
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    self.dragging_swatch = None;
+                    if let Some(to) = target {
+                        if state.palette_book.move_color(active_pal, from, to) {
+                            persist = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(idx) = remove_idx {
+            self.dragging_swatch = None;
+            if state.palette_book.remove_color_at(active_pal, idx) {
+                persist = true;
+            }
+        } else if let Some((slot, color)) = picked {
+            if self.dragging_swatch.is_none() {
+                self.pick_swatch(state, slot, color);
+            }
         }
         if append
             && state
                 .palette_book
                 .append_color_to_active(active_rgba(state))
         {
+            persist = true;
+        }
+        if persist {
             (ColorPanelAction::PersistSettings, swatch)
         } else {
             (ColorPanelAction::None, swatch)
@@ -1391,6 +1446,50 @@ fn paint_slot_swatch(
     }
 }
 
+fn paint_palette_swatch_in_rect(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: egui::Rect,
+    color: [u8; 4],
+    radius: f32,
+    checker: Option<&egui::TextureHandle>,
+    theme: &ThemeColors,
+) -> (Option<ColorSlot>, bool, bool) {
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let r = radius as u8;
+    if color[3] < 255 {
+        paint_rounded_checkerboard(ui, rect, r, checker);
+    }
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(r), rgba_color(color));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(r),
+        Stroke::new(1.0, theme.border_subtle),
+        StrokeKind::Inside,
+    );
+    let slot = if resp.clicked() {
+        Some(ColorSlot::Left)
+    } else if resp.secondary_clicked() {
+        Some(ColorSlot::Right)
+    } else {
+        None
+    };
+    let middle_clicked = resp.middle_clicked();
+    let start_drag = resp.dragged_by(PointerButton::Primary)
+        && ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+            (Some(origin), Some(cur)) => origin.distance(cur) >= 4.0,
+            _ => false,
+        });
+    resp.on_hover_ui(|ui| {
+        ui.label(format!(
+            "{}  ·  LMB: FG · RMB: BG · Drag: reorder · MMB: remove",
+            format_hex(color)
+        ));
+    });
+    (slot, middle_clicked, start_drag)
+}
+
 fn paint_swatch_in_rect(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -1701,5 +1800,107 @@ mod tests {
         ColorPanelState::push_recent_color(&mut state, [5, 0, 0, 255]);
         assert_eq!(state.recent_colors[0], [5, 0, 0, 255]);
         assert_eq!(state.recent_colors.len(), 8);
+    }
+
+    #[test]
+    fn palette_swatch_grid_supports_middle_click_remove_and_drag_reorder() {
+        let ctx = egui::Context::default();
+        let theme = ThemeColors::dark();
+        let mut panel = ColorPanelState::new();
+        let mut state = AppState::new();
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [0, 0, 255, 255];
+        state.palette_book.entries[0].colors = vec![red, green, blue];
+        state.palette_book.active = 0;
+
+        let content_w = 200.0;
+        let (_cols, swatch) = palette_grid_metrics(content_w);
+        let tile_center = |idx: usize| -> egui::Pos2 {
+            egui::pos2(idx as f32 * (swatch + PALETTE_GAP) + swatch * 0.5, swatch * 0.5)
+        };
+        let mut time = 0.0;
+        let mut step = |panel: &mut ColorPanelState,
+                        state: &mut AppState,
+                        events: Vec<egui::Event>|
+         -> ColorPanelAction {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(content_w, 80.0),
+                )),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            };
+            let mut action = ColorPanelAction::None;
+            let mut out = ctx.run_ui(input, |ui| {
+                let (a, _) = panel.palette_swatch_grid(ui, state, &theme, content_w);
+                action = a;
+            });
+            out.textures_delta.clear();
+            action
+        };
+
+        step(&mut panel, &mut state, vec![]);
+        let p0 = tile_center(0);
+        let p2 = tile_center(2);
+        // Drag red from slot 0 to slot 2.
+        step(
+            &mut panel,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        step(&mut panel, &mut state, vec![egui::Event::PointerMoved(p2)]);
+        let a = step(
+            &mut panel,
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: p2,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(a, ColorPanelAction::PersistSettings);
+        assert_eq!(state.palette_book.active_colors(), &[green, blue, red]);
+
+        // Middle-click middle swatch (blue) to remove it.
+        let p1 = tile_center(1);
+        step(
+            &mut panel,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(p1),
+                egui::Event::PointerButton {
+                    pos: p1,
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let a = step(
+            &mut panel,
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(a, ColorPanelAction::PersistSettings);
+        assert_eq!(state.palette_book.active_colors(), &[green, red]);
     }
 }

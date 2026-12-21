@@ -37,11 +37,24 @@ pub enum IoEvent {
     },
     PaletteImportPicked {
         path: PathBuf,
-        content: Result<String, String>,
+        bytes: Result<Vec<u8>, String>,
     },
     PaletteExportDone {
         path: PathBuf,
         result: Result<(), String>,
+    },
+    ExportPathPicked {
+        tab_id: u64,
+        path: PathBuf,
+        jpeg_quality: u8,
+    },
+    DocumentExported {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
+    RecoverySaved {
+        tab_id: u64,
+        revision: u64,
     },
     UpdateCheckDone(Result<UpdateCheckResult, String>),
     UpdateApplyDone(Result<UpdateApplyResult, String>),
@@ -191,22 +204,22 @@ impl IoManager {
             dialog = add_palette_import_filters(dialog);
             dialog = maybe_set_directory(dialog, initial_dir);
             if let Some(path) = dialog.pick_file() {
-                let content = read_palette_file_capped(&path);
-                send_event(&tx, &ctx, IoEvent::PaletteImportPicked { path, content });
+                let bytes = read_palette_file_capped(&path);
+                send_event(&tx, &ctx, IoEvent::PaletteImportPicked { path, bytes });
             }
         });
     }
 
-    pub fn spawn_export_palette_dialog(
+    pub fn spawn_export_palette_dialog_formats(
         &self,
         ctx: egui::Context,
         initial_dir: Option<PathBuf>,
         suggested_name: String,
-        content: String,
+        colors: Vec<[u8; 4]>,
     ) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let mut name = suggested_name;
+            let mut name = suggested_name.clone();
             if Path::new(&name).extension().is_none() {
                 name.push_str(".hex");
             }
@@ -219,8 +232,76 @@ impl IoManager {
                 if path.extension().is_none() {
                     path.set_extension("hex");
                 }
-                let result = atomic_write_bytes(&path, content.as_bytes());
+                let bytes = format_palette_bytes_for_path(&path, &suggested_name, &colors);
+                let result = atomic_write_bytes(&path, &bytes);
                 send_event(&tx, &ctx, IoEvent::PaletteExportDone { path, result });
+            }
+        });
+    }
+
+    pub fn spawn_export_dialog(
+        &self,
+        ctx: egui::Context,
+        tab_id: u64,
+        initial_dir: Option<PathBuf>,
+        default_stem: String,
+        format: crate::ui::dialogs::ExportFormat,
+        jpeg_quality: u8,
+    ) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let suggested = suggested_export_name(&default_stem, format);
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Export")
+                .set_file_name(&suggested);
+            dialog = add_export_filters(dialog, format);
+            dialog = maybe_set_directory(dialog, initial_dir);
+            if let Some(mut path) = dialog.save_file() {
+                if path.extension().is_none() {
+                    path.set_extension(format.extension());
+                }
+                send_event(
+                    &tx,
+                    &ctx,
+                    IoEvent::ExportPathPicked {
+                        tab_id,
+                        path,
+                        jpeg_quality,
+                    },
+                );
+            }
+        });
+    }
+
+    pub fn spawn_export_document(
+        &self,
+        ctx: egui::Context,
+        doc: Document,
+        path: PathBuf,
+        jpeg_quality: u8,
+    ) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = doc
+                .save_raster_image_with_quality(&path, jpeg_quality)
+                .map_err(|e| e.to_string());
+            send_event(&tx, &ctx, IoEvent::DocumentExported { path, result });
+        });
+    }
+
+    pub fn spawn_recovery_write(
+        &self,
+        ctx: egui::Context,
+        dir: PathBuf,
+        tab_id: u64,
+        revision: u64,
+        doc: Document,
+        title: String,
+    ) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if crate::recovery::write_recovery_entry(&dir, tab_id, &doc, title).is_ok() {
+                send_event(&tx, &ctx, IoEvent::RecoverySaved { tab_id, revision });
             }
         });
     }
@@ -384,7 +465,7 @@ fn add_save_filters(dialog: rfd::FileDialog) -> rfd::FileDialog {
 }
 
 fn add_palette_import_filters(dialog: rfd::FileDialog) -> rfd::FileDialog {
-    let exts = case_variants(&["hex", "txt", "pal"]);
+    let exts = case_variants(&["hex", "gpl", "ase", "pal", "txt"]);
     dialog
         .add_filter("Palettes", &exts)
         .add_filter("All files", &["*"])
@@ -393,7 +474,63 @@ fn add_palette_import_filters(dialog: rfd::FileDialog) -> rfd::FileDialog {
 fn add_palette_export_filters(dialog: rfd::FileDialog) -> rfd::FileDialog {
     dialog
         .add_filter("Hex palette", &case_variants(&["hex"]))
+        .add_filter("GIMP palette", &case_variants(&["gpl"]))
+        .add_filter("Adobe Swatch Exchange", &case_variants(&["ase"]))
+        .add_filter("JASC palette", &case_variants(&["pal"]))
         .add_filter("All files", &["*"])
+}
+
+fn add_export_filters(
+    dialog: rfd::FileDialog,
+    format: crate::ui::dialogs::ExportFormat,
+) -> rfd::FileDialog {
+    let selected_exts: &[&str] = match format {
+        crate::ui::dialogs::ExportFormat::Png => &["png"],
+        crate::ui::dialogs::ExportFormat::Jpeg => &["jpg", "jpeg"],
+        crate::ui::dialogs::ExportFormat::WebP => &["webp"],
+        crate::ui::dialogs::ExportFormat::Bmp => &["bmp"],
+        crate::ui::dialogs::ExportFormat::Gif => &["gif"],
+    };
+    dialog
+        .add_filter(format.label(), &case_variants(selected_exts))
+        .add_filter("PNG", &case_variants(&["png"]))
+        .add_filter("JPEG", &case_variants(&["jpg", "jpeg"]))
+        .add_filter("WebP", &case_variants(&["webp"]))
+        .add_filter("BMP", &case_variants(&["bmp"]))
+        .add_filter("GIF", &case_variants(&["gif"]))
+        .add_filter("All files", &["*"])
+}
+
+fn suggested_export_name(default_stem: &str, format: crate::ui::dialogs::ExportFormat) -> String {
+    let path = Path::new(default_stem);
+    if path.extension().is_some() {
+        return default_stem.to_string();
+    }
+    if default_stem.is_empty() {
+        format!("untitled.{}", format.extension())
+    } else {
+        format!("{default_stem}.{}", format.extension())
+    }
+}
+
+fn format_palette_bytes_for_path(path: &Path, suggested_name: &str, colors: &[[u8; 4]]) -> Vec<u8> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            Path::new(suggested_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("palette");
+    match path_extension_lower(path).as_deref() {
+        Some("gpl") => crate::palette::format_gpl_palette(stem, colors).into_bytes(),
+        Some("ase") => crate::palette::format_ase_palette(stem, colors),
+        Some("pal") => crate::palette::format_jasc_pal(colors).into_bytes(),
+        _ => crate::palette::format_hex_palette(colors).into_bytes(),
+    }
 }
 
 fn suggested_save_name(default_name: &str, is_multi_layer: bool) -> String {
@@ -456,7 +593,7 @@ fn commit_floating_onto_document(doc: &mut Document, floating: &FloatingSelectio
     crate::tools::paste_rect(layer, x, y, w, h, &premul);
 }
 
-fn read_palette_file_capped(path: &Path) -> Result<String, String> {
+fn read_palette_file_capped(path: &Path) -> Result<Vec<u8>, String> {
     let meta = fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     if meta.len() > PALETTE_FILE_SIZE_CAP {
         return Err(format!(
@@ -476,7 +613,7 @@ fn read_palette_file_capped(path: &Path) -> Result<String, String> {
             PALETTE_FILE_SIZE_CAP / (1024 * 1024)
         ));
     }
-    String::from_utf8(buf).map_err(|_| format!("{} is not valid UTF-8", path.display()))
+    Ok(buf)
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -718,7 +855,7 @@ mod tests {
         let root = temp_dir("palette_io");
         let small = root.join("ok.hex");
         fs::write(&small, "#ff0000\n").unwrap();
-        assert_eq!(read_palette_file_capped(&small).unwrap(), "#ff0000\n");
+        assert_eq!(read_palette_file_capped(&small).unwrap(), b"#ff0000\n");
 
         let big = root.join("big.hex");
         fs::write(&big, vec![b'a'; (PALETTE_FILE_SIZE_CAP as usize) + 8]).unwrap();
@@ -730,5 +867,188 @@ mod tests {
         assert_eq!(fs::read_to_string(&dest).unwrap(), "#00ff00\n");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn wait_for_event(io: &mut IoManager, pred: impl Fn(&IoEvent) -> bool) -> IoEvent {
+        let start = Instant::now();
+        loop {
+            for event in io.poll_events() {
+                if pred(&event) {
+                    return event;
+                }
+            }
+            if start.elapsed() > Duration::from_secs(8) {
+                panic!("timed out waiting for I/O event");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn palette_ase_roundtrip_via_capped_read_and_format() {
+        let root = temp_dir("palette_ase");
+        let colors = [[255u8, 0, 0, 255], [0, 128, 255, 255]];
+        let path = root.join("swatches.ase");
+        let bytes = format_palette_bytes_for_path(&path, "Swatches", &colors);
+        assert!(bytes.starts_with(b"ASEF"));
+        fs::write(&path, &bytes).unwrap();
+        let read = read_palette_file_capped(&path).unwrap();
+        assert_eq!(read, bytes);
+        let parsed = crate::palette::parse_ase_bytes(&read).unwrap();
+        assert_eq!(parsed, colors);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn palette_format_follows_gpl_pal_and_hex_extensions() {
+        let colors = [[10u8, 20, 30, 255], [40, 50, 60, 128]];
+        let gpl = String::from_utf8(format_palette_bytes_for_path(
+            Path::new("studio.gpl"),
+            "Studio",
+            &colors,
+        ))
+        .unwrap();
+        assert!(gpl.starts_with("GIMP Palette\nName: studio\n"));
+        assert!(gpl.contains("10  20  30"));
+
+        let pal = String::from_utf8(format_palette_bytes_for_path(
+            Path::new("studio.pal"),
+            "Studio",
+            &colors,
+        ))
+        .unwrap();
+        assert!(pal.starts_with("JASC-PAL\n0100\n2\n"));
+        assert!(pal.contains("10 20 30\n"));
+
+        let hex = String::from_utf8(format_palette_bytes_for_path(
+            Path::new("studio.hex"),
+            "Studio",
+            &colors,
+        ))
+        .unwrap();
+        assert_eq!(hex, "#0a141e\n#28323c80\n");
+
+        let fallback = format_palette_bytes_for_path(Path::new("studio.txt"), "Studio", &colors);
+        assert_eq!(fallback, hex.into_bytes());
+    }
+
+    #[test]
+    fn spawn_export_document_honors_jpeg_quality() {
+        let root = temp_dir("export_jpeg_q");
+        let mut doc = Document::new(64, 64);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let i = doc.layers[0].idx(x, y);
+                let v = ((x.wrapping_mul(37) ^ y.wrapping_mul(91)) & 0xff) as u8;
+                doc.layers[0].pixels[i..i + 4].copy_from_slice(&[(x * 4) as u8, (y * 4) as u8, v, 255]);
+            }
+        }
+
+        let io = IoManager::new();
+        let ctx = egui::Context::default();
+        let low = root.join("low.jpg");
+        let high = root.join("high.jpg");
+        io.spawn_export_document(ctx.clone(), doc.clone(), low.clone(), 20);
+        io.spawn_export_document(ctx, doc, high.clone(), 95);
+
+        let mut io = io;
+        let mut saw_low = false;
+        let mut saw_high = false;
+        let start = Instant::now();
+        while !(saw_low && saw_high) {
+            for event in io.poll_events() {
+                match event {
+                    IoEvent::DocumentExported { path, result } => {
+                        assert!(result.is_ok(), "{result:?}");
+                        if path == low {
+                            saw_low = true;
+                        } else if path == high {
+                            saw_high = true;
+                        }
+                    }
+                    other => panic!(
+                        "unexpected event: {}",
+                        matches!(other, IoEvent::OpenPicked(_))
+                    ),
+                }
+            }
+            if start.elapsed() > Duration::from_secs(8) {
+                panic!("timed out waiting for DocumentExported");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!io.has_in_flight_saves());
+        assert!(low.is_file() && high.is_file());
+        assert!(fs::metadata(&high).unwrap().len() > fs::metadata(&low).unwrap().len());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spawn_recovery_write_emits_recovery_saved() {
+        let root = temp_dir("recovery_write");
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let mut doc = Document::new(8, 8);
+        doc.path = Some(root.join("original.png"));
+        io.spawn_recovery_write(ctx, root.clone(), 11, 42, doc, "Recovered tab".into());
+
+        match wait_for_event(&mut io, |event| {
+            matches!(event, IoEvent::RecoverySaved { .. })
+        }) {
+            IoEvent::RecoverySaved { tab_id, revision } => {
+                assert_eq!(tab_id, 11);
+                assert_eq!(revision, 42);
+            }
+            other => panic!(
+                "unexpected event: {}",
+                matches!(other, IoEvent::OpenPicked(_))
+            ),
+        }
+        assert!(root.join("tab_11.ora").is_file());
+        assert!(root.join("manifest.json").is_file());
+        let loaded = crate::recovery::load_recovery_entries(&root);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0.tab_id, 11);
+        assert_eq!(loaded[0].0.title, "Recovered tab");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_dialog_helpers_default_names_and_spawners_exist() {
+        assert_eq!(
+            suggested_export_name("art", crate::ui::dialogs::ExportFormat::Jpeg),
+            "art.jpg"
+        );
+        assert_eq!(
+            suggested_export_name("", crate::ui::dialogs::ExportFormat::Png),
+            "untitled.png"
+        );
+        assert_eq!(
+            suggested_export_name("keep.webp", crate::ui::dialogs::ExportFormat::Gif),
+            "keep.webp"
+        );
+
+        let io = IoManager::new();
+        let _formats = IoManager::spawn_export_palette_dialog_formats;
+        let _export = IoManager::spawn_export_dialog;
+        let _ = io;
+        let _ = add_export_filters;
+
+        match (IoEvent::ExportPathPicked {
+            tab_id: 3,
+            path: PathBuf::from("out.jpg"),
+            jpeg_quality: 77,
+        }) {
+            IoEvent::ExportPathPicked {
+                tab_id,
+                path,
+                jpeg_quality,
+            } => {
+                assert_eq!(tab_id, 3);
+                assert_eq!(path, PathBuf::from("out.jpg"));
+                assert_eq!(jpeg_quality, 77);
+            }
+            _ => panic!("expected ExportPathPicked"),
+        }
     }
 }

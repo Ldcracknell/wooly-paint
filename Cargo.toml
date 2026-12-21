@@ -26,6 +26,8 @@ ureq = { version = "2.12", features = ["json"] }
 semver = "1"
 flate2 = "1"
 tar = "0.4"
+ab_glyph = "0.2"
+fontdb = "0.22"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["snapshot", "wgpu"] }

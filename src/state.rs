@@ -1,7 +1,16 @@
-use crate::document::{composite_layers_prefix_into, pixels::LayerPixels, Document, History};
+use crate::document::{
+    composite_layers_prefix_into, pixels::LayerPixels, BlendMode, Document, History,
+    HistoryRestore, LayerMetaSnapshot,
+};
 use crate::palette::PaletteBook;
+use crate::selection::SelectionOp;
 use crate::settings::ColorTheme;
-use crate::tools::{union_dirty, BrushStampCache, DirtyRect, FillScratch, ToolKind};
+use crate::text::TextStyle;
+use crate::tools::{
+    union_dirty, BrushStampCache, DirtyRect, FillScratch, GradientColorMode, GradientKind,
+    ShapeFillMode, ToolKind,
+};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +45,8 @@ pub struct FloatingSelection {
     pub flip_v: bool,
     /// True when lifted via Move tool (cut pushed an undo entry); false when pasted.
     pub lifted_from_layer: bool,
+    /// Original layer index and full pre-lift pixels for single-step Move undo/cancel.
+    pub lifted_before: Option<(usize, LayerPixels)>,
 }
 
 impl FloatingSelection {
@@ -53,6 +64,7 @@ impl FloatingSelection {
             flip_h: false,
             flip_v: false,
             lifted_from_layer: false,
+            lifted_before: None,
         }
     }
 
@@ -61,6 +73,86 @@ impl FloatingSelection {
         f.lifted_from_layer = true;
         f
     }
+
+    pub fn new_lifted_with_backup(
+        w: i32,
+        h: i32,
+        data: Vec<u8>,
+        x: f64,
+        y: f64,
+        layer_index: usize,
+        before: LayerPixels,
+    ) -> Self {
+        let mut f = Self::new_lifted(w, h, data, x, y);
+        f.lifted_before = Some((layer_index, before));
+        f
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveStage {
+    DraggingEndpoints,
+    AdjustingControl,
+}
+
+#[derive(Clone, Debug)]
+pub struct CurveDraft {
+    pub start: (f64, f64),
+    pub end: (f64, f64),
+    pub control: (f64, f64),
+    pub stage: CurveStage,
+    pub dragging_control: bool,
+    pub color: [u8; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct PolygonDraft {
+    pub points: Vec<(f64, f64)>,
+    pub hover: Option<(f64, f64)>,
+    pub color: [u8; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct TextDraft {
+    pub x: f64,
+    pub y: f64,
+    pub text: String,
+    pub color: [u8; 4],
+    pub focus_requested: bool,
+    pub dragging: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CropDrag {
+    Moving {
+        grab_off_x: f64,
+        grab_off_y: f64,
+    },
+    ResizeCorner {
+        anchor: (f64, f64),
+    },
+    ResizeEdge {
+        edge: u8,
+        anchor: (f64, f64),
+    },
+    Creating {
+        start: (f64, f64),
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CropDraft {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub drag: Option<CropDrag>,
+}
+
+#[derive(Clone)]
+pub struct LiveFilterBackup {
+    pub layer_index: usize,
+    pub before: LayerPixels,
 }
 
 pub use crate::selection::Selection;
@@ -156,8 +248,31 @@ pub struct AppState {
     /// Remembered size for Pixel tool when toggling to/from other tools.
     pub saved_pixel_size: f64,
     pub brush_hardness: f64,
+    pub brush_opacity: f32,
+    pub eraser_opacity: f32,
+    pub eraser_pixel_mode: bool,
     pub fill_tolerance: u8,
-    pub shape_filled: bool,
+    pub fill_contiguous: bool,
+    pub fill_sample_all_layers: bool,
+    pub eyedropper_sample_all_layers: bool,
+    pub shape_fill_mode: ShapeFillMode,
+    pub shape_anti_alias: bool,
+    pub gradient_kind: GradientKind,
+    pub gradient_mode: GradientColorMode,
+    pub selection_op: SelectionOp,
+    pub text_style: TextStyle,
+    pub text_draft: Option<TextDraft>,
+    pub curve_draft: Option<CurveDraft>,
+    pub polygon_draft: Option<PolygonDraft>,
+    pub lasso_points: Vec<(f64, f64)>,
+    pub crop_draft: Option<CropDraft>,
+    pub pressure_size: bool,
+    pub pressure_opacity: bool,
+    pub current_pressure: f32,
+    pub left_sidebar_width: f32,
+    pub right_sidebar_width: f32,
+    pub live_filter_backup: Option<LiveFilterBackup>,
+    pub autosaved_revisions: HashMap<u64, u64>,
     pub zoom: f64,
     pub pan_x: f64,
     pub pan_y: f64,
@@ -244,11 +359,18 @@ impl AppState {
             (ToolKind::Eraser, Some('e')),
             (ToolKind::Eyedropper, Some('k')),
             (ToolKind::Fill, Some('f')),
+            (ToolKind::Gradient, Some('g')),
             (ToolKind::Line, Some('l')),
-            (ToolKind::Rect, None),
-            (ToolKind::Ellipse, None),
+            (ToolKind::Curve, None),
+            (ToolKind::Rect, Some('r')),
+            (ToolKind::Ellipse, Some('o')),
+            (ToolKind::Polygon, None),
+            (ToolKind::Text, Some('t')),
             (ToolKind::SelectRect, Some('s')),
+            (ToolKind::SelectEllipse, None),
+            (ToolKind::SelectLasso, Some('a')),
             (ToolKind::MagicSelect, Some('w')),
+            (ToolKind::Crop, Some('c')),
             (ToolKind::Move, Some('m')),
             (ToolKind::Hand, Some('h')),
         ]
@@ -278,8 +400,31 @@ impl AppState {
             saved_brush_size: 8.0,
             saved_pixel_size: 1.0,
             brush_hardness: 0.85,
+            brush_opacity: 1.0,
+            eraser_opacity: 1.0,
+            eraser_pixel_mode: false,
             fill_tolerance: 32,
-            shape_filled: false,
+            fill_contiguous: true,
+            fill_sample_all_layers: false,
+            eyedropper_sample_all_layers: true,
+            shape_fill_mode: ShapeFillMode::Outline,
+            shape_anti_alias: true,
+            gradient_kind: GradientKind::Linear,
+            gradient_mode: GradientColorMode::FgToBg,
+            selection_op: SelectionOp::Replace,
+            text_style: TextStyle::default(),
+            text_draft: None,
+            curve_draft: None,
+            polygon_draft: None,
+            lasso_points: Vec::new(),
+            crop_draft: None,
+            pressure_size: true,
+            pressure_opacity: false,
+            current_pressure: 1.0,
+            left_sidebar_width: 236.0,
+            right_sidebar_width: 228.0,
+            live_filter_backup: None,
+            autosaved_revisions: HashMap::new(),
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
@@ -509,24 +654,372 @@ impl AppState {
         self.commit_stroke_undo_with_revision(true)
     }
 
+    #[cfg(test)]
     pub fn undo(&mut self) -> bool {
+        self.restore_history(false).is_some()
+    }
+
+    #[cfg(test)]
+    pub fn redo(&mut self) -> bool {
+        self.restore_history(true).is_some()
+    }
+
+    pub fn undo_restore(&mut self) -> Option<HistoryRestore> {
         self.restore_history(false)
     }
 
-    pub fn redo(&mut self) -> bool {
+    pub fn redo_restore(&mut self) -> Option<HistoryRestore> {
         self.restore_history(true)
     }
 
-    fn restore_history(&mut self, redo: bool) -> bool {
-        let Some((layer, bounds)) = self.history.restore(&mut self.doc, redo) else {
+    fn restore_history(&mut self, redo: bool) -> Option<HistoryRestore> {
+        let prev_dims = (self.doc.width, self.doc.height);
+        let outcome = self.history.restore_entry(&mut self.doc, redo)?;
+        self.modified = true;
+        match outcome {
+            HistoryRestore::Pixels { layer, bounds } => {
+                self.advance_layer_revision(layer);
+                self.bump_document_revision();
+                self.last_change = VisualChange::Pixels { layer, bounds };
+                self.add_stroke_dirty_rect(Some(bounds));
+            }
+            HistoryRestore::LayerProperties(layer) => {
+                self.bump_layer_properties(layer);
+            }
+            HistoryRestore::StackChanged => {
+                self.bump_stack_revision();
+            }
+            HistoryRestore::GeometryChanged => {
+                if (self.doc.width, self.doc.height) != prev_dims {
+                    self.selection = None;
+                    self.active_tab_needs_fit = true;
+                }
+                self.bump_stack_revision();
+            }
+        }
+        Some(outcome)
+    }
+
+    pub fn active_layer_locked(&self) -> bool {
+        self.doc.active_layer_ref().is_some_and(|l| l.locked)
+    }
+
+    pub fn finish_history_mutation(&mut self) {
+        self.trim_histories(GLOBAL_HISTORY_BYTES);
+        self.modified = true;
+    }
+
+    pub fn add_layer_above_active_undoable(&mut self) -> usize {
+        let prev_active = self.doc.active_layer;
+        let insert_at = (self.doc.active_layer + 1).min(self.doc.layers.len());
+        self.doc.add_layer();
+        let last = self.doc.layers.len() - 1;
+        if last != insert_at {
+            self.doc.move_layer(last, insert_at);
+        }
+        self.doc.active_layer = insert_at;
+        self.history.push_layer_added(insert_at, prev_active);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        insert_at
+    }
+
+    pub fn duplicate_active_layer_undoable(&mut self) -> Option<usize> {
+        let i = self.doc.active_layer;
+        if i >= self.doc.layers.len() {
+            return None;
+        }
+        let prev_active = i;
+        let mut clone = self.doc.layers[i].clone();
+        if clone.name.is_empty() {
+            clone.name = format!("Layer {}", i + 1);
+        }
+        clone.name = format!("{} copy", clone.name);
+        let insert_at = i + 1;
+        self.doc.layers.insert(insert_at, clone);
+        self.doc.active_layer = insert_at;
+        self.history.push_layer_added(insert_at, prev_active);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        Some(insert_at)
+    }
+
+    pub fn remove_layer_undoable(&mut self, index: usize) -> bool {
+        if self.doc.layers.len() <= 1 || index >= self.doc.layers.len() {
+            return false;
+        }
+        let prev_active = self.doc.active_layer;
+        let removed = self.doc.layers[index].clone();
+        if !self.doc.remove_layer(index) {
+            return false;
+        }
+        self.history.push_layer_removed(index, removed, prev_active);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    pub fn move_layer_undoable(&mut self, from: usize, to: usize) -> bool {
+        let len = self.doc.layers.len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let prev_active = self.doc.active_layer;
+        self.doc.move_layer(from, to);
+        self.history.push_layer_moved(from, to, prev_active);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    pub fn merge_down_undoable(&mut self, index: usize) -> bool {
+        let before = self.doc.clone();
+        if !self.doc.merge_down(index) {
+            return false;
+        }
+        self.history.push_document_snapshot(&before);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    pub fn merge_visible_undoable(&mut self) -> bool {
+        let before = self.doc.clone();
+        if !self.doc.merge_visible() {
+            return false;
+        }
+        self.history.push_document_snapshot(&before);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    pub fn flatten_visible_undoable(&mut self) -> bool {
+        let before = self.doc.clone();
+        if !self.doc.flatten_visible() {
+            return false;
+        }
+        self.history.push_document_snapshot(&before);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    pub fn clear_layer_undoable(&mut self, index: usize) -> bool {
+        let Some(layer) = self.doc.layers.get(index) else {
             return false;
         };
-        self.modified = true;
-        self.advance_layer_revision(layer);
-        self.bump_document_revision();
-        self.last_change = VisualChange::Pixels { layer, bounds };
-        self.add_stroke_dirty_rect(Some(bounds));
+        if layer.locked {
+            return false;
+        }
+        let before = layer.pixels.clone();
+        if !self.doc.clear_layer(index) {
+            return false;
+        }
+        if let Some(bounds) =
+            self.history
+                .commit_pixels(index, &before, &mut self.doc.layers[index].pixels)
+        {
+            self.finish_history_mutation();
+            self.advance_layer_revision(index);
+            self.bump_document_revision();
+            self.last_change = VisualChange::Pixels {
+                layer: index,
+                bounds,
+            };
+            self.add_stroke_dirty_rect(Some(bounds));
+            return true;
+        }
+        false
+    }
+
+    pub fn set_layer_visible_undoable(&mut self, index: usize, visible: bool) -> bool {
+        let Some(layer) = self.doc.layers.get_mut(index) else {
+            return false;
+        };
+        if layer.visible == visible {
+            return false;
+        }
+        let before = LayerMetaSnapshot::from_layer(layer);
+        layer.visible = visible;
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_layer_properties(index);
         true
+    }
+
+    pub fn set_layer_blend_undoable(&mut self, index: usize, blend: BlendMode) -> bool {
+        let Some(layer) = self.doc.layers.get_mut(index) else {
+            return false;
+        };
+        if layer.blend == blend {
+            return false;
+        }
+        let before = LayerMetaSnapshot::from_layer(layer);
+        layer.blend = blend;
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_layer_properties(index);
+        true
+    }
+
+    pub fn set_layer_alpha_lock_undoable(&mut self, index: usize, alpha_lock: bool) -> bool {
+        let Some(layer) = self.doc.layers.get_mut(index) else {
+            return false;
+        };
+        if layer.alpha_lock == alpha_lock {
+            return false;
+        }
+        let before = LayerMetaSnapshot::from_layer(layer);
+        layer.alpha_lock = alpha_lock;
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_save_revision();
+        true
+    }
+
+    pub fn set_layer_locked_undoable(&mut self, index: usize, locked: bool) -> bool {
+        let Some(layer) = self.doc.layers.get_mut(index) else {
+            return false;
+        };
+        if layer.locked == locked {
+            return false;
+        }
+        let before = LayerMetaSnapshot::from_layer(layer);
+        layer.locked = locked;
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_save_revision();
+        true
+    }
+
+    pub fn rename_layer_undoable(&mut self, index: usize, new_name: String) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(layer) = self.doc.layers.get_mut(index) else {
+            return false;
+        };
+        if layer.name == trimmed {
+            return false;
+        }
+        let before = LayerMetaSnapshot::from_layer(layer);
+        layer.name = trimmed.to_string();
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_save_revision();
+        true
+    }
+
+    pub fn commit_layer_meta_undoable(&mut self, index: usize, before: LayerMetaSnapshot) -> bool {
+        let Some(layer) = self.doc.layers.get(index) else {
+            return false;
+        };
+        if before == LayerMetaSnapshot::from_layer(layer) {
+            return false;
+        }
+        self.history.push_layer_meta(index, before);
+        self.finish_history_mutation();
+        self.bump_layer_properties(index);
+        true
+    }
+
+    pub fn push_document_snapshot_and_apply(
+        &mut self,
+        clear_selection: bool,
+        f: impl FnOnce(&mut Document) -> bool,
+    ) -> bool {
+        let before = self.doc.clone();
+        if !f(&mut self.doc) {
+            return false;
+        }
+        self.history.push_document_snapshot(&before);
+        if clear_selection {
+            self.selection = None;
+        }
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        true
+    }
+
+    fn transform_layer_undoable(
+        &mut self,
+        index: usize,
+        op: impl FnOnce(&mut Document, usize) -> bool,
+    ) -> bool {
+        let Some(layer) = self.doc.layers.get(index) else {
+            return false;
+        };
+        if layer.locked {
+            return false;
+        }
+        let before = layer.pixels.clone();
+        if !op(&mut self.doc, index) {
+            return false;
+        }
+        if let Some(bounds) =
+            self.history
+                .commit_pixels(index, &before, &mut self.doc.layers[index].pixels)
+        {
+            self.finish_history_mutation();
+            self.advance_layer_revision(index);
+            self.bump_document_revision();
+            self.last_change = VisualChange::Pixels {
+                layer: index,
+                bounds,
+            };
+            self.add_stroke_dirty_rect(Some(bounds));
+            return true;
+        }
+        false
+    }
+
+    pub fn flip_layer_x_undoable(&mut self, index: usize) -> bool {
+        self.transform_layer_undoable(index, |doc, i| doc.flip_layer_x(i))
+    }
+
+    pub fn flip_layer_y_undoable(&mut self, index: usize) -> bool {
+        self.transform_layer_undoable(index, |doc, i| doc.flip_layer_y(i))
+    }
+
+    pub fn rotate_layer_90_cw_undoable(&mut self, index: usize) -> bool {
+        self.transform_layer_undoable(index, |doc, i| doc.rotate_layer_90_cw(i))
+    }
+
+    pub fn rotate_layer_90_ccw_undoable(&mut self, index: usize) -> bool {
+        self.transform_layer_undoable(index, |doc, i| doc.rotate_layer_90_ccw(i))
+    }
+
+    pub fn rotate_layer_180_undoable(&mut self, index: usize) -> bool {
+        self.transform_layer_undoable(index, |doc, i| doc.rotate_layer_180(i))
+    }
+
+    pub fn paste_as_new_layer_undoable(
+        &mut self,
+        w: i32,
+        h: i32,
+        premul: &[u8],
+        x: i32,
+        y: i32,
+    ) -> Option<usize> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let prev_active = self.doc.active_layer;
+        let insert_at = (prev_active + 1).min(self.doc.layers.len());
+        let mut layer = crate::document::Layer::new(
+            self.doc.width,
+            self.doc.height,
+            format!("Pasted {}", self.doc.layers.len() + 1),
+        );
+        crate::tools::paste_rect(&mut layer, x, y, w, h, premul);
+        self.doc.layers.insert(insert_at, layer);
+        self.doc.active_layer = insert_at;
+        self.history.push_layer_added(insert_at, prev_active);
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+        Some(insert_at)
     }
 
     pub fn tab_count(&self) -> usize {
@@ -858,6 +1351,13 @@ impl AppState {
         self.below_cache_doc_wh = (0, 0);
         self.below_cache_has_content = false;
         self.active_drag_tool = None;
+        self.text_draft = None;
+        self.curve_draft = None;
+        self.polygon_draft = None;
+        self.lasso_points.clear();
+        self.crop_draft = None;
+        self.current_pressure = 1.0;
+        self.live_filter_backup = None;
     }
 
     pub fn switch_to_tab(&mut self, target_id: u64) -> bool {
@@ -1089,7 +1589,7 @@ mod tests {
     #[test]
     fn t11_default_tool_keybinds() {
         let binds = AppState::default_tool_keybinds();
-        assert_eq!(binds.len(), 12);
+        assert_eq!(binds.len(), ToolKind::ALL.len());
         let mut seen_keys = HashSet::new();
         let mut seen_tools = HashSet::new();
         for (tool, key) in binds {

@@ -100,6 +100,13 @@ pub enum UiIcon {
     ArrowDown,
     Merge,
     Swap,
+    Lock,
+    Unlock,
+    AlphaLock,
+    Sliders,
+    LayersFlatten,
+    EraserClear,
+    Export,
     Tool(ToolKind),
 }
 
@@ -155,6 +162,15 @@ impl UiIcon {
             Self::ArrowDown => include_bytes!(concat!(env!("OUT_DIR"), "/ui/arrow_down.png")),
             Self::Merge => include_bytes!(concat!(env!("OUT_DIR"), "/ui/merge.png")),
             Self::Swap => include_bytes!(concat!(env!("OUT_DIR"), "/ui/swap.png")),
+            Self::Lock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/lock.png")),
+            Self::Unlock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/unlock.png")),
+            Self::AlphaLock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/alpha_lock.png")),
+            Self::Sliders => include_bytes!(concat!(env!("OUT_DIR"), "/ui/sliders.png")),
+            Self::LayersFlatten => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/ui/layers_flatten.png"))
+            }
+            Self::EraserClear => include_bytes!(concat!(env!("OUT_DIR"), "/ui/eraser_clear.png")),
+            Self::Export => include_bytes!(concat!(env!("OUT_DIR"), "/ui/export.png")),
             Self::Tool(ToolKind::Brush) => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_brush.png"))
             }
@@ -170,8 +186,14 @@ impl UiIcon {
             Self::Tool(ToolKind::Fill) => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_fill.png"))
             }
+            Self::Tool(ToolKind::Gradient) => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_gradient.png"))
+            }
             Self::Tool(ToolKind::Line) => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_line.png"))
+            }
+            Self::Tool(ToolKind::Curve) => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_curve.png"))
             }
             Self::Tool(ToolKind::Rect) => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_rect.png"))
@@ -179,11 +201,26 @@ impl UiIcon {
             Self::Tool(ToolKind::Ellipse) => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_ellipse.png"))
             }
+            Self::Tool(ToolKind::Polygon) => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_polygon.png"))
+            }
+            Self::Tool(ToolKind::Text) => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_text.png"))
+            }
             Self::Tool(ToolKind::SelectRect) => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_select.png"))
             }
+            Self::Tool(ToolKind::SelectEllipse) => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_select_ellipse.png"))
+            }
+            Self::Tool(ToolKind::SelectLasso) => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_lasso.png"))
+            }
             Self::Tool(ToolKind::MagicSelect) => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_wand.png"))
+            }
+            Self::Tool(ToolKind::Crop) => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_crop.png"))
             }
             Self::Tool(ToolKind::Move) => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_move.png"))
@@ -299,9 +336,17 @@ pub fn tool_cursor_image(tool: ToolKind) -> (&'static [u8], (i32, i32)) {
             include_bytes!(concat!(env!("OUT_DIR"), "/fill.png")),
             HOTSPOT_FILL,
         ),
+        ToolKind::Gradient => (
+            include_bytes!(concat!(env!("OUT_DIR"), "/gradient.png")),
+            HOTSPOT_GRADIENT,
+        ),
         ToolKind::Line => (
             include_bytes!(concat!(env!("OUT_DIR"), "/line.png")),
             HOTSPOT_LINE,
+        ),
+        ToolKind::Curve => (
+            include_bytes!(concat!(env!("OUT_DIR"), "/curve.png")),
+            HOTSPOT_CURVE,
         ),
         ToolKind::Rect => (
             include_bytes!(concat!(env!("OUT_DIR"), "/rect.png")),
@@ -311,13 +356,33 @@ pub fn tool_cursor_image(tool: ToolKind) -> (&'static [u8], (i32, i32)) {
             include_bytes!(concat!(env!("OUT_DIR"), "/ellipse.png")),
             HOTSPOT_ELLIPSE,
         ),
+        ToolKind::Polygon => (
+            include_bytes!(concat!(env!("OUT_DIR"), "/polygon.png")),
+            HOTSPOT_POLYGON,
+        ),
+        ToolKind::Text => (
+            include_bytes!(concat!(env!("OUT_DIR"), "/text.png")),
+            HOTSPOT_TEXT,
+        ),
         ToolKind::SelectRect => (
             include_bytes!(concat!(env!("OUT_DIR"), "/select.png")),
             HOTSPOT_SELECT,
         ),
+        ToolKind::SelectEllipse => (
+            include_bytes!(concat!(env!("OUT_DIR"), "/select_ellipse.png")),
+            HOTSPOT_SELECT_ELLIPSE,
+        ),
+        ToolKind::SelectLasso => (
+            include_bytes!(concat!(env!("OUT_DIR"), "/lasso.png")),
+            HOTSPOT_LASSO,
+        ),
         ToolKind::MagicSelect => (
             include_bytes!(concat!(env!("OUT_DIR"), "/wand.png")),
             HOTSPOT_WAND,
+        ),
+        ToolKind::Crop => (
+            include_bytes!(concat!(env!("OUT_DIR"), "/crop.png")),
+            HOTSPOT_CROP,
         ),
         ToolKind::Move => (
             include_bytes!(concat!(env!("OUT_DIR"), "/move.png")),

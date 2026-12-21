@@ -92,6 +92,20 @@ impl LayerPixels {
         Arc::ptr_eq(&self.tiles[index], &CLEAR)
     }
 
+    pub fn is_all_clear(&self) -> bool {
+        (0..self.tile_count()).all(|i| {
+            self.is_clear(i) || {
+                let (_, _, w, h) = self.tile_bounds(i);
+                let tile = self.tile(i);
+                (0..h as usize).all(|y| {
+                    tile[y * SIDE * 4..(y * SIDE + w as usize) * 4]
+                        .iter()
+                        .all(|&v| v == 0)
+                })
+            }
+        })
+    }
+
     pub fn compact(&mut self, index: usize) {
         let tile = self.tile(index);
         let replacement = if tile.iter().all(|&v| v == 0) {

@@ -4734,12 +4734,14 @@ dependencies = [
 name = "wooly-paint"
 version = "1.3.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "arboard",
  "eframe",
  "egui",
  "egui_kittest",
  "flate2",
+ "fontdb",
  "image",
  "rayon",
  "resvg",

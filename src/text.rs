@@ -1,0 +1,580 @@
+use crate::document::composite::div255;
+use crate::document::Layer;
+use crate::selection::Selection;
+use crate::tools::DirtyRect;
+use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
+use fontdb::{Database, Family, Query, Stretch, Style, Weight};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const BUILTIN_SANS: &str = "Adwaita Sans";
+const BUILTIN_MONO: &str = "Adwaita Mono";
+const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/AdwaitaSans-Regular.ttf");
+const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/AdwaitaMono-Regular.ttf");
+const MAX_TEXT_DIM: i32 = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextStyle {
+    pub font_name: String,
+    pub size_px: f32,
+    pub bold: bool,
+    pub anti_alias: bool,
+    pub align: TextAlign,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font_name: BUILTIN_SANS.to_string(),
+            size_px: 24.0,
+            bold: false,
+            anti_alias: true,
+            align: TextAlign::Left,
+        }
+    }
+}
+
+struct FontStore {
+    db: Database,
+    names: Vec<String>,
+    bytes: Mutex<HashMap<String, Arc<[u8]>>>,
+    fonts: Mutex<HashMap<(String, bool), LoadedFont>>,
+}
+
+#[derive(Clone)]
+struct LoadedFont {
+    font: Arc<FontVec>,
+    native_bold: bool,
+}
+
+fn font_store() -> &'static FontStore {
+    static STORE: OnceLock<FontStore> = OnceLock::new();
+    STORE.get_or_init(|| {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        let mut names = vec![BUILTIN_SANS.to_string(), BUILTIN_MONO.to_string()];
+        let mut extras: Vec<String> = db
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .filter(|name| name != BUILTIN_SANS && name != BUILTIN_MONO)
+            .collect();
+        extras.sort();
+        extras.dedup();
+        names.extend(extras);
+        FontStore {
+            db,
+            names,
+            bytes: Mutex::new(HashMap::new()),
+            fonts: Mutex::new(HashMap::new()),
+        }
+    })
+}
+
+pub fn available_font_names() -> &'static [String] {
+    &font_store().names
+}
+
+fn builtin_bytes(name: &str) -> Option<&'static [u8]> {
+    match name {
+        BUILTIN_SANS => Some(FONT_SANS),
+        BUILTIN_MONO => Some(FONT_MONO),
+        _ => None,
+    }
+}
+
+fn load_system_face(name: &str, bold: bool) -> Option<(Arc<[u8]>, u32, bool)> {
+    let store = font_store();
+    let families = [Family::Name(name)];
+    let query = Query {
+        families: &families,
+        weight: if bold { Weight::BOLD } else { Weight::NORMAL },
+        stretch: Stretch::Normal,
+        style: Style::Normal,
+    };
+    let id = store.db.query(&query)?;
+    let face = store.db.face(id)?;
+    let native_bold = face.weight.0 >= Weight::BOLD.0;
+    let index = face.index;
+    let bytes = store.db.with_face_data(id, |data, _| Arc::<[u8]>::from(data))?;
+    Some((bytes, index, native_bold))
+}
+
+fn load_font(name: &str, bold: bool) -> LoadedFont {
+    let store = font_store();
+    let key = (name.to_string(), bold);
+    if let Some(cached) = store.fonts.lock().unwrap().get(&key) {
+        return cached.clone();
+    }
+
+    let loaded = (|| {
+        if let Some(bytes) = builtin_bytes(name) {
+            let font = FontVec::try_from_vec(bytes.to_vec()).ok()?;
+            return Some(LoadedFont {
+                font: Arc::new(font),
+                native_bold: false,
+            });
+        }
+        if let Some((bytes, index, native_bold)) = load_system_face(name, bold) {
+            store
+                .bytes
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), bytes.clone());
+            let font = FontVec::try_from_vec_and_index(bytes.to_vec(), index).ok()?;
+            return Some(LoadedFont {
+                font: Arc::new(font),
+                native_bold,
+            });
+        }
+        None
+    })()
+    .unwrap_or_else(|| {
+        let font = FontVec::try_from_vec(FONT_SANS.to_vec()).expect("built-in Adwaita Sans");
+        LoadedFont {
+            font: Arc::new(font),
+            native_bold: false,
+        }
+    });
+
+    store.fonts.lock().unwrap().insert(key, loaded.clone());
+    loaded
+}
+
+fn coverage_u8(coverage: f32, anti_alias: bool) -> u8 {
+    if anti_alias {
+        (coverage.clamp(0.0, 1.0) * 255.0).round() as u8
+    } else if coverage >= 0.5 {
+        255
+    } else {
+        0
+    }
+}
+
+fn stamp_coverage(buf: &mut [u8], width: i32, height: i32, x: i32, y: i32, cov: u8) {
+    if cov == 0 || x < 0 || y < 0 || x >= width || y >= height {
+        return;
+    }
+    let i = (y * width + x) as usize;
+    buf[i] = buf[i].max(cov);
+}
+
+fn line_width(font: &FontVec, size: f32, line: &str) -> f32 {
+    let scaled = font.as_scaled(PxScale::from(size));
+    let mut width = 0.0;
+    let mut prev = None;
+    for c in line.chars() {
+        let id = scaled.glyph_id(c);
+        if let Some(prev_id) = prev {
+            width += scaled.kern(prev_id, id);
+        }
+        width += scaled.h_advance(id);
+        prev = Some(id);
+    }
+    width
+}
+
+fn is_blank(text: &str) -> bool {
+    text.chars().all(char::is_whitespace)
+}
+
+pub fn rasterize_text_to_premul(
+    text: &str,
+    style: &TextStyle,
+    color: [u8; 4],
+) -> Option<(i32, i32, Vec<u8>)> {
+    if is_blank(text) || !style.size_px.is_finite() || style.size_px <= 0.0 || color[3] == 0 {
+        return None;
+    }
+
+    let loaded = load_font(&style.font_name, style.bold);
+    let font = loaded.font.as_ref();
+    let size = style.size_px;
+    let scaled = font.as_scaled(PxScale::from(size));
+    let ascent = scaled.ascent();
+    let descent = scaled.descent();
+    let line_gap = scaled.line_gap();
+    let line_height = (ascent - descent + line_gap).max(size);
+
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut max_line_w = 0.0f32;
+    let widths: Vec<f32> = lines
+        .iter()
+        .map(|line| {
+            let w = line_width(font, size, line);
+            max_line_w = max_line_w.max(w);
+            w
+        })
+        .collect();
+
+    let synthetic_bold = style.bold && !loaded.native_bold;
+    let bold_pad = if synthetic_bold { 1.0 } else { 0.0 };
+    let pad = 2.0 + bold_pad;
+    let width = (max_line_w + pad * 2.0).ceil() as i32;
+    let height = (line_height * lines.len() as f32 + pad * 2.0).ceil() as i32;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    if width > MAX_TEXT_DIM || height > MAX_TEXT_DIM {
+        return None;
+    }
+
+    let mut coverage = vec![0u8; (width * height) as usize];
+    for (line_i, line) in lines.iter().enumerate() {
+        let line_w = widths[line_i];
+        let origin_x = match style.align {
+            TextAlign::Left => pad,
+            TextAlign::Center => pad + (max_line_w - line_w) * 0.5,
+            TextAlign::Right => pad + (max_line_w - line_w),
+        };
+        let baseline = pad + ascent + line_i as f32 * line_height;
+        let mut caret = origin_x;
+        let mut prev = None;
+        for c in line.chars() {
+            let id = scaled.glyph_id(c);
+            if let Some(prev_id) = prev {
+                caret += scaled.kern(prev_id, id);
+            }
+            let glyph = id.with_scale_and_position(PxScale::from(size), point(caret, baseline));
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                outlined.draw(|gx, gy, cov| {
+                    let cov_u8 = coverage_u8(cov, style.anti_alias);
+                    let x = bounds.min.x.floor() as i32 + gx as i32;
+                    let y = bounds.min.y.floor() as i32 + gy as i32;
+                    stamp_coverage(&mut coverage, width, height, x, y, cov_u8);
+                    if synthetic_bold {
+                        stamp_coverage(&mut coverage, width, height, x + 1, y, cov_u8);
+                    }
+                });
+            }
+            caret += scaled.h_advance(id);
+            prev = Some(id);
+        }
+    }
+
+    if coverage.iter().all(|&c| c == 0) {
+        return None;
+    }
+
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = -1;
+    let mut max_y = -1;
+    for y in 0..height {
+        for x in 0..width {
+            if coverage[(y * width + x) as usize] != 0 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if max_x < min_x {
+        return None;
+    }
+
+    let out_w = max_x - min_x + 1;
+    let out_h = max_y - min_y + 1;
+    let mut pixels = vec![0u8; (out_w * out_h * 4) as usize];
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let cov = coverage[((y + min_y) * width + (x + min_x)) as usize] as u32;
+            if cov == 0 {
+                continue;
+            }
+            let a = div255(cov * color[3] as u32) as u8;
+            if a == 0 {
+                continue;
+            }
+            let i = ((y * out_w + x) * 4) as usize;
+            pixels[i] = div255(color[0] as u32 * a as u32) as u8;
+            pixels[i + 1] = div255(color[1] as u32 * a as u32) as u8;
+            pixels[i + 2] = div255(color[2] as u32 * a as u32) as u8;
+            pixels[i + 3] = a;
+        }
+    }
+    Some((out_w, out_h, pixels))
+}
+
+fn blend_premul(dst: &mut [u8], src: [u8; 4]) {
+    let sa = src[3] as u32;
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    let inv = 255 - sa;
+    dst[0] = (src[0] as u32 + div255(dst[0] as u32 * inv)).min(255) as u8;
+    dst[1] = (src[1] as u32 + div255(dst[1] as u32 * inv)).min(255) as u8;
+    dst[2] = (src[2] as u32 + div255(dst[2] as u32 * inv)).min(255) as u8;
+    dst[3] = (sa + div255(dst[3] as u32 * inv)).min(255) as u8;
+}
+
+fn unpremul(p: [u8; 4]) -> [u8; 4] {
+    let a = p[3];
+    if a == 0 {
+        [0, 0, 0, 0]
+    } else if a == 255 {
+        p
+    } else {
+        [
+            ((p[0] as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8,
+            ((p[1] as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8,
+            ((p[2] as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8,
+            a,
+        ]
+    }
+}
+
+fn blend_alpha_lock(dst: &mut [u8], src: [u8; 4]) {
+    if dst[3] == 0 || src[3] == 0 {
+        return;
+    }
+    let straight = unpremul([dst[0], dst[1], dst[2], dst[3]]);
+    let src_s = unpremul(src);
+    let sa = src[3] as u32;
+    let inv = 255 - sa;
+    let r = div255(src_s[0] as u32 * sa + straight[0] as u32 * inv) as u8;
+    let g = div255(src_s[1] as u32 * sa + straight[1] as u32 * inv) as u8;
+    let b = div255(src_s[2] as u32 * sa + straight[2] as u32 * inv) as u8;
+    let a = dst[3] as u32;
+    dst[0] = div255(r as u32 * a) as u8;
+    dst[1] = div255(g as u32 * a) as u8;
+    dst[2] = div255(b as u32 * a) as u8;
+}
+
+pub fn stamp_text_onto_layer(
+    layer: &mut Layer,
+    x: i32,
+    y: i32,
+    text: &str,
+    style: &TextStyle,
+    color: [u8; 4],
+    clip: Option<&Selection>,
+    alpha_lock: bool,
+) -> Option<DirtyRect> {
+    let (rw, rh, data) = rasterize_text_to_premul(text, style, color)?;
+    let mut min_x = layer.width as i32;
+    let mut min_y = layer.height as i32;
+    let mut max_x = -1;
+    let mut max_y = -1;
+    for row in 0..rh {
+        let dy = y + row;
+        if dy < 0 || dy >= layer.height as i32 {
+            continue;
+        }
+        for col in 0..rw {
+            let dx = x + col;
+            if dx < 0 || dx >= layer.width as i32 {
+                continue;
+            }
+            if let Some(sel) = clip {
+                if !sel.contains_point(dx as f64, dy as f64) {
+                    continue;
+                }
+            }
+            let si = ((row * rw + col) * 4) as usize;
+            let src = [data[si], data[si + 1], data[si + 2], data[si + 3]];
+            if src[3] == 0 {
+                continue;
+            }
+            let di = layer.idx(dx as u32, dy as u32);
+            layer.pixels.edit(di..di + 4, |_, dst| {
+                if alpha_lock {
+                    blend_alpha_lock(dst, src);
+                } else {
+                    blend_premul(dst, src);
+                }
+            });
+            min_x = min_x.min(dx);
+            min_y = min_y.min(dy);
+            max_x = max_x.max(dx);
+            max_y = max_y.max(dy);
+        }
+    }
+    (max_x >= min_x).then_some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::Layer;
+
+    fn ink_bbox(pixels: &[u8], w: i32, h: i32) -> (i32, i32, i32, i32) {
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = -1;
+        let mut max_y = -1;
+        for y in 0..h {
+            for x in 0..w {
+                if pixels[((y * w + x) * 4 + 3) as usize] != 0 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
+    fn ink_mass(pixels: &[u8]) -> u32 {
+        pixels.chunks_exact(4).map(|px| px[3] as u32).sum()
+    }
+
+    #[test]
+    fn available_fonts_start_with_builtins() {
+        let names = available_font_names();
+        assert!(names.len() >= 2);
+        assert_eq!(names[0], "Adwaita Sans");
+        assert_eq!(names[1], "Adwaita Mono");
+        let mut rest = names[2..].to_vec();
+        rest.sort();
+        rest.dedup();
+        assert_eq!(&names[2..], rest.as_slice());
+    }
+
+    #[test]
+    fn rasterize_rejects_empty_whitespace_and_zero_size() {
+        let style = TextStyle::default();
+        assert!(rasterize_text_to_premul("", &style, [0, 0, 0, 255]).is_none());
+        assert!(rasterize_text_to_premul("   \n\t", &style, [0, 0, 0, 255]).is_none());
+        let mut tiny = style.clone();
+        tiny.size_px = 0.0;
+        assert!(rasterize_text_to_premul("A", &tiny, [0, 0, 0, 255]).is_none());
+        assert!(rasterize_text_to_premul("A", &style, [0, 0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn rasterize_premul_and_unknown_font_falls_back() {
+        let mut style = TextStyle::default();
+        style.font_name = "Definitely Missing Face 123".into();
+        let (w, h, px) = rasterize_text_to_premul("Hi", &style, [255, 0, 0, 255]).unwrap();
+        assert!(w > 0 && h > 0);
+        assert_eq!(px.len(), (w * h * 4) as usize);
+        let mut saw = false;
+        for chunk in px.chunks_exact(4) {
+            if chunk[3] == 255 {
+                assert_eq!(&chunk[..3], &[255, 0, 0]);
+                saw = true;
+            } else if chunk[3] > 0 {
+                assert!(chunk[0] <= chunk[3]);
+                saw = true;
+            }
+        }
+        assert!(saw);
+    }
+
+    #[test]
+    fn rasterize_alignment_and_multiline() {
+        let mut left = TextStyle::default();
+        left.align = TextAlign::Left;
+        let mut center = left.clone();
+        center.align = TextAlign::Center;
+        let mut right = left.clone();
+        right.align = TextAlign::Right;
+        let text = "I\nWWWW";
+        let (lw, lh, lp) = rasterize_text_to_premul(text, &left, [0, 0, 0, 255]).unwrap();
+        let (cw, ch, cp) = rasterize_text_to_premul(text, &center, [0, 0, 0, 255]).unwrap();
+        let (rw, rh, rp) = rasterize_text_to_premul(text, &right, [0, 0, 0, 255]).unwrap();
+        assert_eq!((lw, lh), (cw, ch));
+        assert_eq!((lw, lh), (rw, rh));
+        let (l0, _, _, _) = ink_bbox(&lp, lw, lh);
+        let (c0, _, _, _) = ink_bbox(&cp, cw, ch);
+        let (r0, _, _, _) = ink_bbox(&rp, rw, rh);
+        assert!(l0 <= c0 && c0 <= r0);
+        assert!(lh > left.size_px as i32);
+    }
+
+    #[test]
+    fn rasterize_non_aa_is_binary_and_bold_is_heavier() {
+        let mut aa = TextStyle::default();
+        aa.size_px = 28.0;
+        let mut no_aa = aa.clone();
+        no_aa.anti_alias = false;
+        let (_, _, aa_px) = rasterize_text_to_premul("Ag", &aa, [10, 20, 30, 255]).unwrap();
+        let (_, _, bin_px) = rasterize_text_to_premul("Ag", &no_aa, [10, 20, 30, 255]).unwrap();
+        assert!(aa_px.chunks_exact(4).any(|px| px[3] > 0 && px[3] < 255));
+        assert!(bin_px.chunks_exact(4).all(|px| px[3] == 0 || px[3] == 255));
+
+        let mut bold = aa.clone();
+        bold.bold = true;
+        let (_, _, bold_px) = rasterize_text_to_premul("Ag", &bold, [10, 20, 30, 255]).unwrap();
+        assert!(ink_mass(&bold_px) > ink_mass(&aa_px));
+    }
+
+    #[test]
+    fn stamp_text_respects_clip_and_alpha_lock() {
+        let style = TextStyle::default();
+        let mut layer = Layer::new(64, 32, "text");
+        let clip = Selection::Rect(0, 0, 8, 32);
+        let dirty = stamp_text_onto_layer(
+            &mut layer,
+            2,
+            2,
+            "Hello",
+            &style,
+            [0, 0, 255, 255],
+            Some(&clip),
+            false,
+        )
+        .unwrap();
+        assert!(dirty.0 + dirty.2 <= 8);
+        assert_eq!(layer.pixel_premul(20, 10)[3], 0);
+
+        let mut locked = Layer::new(64, 32, "lock");
+        stamp_text_onto_layer(
+            &mut locked,
+            2,
+            2,
+            "Hello",
+            &style,
+            [0, 255, 0, 255],
+            None,
+            true,
+        );
+        assert!(locked.pixels.iter().all(|&b| b == 0));
+
+        for y in 0..32 {
+            for x in 0..64 {
+                let i = locked.idx(x, y);
+                locked.pixels.edit(i..i + 4, |_, px| {
+                    px.copy_from_slice(&[40, 40, 40, 128]);
+                });
+            }
+        }
+        stamp_text_onto_layer(
+            &mut locked,
+            2,
+            2,
+            "Hello",
+            &style,
+            [0, 255, 0, 255],
+            None,
+            true,
+        )
+        .unwrap();
+        let mut changed = false;
+        for y in 0..32 {
+            for x in 0..64 {
+                let p = locked.pixel_premul(x, y);
+                assert_eq!(p[3], 128);
+                if p[1] > 40 {
+                    changed = true;
+                }
+            }
+        }
+        assert!(changed);
+    }
+}

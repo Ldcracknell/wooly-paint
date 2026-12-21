@@ -4,14 +4,37 @@ pub use super::pixels::LayerPixels;
 pub enum BlendMode {
     Normal,
     Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    SoftLight,
+    Difference,
     Add,
 }
 
 impl BlendMode {
+    pub const ALL: [BlendMode; 9] = [
+        Self::Normal,
+        Self::Multiply,
+        Self::Screen,
+        Self::Overlay,
+        Self::Darken,
+        Self::Lighten,
+        Self::SoftLight,
+        Self::Difference,
+        Self::Add,
+    ];
     pub fn as_str(self) -> &'static str {
         match self {
             BlendMode::Normal => "Normal",
             BlendMode::Multiply => "Multiply",
+            BlendMode::Screen => "Screen",
+            BlendMode::Overlay => "Overlay",
+            BlendMode::Darken => "Darken",
+            BlendMode::Lighten => "Lighten",
+            BlendMode::SoftLight => "Soft Light",
+            BlendMode::Difference => "Difference",
             BlendMode::Add => "Add",
         }
     }
@@ -21,7 +44,13 @@ impl BlendMode {
         match self {
             BlendMode::Normal => 0,
             BlendMode::Multiply => 1,
-            BlendMode::Add => 2,
+            BlendMode::Screen => 2,
+            BlendMode::Overlay => 3,
+            BlendMode::Darken => 4,
+            BlendMode::Lighten => 5,
+            BlendMode::SoftLight => 6,
+            BlendMode::Difference => 7,
+            BlendMode::Add => 8,
         }
     }
 
@@ -29,7 +58,13 @@ impl BlendMode {
     pub fn from_dropdown_index(idx: u32) -> Self {
         match idx {
             1 => BlendMode::Multiply,
-            2 => BlendMode::Add,
+            2 => BlendMode::Screen,
+            3 => BlendMode::Overlay,
+            4 => BlendMode::Darken,
+            5 => BlendMode::Lighten,
+            6 => BlendMode::SoftLight,
+            7 => BlendMode::Difference,
+            8 => BlendMode::Add,
             _ => BlendMode::Normal,
         }
     }
@@ -38,6 +73,12 @@ impl BlendMode {
         match self {
             BlendMode::Normal => "svg:src-over",
             BlendMode::Multiply => "svg:multiply",
+            BlendMode::Screen => "svg:screen",
+            BlendMode::Overlay => "svg:overlay",
+            BlendMode::Darken => "svg:darken",
+            BlendMode::Lighten => "svg:lighten",
+            BlendMode::SoftLight => "svg:soft-light",
+            BlendMode::Difference => "svg:difference",
             BlendMode::Add => "svg:plus",
         }
     }
@@ -45,6 +86,12 @@ impl BlendMode {
     pub fn from_ora(s: &str) -> Self {
         match s {
             "svg:multiply" => BlendMode::Multiply,
+            "svg:screen" => BlendMode::Screen,
+            "svg:overlay" => BlendMode::Overlay,
+            "svg:darken" => BlendMode::Darken,
+            "svg:lighten" => BlendMode::Lighten,
+            "svg:soft-light" => BlendMode::SoftLight,
+            "svg:difference" => BlendMode::Difference,
             "svg:plus" => BlendMode::Add,
             _ => BlendMode::Normal,
         }
@@ -61,6 +108,8 @@ pub struct Layer {
     pub opacity: f32,
     pub visible: bool,
     pub blend: BlendMode,
+    pub alpha_lock: bool,
+    pub locked: bool,
 }
 
 impl Layer {
@@ -73,10 +122,17 @@ impl Layer {
             opacity: 1.0,
             visible: true,
             blend: BlendMode::Normal,
+            alpha_lock: false,
+            locked: false,
         }
     }
 
-    pub(super) fn from_premul(width: u32, height: u32, name: impl Into<String>, pixels: Vec<u8>) -> Self {
+    pub(super) fn from_premul(
+        width: u32,
+        height: u32,
+        name: impl Into<String>,
+        pixels: Vec<u8>,
+    ) -> Self {
         let mut layer = Self::new(width, height, name);
         layer.pixels.copy_from_slice(&pixels);
         layer
@@ -105,28 +161,32 @@ mod tests {
     fn t01_blendmode_as_str() {
         assert_eq!(BlendMode::Normal.as_str(), "Normal");
         assert_eq!(BlendMode::Multiply.as_str(), "Multiply");
+        assert_eq!(BlendMode::Screen.as_str(), "Screen");
+        assert_eq!(BlendMode::Overlay.as_str(), "Overlay");
+        assert_eq!(BlendMode::Darken.as_str(), "Darken");
+        assert_eq!(BlendMode::Lighten.as_str(), "Lighten");
+        assert_eq!(BlendMode::SoftLight.as_str(), "Soft Light");
+        assert_eq!(BlendMode::Difference.as_str(), "Difference");
         assert_eq!(BlendMode::Add.as_str(), "Add");
     }
 
     #[test]
     fn t01_blendmode_dropdown_roundtrip() {
-        assert_eq!(BlendMode::Normal.dropdown_index(), 0);
-        assert_eq!(BlendMode::from_dropdown_index(0), BlendMode::Normal);
-        assert_eq!(BlendMode::Multiply.dropdown_index(), 1);
-        assert_eq!(BlendMode::from_dropdown_index(1), BlendMode::Multiply);
-        assert_eq!(BlendMode::Add.dropdown_index(), 2);
-        assert_eq!(BlendMode::from_dropdown_index(2), BlendMode::Add);
+        for (expected_idx, mode) in BlendMode::ALL.into_iter().enumerate() {
+            assert_eq!(mode.dropdown_index(), expected_idx as u32);
+            assert_eq!(BlendMode::from_dropdown_index(expected_idx as u32), mode);
+        }
         assert_eq!(BlendMode::from_dropdown_index(99), BlendMode::Normal);
     }
 
     #[test]
     fn t01_blendmode_ora_roundtrip() {
+        for mode in BlendMode::ALL {
+            assert_eq!(BlendMode::from_ora(mode.ora_composite_op()), mode);
+        }
         assert_eq!(BlendMode::Normal.ora_composite_op(), "svg:src-over");
-        assert_eq!(BlendMode::from_ora("svg:src-over"), BlendMode::Normal);
         assert_eq!(BlendMode::Multiply.ora_composite_op(), "svg:multiply");
-        assert_eq!(BlendMode::from_ora("svg:multiply"), BlendMode::Multiply);
         assert_eq!(BlendMode::Add.ora_composite_op(), "svg:plus");
-        assert_eq!(BlendMode::from_ora("svg:plus"), BlendMode::Add);
         assert_eq!(BlendMode::from_ora("unknown"), BlendMode::Normal);
     }
 
@@ -141,6 +201,8 @@ mod tests {
         assert_eq!(layer.opacity, 1.0);
         assert!(layer.visible);
         assert_eq!(layer.blend, BlendMode::Normal);
+        assert!(!layer.alpha_lock);
+        assert!(!layer.locked);
     }
 
     #[test]

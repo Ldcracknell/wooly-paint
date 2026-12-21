@@ -221,16 +221,23 @@ fn main() {
         ("eyedropper", "pipette.svg", 2.0, 22.0),
         // Pour / fill origin above drip.
         ("fill", "paint-bucket.svg", 10.5, 9.6),
+        ("gradient", "gradient.svg", 12.0, 12.0),
         // Slash endpoint at (2,22) — first click anchors the line here.
         ("line", "slash.svg", 2.0, 22.0),
+        ("curve", "spline.svg", 5.0, 19.0),
         // Outer top-left of the square stroke in the bitmap (~1px inset from centerline at (3,3)).
         ("rect", "square.svg", 2.0, 2.0),
         // Outer top-left of the circle stroke (fractional coords so 24px raster rounds to (4,4)).
         ("ellipse", "circle.svg", 0.6, 0.6),
+        ("polygon", "pentagon.svg", 12.0, 2.5),
+        ("text", "type.svg", 12.0, 12.0),
         // Marquee corner aligned with rect cursor.
         ("select", "square-dashed.svg", 2.0, 2.0),
+        ("select_ellipse", "circle-dashed.svg", 2.0, 2.0),
+        ("lasso", "lasso.svg", 5.0, 18.0),
         // Tip of wand shaft (path `m3 21 9-9` → (12,12)), not the sparkles centroid.
         ("wand", "wand.svg", 12.0, 12.0),
+        ("crop", "crop.svg", 6.0, 6.0),
         ("move", "move.svg", 12.0, 12.0),
         // Palm / grab centroid for pan.
         ("hand", "hand.svg", 12.0, 14.0),
@@ -316,6 +323,13 @@ fn main() {
         ("arrow_down", "arrow-down.svg"),
         ("merge", "merge.svg"),
         ("swap", "swap.svg"),
+        ("lock", "lock.svg"),
+        ("unlock", "unlock.svg"),
+        ("alpha_lock", "alpha-lock.svg"),
+        ("sliders", "sliders.svg"),
+        ("layers_flatten", "layers-flatten.svg"),
+        ("eraser_clear", "eraser-clear.svg"),
+        ("export", "download.svg"),
     ];
 
     for (alias, file) in menu_icons {

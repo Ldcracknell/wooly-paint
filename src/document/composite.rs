@@ -48,7 +48,13 @@ pub fn composite_layers_from_below_into(
     below: Option<&[u8]>,
 ) {
     composite_layers_from_below_region_into(
-        out, width, height, layers, active, below, (0, 0, width as i32, height as i32),
+        out,
+        width,
+        height,
+        layers,
+        active,
+        below,
+        (0, 0, width as i32, height as i32),
     );
 }
 
@@ -126,7 +132,9 @@ pub fn composite_layers_from_below_region_into(
     };
     let rows = &mut out[y * stride..(y + rh) * stride];
     if rw * rh >= PAR_REGION_PIXELS && rh >= 8 {
-        rows.par_chunks_exact_mut(stride).enumerate().for_each(render);
+        rows.par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(render);
     } else {
         rows.chunks_exact_mut(stride).enumerate().for_each(render);
     }
@@ -226,28 +234,54 @@ fn blend_premul_multiply_add_px(dst: &mut [u8], src: &[u8], op: f32, mode: Blend
     let da = dst[3] as f32;
 
     let (nr, ng, nb, na) = match mode {
-        // Premultiplied svg:multiply:
-        // C_out = C_s * C_d + C_s * (1 - a_d) + C_d * (1 - a_s)
-        // a_out = a_s + a_d * (1 - a_s)
-        BlendMode::Multiply => {
-            let inv_sa = 1.0 - sa * (1.0 / 255.0);
-            let inv_da = 1.0 - da * (1.0 / 255.0);
-            let r = sr * dr * (1.0 / 255.0) + sr * inv_da + dr * inv_sa;
-            let g = sg * dg * (1.0 / 255.0) + sg * inv_da + dg * inv_sa;
-            let b = sb * db * (1.0 / 255.0) + sb * inv_da + db * inv_sa;
-            let a = sa + da * inv_sa;
-            (r, g, b, a)
+        BlendMode::Add => (
+            (sr + dr).min(255.0),
+            (sg + dg).min(255.0),
+            (sb + db).min(255.0),
+            (sa + da).min(255.0),
+        ),
+        mode => {
+            let as_ = sa / 255.0;
+            let ad = da / 255.0;
+            let blend = |sp: f32, dp: f32| {
+                let cs = if as_ == 0.0 { 0.0 } else { sp / (255.0 * as_) };
+                let cb = if ad == 0.0 { 0.0 } else { dp / (255.0 * ad) };
+                let b = match mode {
+                    BlendMode::Multiply => cb * cs,
+                    BlendMode::Screen => cb + cs - cb * cs,
+                    BlendMode::Overlay => {
+                        if cb <= 0.5 {
+                            2.0 * cb * cs
+                        } else {
+                            1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+                        }
+                    }
+                    BlendMode::Darken => cb.min(cs),
+                    BlendMode::Lighten => cb.max(cs),
+                    BlendMode::Difference => (cb - cs).abs(),
+                    BlendMode::SoftLight => {
+                        if cs <= 0.5 {
+                            cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+                        } else {
+                            let d = if cb <= 0.25 {
+                                ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                            } else {
+                                cb.sqrt()
+                            };
+                            cb + (2.0 * cs - 1.0) * (d - cb)
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                sp * (1.0 - ad) + dp * (1.0 - as_) + 255.0 * as_ * ad * b
+            };
+            (
+                blend(sr, dr),
+                blend(sg, dg),
+                blend(sb, db),
+                (sa + da * (1.0 - sa / 255.0)),
+            )
         }
-        // Premultiplied svg:plus (linear dodge / additive):
-        // C_out = min(1, C_s + C_d), a_out = min(1, a_s + a_d)
-        BlendMode::Add => {
-            let r = (sr + dr).min(255.0);
-            let g = (sg + dg).min(255.0);
-            let b = (sb + db).min(255.0);
-            let a = (sa + da).min(255.0);
-            (r, g, b, a)
-        }
-        BlendMode::Normal => unreachable!("handled above"),
     };
 
     dst[0] = nr.round().clamp(0.0, 255.0) as u8;

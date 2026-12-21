@@ -39,6 +39,18 @@ impl ColorTheme {
     }
 }
 
+fn default_left_sidebar_width() -> f32 {
+    236.0
+}
+
+fn default_right_sidebar_width() -> f32 {
+    228.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct FileSettings {
     #[serde(default)]
@@ -57,6 +69,14 @@ struct FileSettings {
     gpu_compositing: bool,
     #[serde(default)]
     deleted_builtin_palettes: Vec<String>,
+    #[serde(default = "default_left_sidebar_width")]
+    left_sidebar_width: f32,
+    #[serde(default = "default_right_sidebar_width")]
+    right_sidebar_width: f32,
+    #[serde(default = "default_true")]
+    pressure_size: bool,
+    #[serde(default)]
+    pressure_opacity: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,11 +129,18 @@ fn tool_from_name(s: &str) -> Option<ToolKind> {
         "Eraser" => Some(ToolKind::Eraser),
         "Eyedropper" => Some(ToolKind::Eyedropper),
         "Fill" => Some(ToolKind::Fill),
+        "Gradient" => Some(ToolKind::Gradient),
         "Line" => Some(ToolKind::Line),
+        "Curve" => Some(ToolKind::Curve),
         "Rectangle" => Some(ToolKind::Rect),
         "Ellipse" => Some(ToolKind::Ellipse),
+        "Polygon" => Some(ToolKind::Polygon),
+        "Text" => Some(ToolKind::Text),
         "Select" => Some(ToolKind::SelectRect),
+        "Ellipse select" => Some(ToolKind::SelectEllipse),
+        "Lasso" => Some(ToolKind::SelectLasso),
         "Magic select" => Some(ToolKind::MagicSelect),
+        "Crop" => Some(ToolKind::Crop),
         "Move" => Some(ToolKind::Move),
         "Hand" => Some(ToolKind::Hand),
         _ => None,
@@ -182,6 +209,18 @@ fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (ColorTheme, bool) {
     let merged_presets = state.palette_book.merge_missing_builtin_presets();
     state.show_pixel_grid = parsed.show_pixel_grid;
     state.gpu_compositing = parsed.gpu_compositing;
+    state.left_sidebar_width = if parsed.left_sidebar_width.is_finite() {
+        parsed.left_sidebar_width.clamp(196.0, 360.0)
+    } else {
+        default_left_sidebar_width()
+    };
+    state.right_sidebar_width = if parsed.right_sidebar_width.is_finite() {
+        parsed.right_sidebar_width.clamp(196.0, 360.0)
+    } else {
+        default_right_sidebar_width()
+    };
+    state.pressure_size = parsed.pressure_size;
+    state.pressure_opacity = parsed.pressure_opacity;
     state.recent_files = parsed
         .recent_files
         .into_iter()
@@ -254,18 +293,30 @@ fn file_settings(state: &AppState) -> FileSettings {
         show_pixel_grid: state.show_pixel_grid,
         gpu_compositing: state.gpu_compositing,
         deleted_builtin_palettes: state.palette_book.deleted_builtin_palettes.clone(),
+        left_sidebar_width: state.left_sidebar_width.clamp(196.0, 360.0),
+        right_sidebar_width: state.right_sidebar_width.clamp(196.0, 360.0),
+        pressure_size: state.pressure_size,
+        pressure_opacity: state.pressure_opacity,
     }
 }
 
 /// Write current preferences to disk (best-effort; ignores I/O errors).
 pub fn persist(state: &AppState) {
-    let data = file_settings(state);
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    #[cfg(test)]
+    {
+        let _ = state;
+        return;
     }
-    if let Ok(json) = serde_json::to_string_pretty(&data) {
-        let _ = atomic_write(&path, &json);
+    #[cfg(not(test))]
+    {
+        let data = file_settings(state);
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&data) {
+            let _ = atomic_write(&path, &json);
+        }
     }
 }
 
@@ -284,21 +335,7 @@ mod tests {
 
     #[test]
     fn t04_tool_to_name_round_trip() {
-        let variants = [
-            ToolKind::Brush,
-            ToolKind::Pixel,
-            ToolKind::Eraser,
-            ToolKind::Eyedropper,
-            ToolKind::Fill,
-            ToolKind::Line,
-            ToolKind::Rect,
-            ToolKind::Ellipse,
-            ToolKind::SelectRect,
-            ToolKind::MagicSelect,
-            ToolKind::Move,
-            ToolKind::Hand,
-        ];
-        for tool in variants {
+        for tool in ToolKind::ALL {
             let name = tool_to_name(tool);
             assert_eq!(tool_from_name(name), Some(tool), "round-trip {tool:?}");
         }
@@ -383,9 +420,31 @@ mod tests {
             },
         ];
         let result = merge_keybinds(&stored);
-        assert_eq!(result.len(), 12);
+        assert_eq!(result.len(), ToolKind::ALL.len());
         assert_eq!(result[0], (ToolKind::Brush, Some('q')));
         assert_eq!(result[1], (ToolKind::Pixel, None));
+    }
+
+    #[test]
+    fn sidebar_widths_and_pressure_settings_round_trip_and_clamp() {
+        let mut state = AppState::new();
+        load_from_bytes(&mut state, b"{}");
+        assert_eq!(state.left_sidebar_width, 236.0);
+        assert_eq!(state.right_sidebar_width, 228.0);
+        assert!(state.pressure_size);
+        assert!(!state.pressure_opacity);
+
+        state.left_sidebar_width = 999.0;
+        state.right_sidebar_width = 50.0;
+        state.pressure_size = false;
+        state.pressure_opacity = true;
+        let bytes = serde_json::to_vec(&file_settings(&state)).unwrap();
+        let mut restored = AppState::new();
+        load_from_bytes(&mut restored, &bytes);
+        assert_eq!(restored.left_sidebar_width, 360.0);
+        assert_eq!(restored.right_sidebar_width, 196.0);
+        assert!(!restored.pressure_size);
+        assert!(restored.pressure_opacity);
     }
 
     #[test]
