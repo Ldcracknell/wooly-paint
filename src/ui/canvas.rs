@@ -1035,8 +1035,15 @@ impl CanvasViewState {
                                 .hint_text("Type text…"),
                         );
                         if draft.focus_requested {
-                            edit.request_focus();
-                            draft.focus_requested = false;
+                            let placing_button_down = ui.input(|i| i.pointer.primary_down());
+                            if !placing_button_down {
+                                // Request after TextEdit has processed the release frame, so
+                                // the placing click cannot immediately move focus elsewhere.
+                                edit.request_focus();
+                                draft.focus_requested = false;
+                            } else {
+                                ui.ctx().request_repaint();
+                            }
                         }
                         if ui.input(|i| {
                             (i.modifiers.ctrl || i.modifiers.command)

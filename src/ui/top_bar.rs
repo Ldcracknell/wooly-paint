@@ -432,7 +432,13 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
                 TopBarAction::FilterInvert,
                 actions,
             );
-            menu_item(ui, "Desaturate", "", TopBarAction::FilterDesaturate, actions);
+            menu_item(
+                ui,
+                "Black and White",
+                "",
+                TopBarAction::FilterDesaturate,
+                actions,
+            );
             ui.separator();
             menu_item(
                 ui,

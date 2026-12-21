@@ -3037,6 +3037,37 @@ mod visual_tests {
     }
 
     #[test]
+    fn qa_text_tool_focuses_inline_editor_after_placement_click() {
+        let mut state = AppState::new();
+        state.doc = Document::new(160, 120);
+        state.active_tab_needs_fit = true;
+        state.tool = ToolKind::Text;
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+
+        let click_pos = canvas_doc_to_screen(harness.state(), 40.0, 40.0);
+        pointer_click(&mut harness, click_pos);
+        let draft = harness
+            .state()
+            .state
+            .text_draft
+            .as_ref()
+            .expect("placing text should open the inline editor");
+        assert!(
+            !draft.focus_requested,
+            "focus should be requested once the placement click is released"
+        );
+
+        harness.event(egui::Event::Text("Typed".to_owned()));
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().state.text_draft.as_ref().unwrap().text,
+            "Typed",
+            "typing after placement should go directly into the text draft"
+        );
+    }
+
+    #[test]
     fn qa_menu_click_does_not_paint_canvas() {
         let mut state = AppState::new();
         state.doc = Document::new(160, 120);

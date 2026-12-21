@@ -1605,6 +1605,40 @@ fn show_flatten_save_warning(
     outcome
 }
 
+const LIVE_FILTER_LABEL_WIDTH: f32 = 80.0;
+const LIVE_FILTER_SLIDER_WIDTH: f32 = 160.0;
+const LIVE_FILTER_VALUE_WIDTH: f32 = 56.0;
+const LIVE_FILTER_ROW_HEIGHT: f32 = 18.0;
+
+fn live_filter_slider_row(
+    ui: &mut Ui,
+    theme: &ThemeColors,
+    label: &str,
+    add_slider: impl FnOnce(&mut Ui) -> (egui::Response, f64, String),
+) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [LIVE_FILTER_LABEL_WIDTH, LIVE_FILTER_ROW_HEIGHT],
+            egui::Label::new(egui::RichText::new(label).color(theme.text_secondary))
+                .halign(egui::Align::LEFT)
+                .truncate(),
+        );
+        let (slider, slider_value, value_text) = add_slider(ui);
+        slider.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), slider_value, label));
+        ui.add_sized(
+            [LIVE_FILTER_VALUE_WIDTH, LIVE_FILTER_ROW_HEIGHT],
+            egui::Label::new(
+                egui::RichText::new(value_text)
+                    .size(12.0)
+                    .color(theme.text_secondary)
+                    .monospace(),
+            )
+            .halign(egui::Align::RIGHT)
+            .truncate(),
+        );
+    });
+}
+
 fn filter_int_slider_row(
     ui: &mut Ui,
     theme: &ThemeColors,
@@ -1614,17 +1648,16 @@ fn filter_int_slider_row(
     max: i32,
     suffix: &str,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).color(theme.text_secondary));
+    live_filter_slider_row(ui, theme, label, |ui| {
         let mut stepped = value.round() as i32;
-        widgets::darkline_slider(ui, theme, &mut stepped, min, max, 140.0);
+        let response =
+            widgets::darkline_slider(ui, theme, &mut stepped, min, max, LIVE_FILTER_SLIDER_WIDTH);
         *value = stepped.clamp(min, max) as f32;
-        ui.label(
-            egui::RichText::new(format!("{}{suffix}", *value as i32))
-                .size(12.0)
-                .color(theme.text_secondary)
-                .monospace(),
-        );
+        (
+            response,
+            *value as f64,
+            format!("{}{suffix}", *value as i32),
+        )
     });
 }
 
@@ -1738,17 +1771,12 @@ fn show_gaussian_blur(
     last_applied: &mut f32,
 ) -> DialogOutcome {
     heading(ui, theme, "Gaussian Blur");
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Radius").color(theme.text_secondary));
+    live_filter_slider_row(ui, theme, "Radius", |ui| {
         let mut steps = (*radius * 2.0).round() as i32;
-        widgets::darkline_slider(ui, theme, &mut steps, 0, 64, 140.0);
+        let response =
+            widgets::darkline_slider(ui, theme, &mut steps, 0, 64, LIVE_FILTER_SLIDER_WIDTH);
         *radius = (steps.clamp(0, 64) as f32) * 0.5;
-        ui.label(
-            egui::RichText::new(format!("{:.1} px", *radius))
-                .size(12.0)
-                .color(theme.text_secondary)
-                .monospace(),
-        );
+        (response, *radius as f64, format!("{:.1} px", *radius))
     });
     match live_filter_actions(ui, ctx, theme, || {
         *radius = 0.0;
@@ -2077,6 +2105,136 @@ mod tests {
                     last_action: DialogOutcome::KeepOpen,
                 },
             )
+    }
+
+    fn live_filter_slider_rects(
+        harness: &mut egui_kittest::Harness<'static, DialogHarnessState>,
+    ) -> Vec<egui::Rect> {
+        use egui_kittest::kittest::Queryable;
+
+        super::super::theme::apply_theme(&harness.ctx, &ThemeColors::dark());
+        harness.step();
+        harness.step();
+        let mut rects: Vec<egui::Rect> = harness
+            .get_all_by_role(egui::Role::Slider)
+            .map(|node| node.rect())
+            .collect();
+        rects.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        rects
+    }
+
+    fn assert_slider_x_aligned(rects: &[egui::Rect], expected_count: usize, dialog: &str) {
+        assert_eq!(
+            rects.len(),
+            expected_count,
+            "{dialog} should expose {expected_count} slider widgets"
+        );
+        let first = rects[0];
+        for (index, rect) in rects.iter().enumerate() {
+            assert!(
+                (rect.min.x - first.min.x).abs() <= 0.5,
+                "{dialog} slider {index} min.x {} != {}",
+                rect.min.x,
+                first.min.x
+            );
+            assert!(
+                (rect.max.x - first.max.x).abs() <= 0.5,
+                "{dialog} slider {index} max.x {} != {}",
+                rect.max.x,
+                first.max.x
+            );
+            assert!(
+                (rect.width() - LIVE_FILTER_SLIDER_WIDTH).abs() <= 0.5,
+                "{dialog} slider {index} width {} != {LIVE_FILTER_SLIDER_WIDTH}",
+                rect.width()
+            );
+        }
+    }
+
+    #[test]
+    fn live_filter_sliders_share_aligned_x_bounds() {
+        let mut brightness = live_filter_harness(ModalDialog::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            last_applied: (0.0, 0.0),
+        });
+        let brightness_rects = live_filter_slider_rects(&mut brightness);
+        assert_slider_x_aligned(&brightness_rects, 2, "Brightness / Contrast");
+
+        let mut hue = live_filter_harness(ModalDialog::HueSaturation {
+            hue: 0.0,
+            saturation: 0.0,
+            lightness: 0.0,
+            last_applied: (0.0, 0.0, 0.0),
+        });
+        let hue_rects = live_filter_slider_rects(&mut hue);
+        assert_slider_x_aligned(&hue_rects, 3, "Hue / Saturation");
+
+        let mut blur = live_filter_harness(ModalDialog::GaussianBlur {
+            radius: 0.0,
+            last_applied: 0.0,
+        });
+        let blur_rects = live_filter_slider_rects(&mut blur);
+        assert_slider_x_aligned(&blur_rects, 1, "Gaussian Blur");
+
+        let reference = brightness_rects[0];
+        for (dialog, rects) in [
+            ("Hue / Saturation", hue_rects.as_slice()),
+            ("Gaussian Blur", blur_rects.as_slice()),
+        ] {
+            for (index, rect) in rects.iter().enumerate() {
+                assert!(
+                    (rect.min.x - reference.min.x).abs() <= 0.5,
+                    "{dialog} slider {index} min.x {} != Brightness / Contrast {}",
+                    rect.min.x,
+                    reference.min.x
+                );
+                assert!(
+                    (rect.max.x - reference.max.x).abs() <= 0.5,
+                    "{dialog} slider {index} max.x {} != Brightness / Contrast {}",
+                    rect.max.x,
+                    reference.max.x
+                );
+            }
+        }
+
+        brightness.ctx.fonts_mut(|fonts| {
+            for label in [
+                "Brightness",
+                "Contrast",
+                "Hue",
+                "Saturation",
+                "Lightness",
+                "Radius",
+            ] {
+                let width = fonts
+                    .layout_no_wrap(
+                        label.to_owned(),
+                        egui::FontId::proportional(13.0),
+                        egui::Color32::WHITE,
+                    )
+                    .size()
+                    .x;
+                assert!(
+                    width <= LIVE_FILTER_LABEL_WIDTH,
+                    "label {label:?} width {width} exceeds {LIVE_FILTER_LABEL_WIDTH}"
+                );
+            }
+            for value in ["-180°", "-100", "100", "32.0 px"] {
+                let width = fonts
+                    .layout_no_wrap(
+                        value.to_owned(),
+                        egui::FontId::monospace(12.0),
+                        egui::Color32::WHITE,
+                    )
+                    .size()
+                    .x;
+                assert!(
+                    width <= LIVE_FILTER_VALUE_WIDTH,
+                    "value {value:?} width {width} exceeds {LIVE_FILTER_VALUE_WIDTH}"
+                );
+            }
+        });
     }
 
     #[test]
