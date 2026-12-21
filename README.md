@@ -1,8 +1,11 @@
 # wooly-paint
 
-a small paint program. rewritten in egui for 2.0 (it was gtk4 before).
+paint program. written in egui for 2.0 (was gtk4 before).
 
-made almost entirely with ai (cursor composer 2, opus, gpt 5.5, gemini neon, [local-swarm](https://github.com/Ldcracknell/local-swarm)). i have not read a single line of the code. mostly tested on arch, barely on windows.
+made entirely with ai. old wooly paint was a mix of cursor composer 2, opus, gpt 5.5, gemini neon and [local-swarm](https://github.com/Ldcracknell/local-swarm) subagents. 
+
+the rewrite was neon orchestrating grok 4.7, luna 6, and [local-swarm](https://github.com/Ldcracknell/local-swarm) agents. lots of optimisation with astra 6.3 which used all my usage up. im getting so agentic with it.
+i have not read a single line of the code. mostly tested on arch, barely on windows.
 
 ![wooly-paint](./src/assets/gui-example.png)
 
@@ -16,11 +19,12 @@ made almost entirely with ai (cursor composer 2, opus, gpt 5.5, gemini neon, [lo
 - palettes, with import / export of hex files
 - open png, jpg, webp, gif, bmp, ora. save as png or ora (ora keeps layers)
 - custom keybinds, pixel grid, rotate / flip canvas
+- GPU compositing option
 - checks github for updates
 
 ## install
 
-grab the linux `.tar.gz` or windows `.zip` from [releases](https://github.com/Ldcracknell/wooly-paint/releases).
+get the linux `.tar.gz` or windows `.zip` from [releases](https://github.com/Ldcracknell/wooly-paint/releases).
 
 ## build
 
