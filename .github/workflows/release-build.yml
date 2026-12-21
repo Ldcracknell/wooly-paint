@@ -32,27 +32,15 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    defaults:
-      run:
-        shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-rust
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-gtk4
-            mingw-w64-ucrt-x86_64-libadwaita
-            mingw-w64-ucrt-x86_64-pkgconf
-            zip
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Build and package
         env:
           RUST_BACKTRACE: 1
+        shell: bash
         run: |
           cd "${GITHUB_WORKSPACE}"
           cargo build --verbose --release

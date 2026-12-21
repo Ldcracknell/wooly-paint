@@ -48,8 +48,8 @@ cat > "$DESKTOP" <<EOF
 Type=Application
 Name=Wooly Paint
 Comment=Raster paint
-Exec=$BIN %F
-TryExec=$BIN
+Exec="$BIN" %F
+TryExec="$BIN"
 Icon=$ICON_DEST
 Path=$WORK_DIR
 Terminal=false
