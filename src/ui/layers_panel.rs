@@ -3,9 +3,13 @@
 use super::theme::ThemeColors;
 use super::widgets;
 use crate::assets_embed::{IconAtlas, UiIcon};
-use crate::document::BlendMode;
+use crate::document::{BlendMode, Layer};
 use crate::state::AppState;
-use egui::{Sense, Stroke, Vec2};
+use egui::{Color32, ColorImage, CornerRadius, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
+
+const THUMB_PX: usize = 26;
+const CHECKER_LIGHT: Color32 = Color32::from_rgb(158, 158, 158);
+const CHECKER_DARK: Color32 = Color32::from_rgb(97, 97, 97);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayersAction {
@@ -18,11 +22,27 @@ pub enum LayersAction {
     CommitFloatingFirst,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone)]
 pub struct LayersPanelState {
     renaming_layer: Option<usize>,
     rename_buf: String,
     rename_just_started: bool,
+    thumbs: Vec<Option<TextureHandle>>,
+    thumb_tab_id: u64,
+    thumb_revision: u64,
+}
+
+impl Default for LayersPanelState {
+    fn default() -> Self {
+        Self {
+            renaming_layer: None,
+            rename_buf: String::new(),
+            rename_just_started: false,
+            thumbs: Vec::new(),
+            thumb_tab_id: u64::MAX,
+            thumb_revision: u64::MAX,
+        }
+    }
 }
 
 impl LayersPanelState {
@@ -52,6 +72,8 @@ impl LayersPanelState {
         let mut action = LayersAction::None;
 
         ui.set_max_width(ui.available_width());
+        self.sync_thumbnails(ui.ctx(), state);
+
         ui.horizontal(|ui| {
             widgets::section_label(ui, theme, "LAYERS");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -69,7 +91,7 @@ impl LayersPanelState {
         }
         ui.add_space(6.0);
 
-        let action_bar_h = 36.0;
+        let action_bar_h = 40.0;
         let list_h = (ui.available_height() - action_bar_h).max(48.0);
         egui::ScrollArea::vertical()
             .max_height(list_h)
@@ -86,10 +108,44 @@ impl LayersPanelState {
             });
 
         ui.add_space(4.0);
+        let (sep_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().hline(
+            sep_rect.x_range(),
+            sep_rect.center().y,
+            Stroke::new(1.0, theme.border_subtle),
+        );
+        ui.add_space(4.0);
         if let Some(next) = self.action_bar(ui, state, atlas, theme) {
             action = next;
         }
         action
+    }
+
+    fn sync_thumbnails(&mut self, ctx: &egui::Context, state: &AppState) {
+        let len = state.doc.layers.len();
+        if self.thumb_tab_id == state.active_tab_id
+            && self.thumb_revision == state.document_visual_revision
+            && self.thumbs.len() == len
+        {
+            return;
+        }
+        self.thumbs.resize(len, None);
+        for (i, layer) in state.doc.layers.iter().enumerate() {
+            let img = build_layer_thumbnail(layer, THUMB_PX);
+            match self.thumbs[i].as_mut() {
+                Some(handle) => handle.set(img, TextureOptions::LINEAR),
+                None => {
+                    self.thumbs[i] = Some(ctx.load_texture(
+                        format!("layer_thumb_{i}"),
+                        img,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+        self.thumb_tab_id = state.active_tab_id;
+        self.thumb_revision = state.document_visual_revision;
     }
 
     fn active_properties(
@@ -107,11 +163,16 @@ impl LayersPanelState {
         let mut changed = false;
 
         widgets::hairline_frame(theme).show(ui, |ui| {
+            let prop_label_w = 46.0;
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Blend")
-                        .size(11.0)
-                        .color(theme.text_muted),
+                let (label_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(prop_label_w, 22.0), Sense::hover());
+                ui.painter().text(
+                    egui::pos2(label_rect.left(), label_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Blend",
+                    egui::FontId::proportional(11.0),
+                    theme.text_muted,
                 );
                 let combo_w = (ui.available_width() - 2.0).max(48.0);
                 egui::ComboBox::from_id_salt("layer_blend")
@@ -124,19 +185,19 @@ impl LayersPanelState {
                     });
             });
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Opacity")
-                        .size(11.0)
-                        .color(theme.text_muted),
+                let (label_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(prop_label_w, 18.0), Sense::hover());
+                ui.painter().text(
+                    egui::pos2(label_rect.left(), label_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Opacity",
+                    egui::FontId::proportional(11.0),
+                    theme.text_muted,
                 );
-                let pct_w = 36.0;
-                let slider_w = (ui.available_width() - pct_w - 8.0).max(40.0);
-                ui.spacing_mut().slider_width = slider_w;
-                let slider = ui.add(
-                    egui::Slider::new(&mut opacity_pct, 0..=100)
-                        .show_value(false)
-                        .trailing_fill(true),
-                );
+                let pct_w = 34.0;
+                let slider_w = (ui.available_width() - pct_w - 6.0).max(40.0);
+                let slider =
+                    widgets::darkline_slider(ui, theme, &mut opacity_pct, 0, 100, slider_w);
                 ui.label(
                     egui::RichText::new(format!("{opacity_pct}%"))
                         .size(11.0)
@@ -192,10 +253,29 @@ impl LayersPanelState {
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let eye = if visible { UiIcon::Eye } else { UiIcon::EyeOff };
                 if widgets::icon_button(ui, atlas, theme, eye, false, "Visibility").clicked() {
                     toggle_vis = true;
+                }
+
+                let (thumb_rect, thumb_resp) =
+                    ui.allocate_exact_size(Vec2::splat(THUMB_PX as f32), Sense::click());
+                paint_thumb_checkerboard(ui.painter(), thumb_rect, 4.0);
+                if let Some(Some(tex)) = self.thumbs.get(index) {
+                    egui::Image::from_texture(tex)
+                        .fit_to_exact_size(thumb_rect.size())
+                        .corner_radius(4.0)
+                        .paint_at(ui, thumb_rect);
+                }
+                ui.painter().rect_stroke(
+                    thumb_rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0, theme.border_subtle),
+                    StrokeKind::Inside,
+                );
+                if thumb_resp.clicked() {
+                    select = true;
                 }
 
                 let badge = layer_badge(opacity, blend);
@@ -210,7 +290,7 @@ impl LayersPanelState {
                         )
                         .size()
                         .x
-                        + 4.0
+                        + 6.0
                 };
                 let name_w = (ui.available_width() - badge_w).max(24.0);
 
@@ -320,9 +400,7 @@ impl LayersPanelState {
         let active = state.doc.active_layer;
         let len = state.doc.layers.len();
         ui.horizontal(|ui| {
-            if widgets::icon_button(ui, atlas, theme, UiIcon::Plus, false, "Add layer").clicked() {
-                action = Some(self.add_layer(state));
-            }
+            ui.spacing_mut().item_spacing.x = 4.0;
             if widgets::icon_button(ui, atlas, theme, UiIcon::Copy, false, "Duplicate layer")
                 .clicked()
             {
@@ -358,12 +436,14 @@ impl LayersPanelState {
                     action = Some(self.merge_down(state));
                 }
             });
-            ui.add_enabled_ui(len > 1, |ui| {
-                if widgets::icon_button(ui, atlas, theme, UiIcon::Trash, false, "Delete layer")
-                    .clicked()
-                {
-                    action = Some(self.request_delete(state));
-                }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(len > 1, |ui| {
+                    if widgets::icon_button(ui, atlas, theme, UiIcon::Trash, false, "Delete layer")
+                        .clicked()
+                    {
+                        action = Some(self.request_delete(state));
+                    }
+                });
             });
         });
         action
@@ -537,6 +617,79 @@ fn layer_badge(opacity: f32, blend: BlendMode) -> String {
         BlendMode::Normal => {}
     }
     parts.join(" · ")
+}
+
+fn paint_thumb_checkerboard(painter: &egui::Painter, rect: egui::Rect, cell: f32) {
+    painter.rect_filled(rect, CornerRadius::same(4), CHECKER_LIGHT);
+    let mut y = rect.top();
+    let mut row = 0i32;
+    while y < rect.bottom() {
+        let mut x = rect.left();
+        let mut col = 0i32;
+        let y2 = (y + cell).min(rect.bottom());
+        while x < rect.right() {
+            if (row + col) % 2 == 1 {
+                let x2 = (x + cell).min(rect.right());
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x, y), egui::pos2(x2, y2)),
+                    0.0,
+                    CHECKER_DARK,
+                );
+            }
+            x += cell;
+            col += 1;
+        }
+        y += cell;
+        row += 1;
+    }
+}
+
+fn build_layer_thumbnail(layer: &Layer, size: usize) -> ColorImage {
+    let mut out = vec![0u8; size * size * 4];
+    let lw = layer.width as usize;
+    let lh = layer.height as usize;
+    if lw == 0 || lh == 0 || layer.pixels.len() < lw * lh * 4 {
+        return ColorImage::from_rgba_premultiplied([size, size], &out);
+    }
+
+    let scale = (size as f32 / lw as f32).min(size as f32 / lh as f32);
+    let dw = (lw as f32 * scale).round().max(1.0) as usize;
+    let dh = (lh as f32 * scale).round().max(1.0) as usize;
+    let ox = (size.saturating_sub(dw)) / 2;
+    let oy = (size.saturating_sub(dh)) / 2;
+
+    for dy in 0..dh {
+        let sy0 = (dy * lh) / dh;
+        let sy1 = (((dy + 1) * lh) / dh).max(sy0 + 1).min(lh);
+        for dx in 0..dw {
+            let sx0 = (dx * lw) / dw;
+            let sx1 = (((dx + 1) * lw) / dw).max(sx0 + 1).min(lw);
+            let mut sum_r = 0u32;
+            let mut sum_g = 0u32;
+            let mut sum_b = 0u32;
+            let mut sum_a = 0u32;
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                let row = sy * lw;
+                for sx in sx0..sx1 {
+                    let i = (row + sx) * 4;
+                    sum_r += layer.pixels[i] as u32;
+                    sum_g += layer.pixels[i + 1] as u32;
+                    sum_b += layer.pixels[i + 2] as u32;
+                    sum_a += layer.pixels[i + 3] as u32;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let di = ((oy + dy) * size + (ox + dx)) * 4;
+                out[di] = (sum_r / count) as u8;
+                out[di + 1] = (sum_g / count) as u8;
+                out[di + 2] = (sum_b / count) as u8;
+                out[di + 3] = (sum_a / count) as u8;
+            }
+        }
+    }
+    ColorImage::from_rgba_premultiplied([size, size], &out)
 }
 
 #[cfg(test)]

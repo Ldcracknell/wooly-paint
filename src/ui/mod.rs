@@ -140,6 +140,7 @@ impl WoolyApp {
         if !shortcuts_blocked {
             self.handle_shortcuts(&ctx);
         }
+        self.handle_csd_resize(&ctx, self.modal.is_some());
 
         let theme = self.theme;
         let mut actions = Vec::new();
@@ -157,7 +158,6 @@ impl WoolyApp {
                     &mut self.state,
                     &mut self.atlas,
                     &theme,
-                    self.layers_open,
                     &mut actions,
                 );
             });
@@ -273,6 +273,7 @@ impl WoolyApp {
                                     &mut self.atlas,
                                     &theme,
                                     self.sidebar_open,
+                                    self.layers_open,
                                     &mut actions,
                                 );
                             });
@@ -347,8 +348,65 @@ impl WoolyApp {
         if self.toast.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            let border = ctx.content_rect();
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("csd_window_border"),
+            ))
+            .rect_stroke(
+                border,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.0, theme.border_subtle),
+                egui::StrokeKind::Inside,
+            );
+        }
+
         if self.io.has_in_flight_saves() {
             ctx.request_repaint();
+        }
+    }
+
+    fn handle_csd_resize(&self, ctx: &egui::Context, modal_open: bool) {
+        if modal_open
+            || ctx.input(|i| i.viewport().maximized.unwrap_or(false))
+            || self.state.brush_stroke_in_progress
+            || self.state.active_drag_tool.is_some()
+        {
+            return;
+        }
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let rect = ctx.content_rect();
+        if !rect.is_positive() {
+            return;
+        }
+        const EDGE: f32 = 5.0;
+        const TOP_EDGE: f32 = 3.0;
+        let left = (pos.x - rect.left()).abs() <= EDGE;
+        let right = (rect.right() - pos.x).abs() <= EDGE;
+        let top = (pos.y - rect.top()).abs() <= TOP_EDGE;
+        let bottom = (rect.bottom() - pos.y).abs() <= EDGE;
+
+        let dir = match (left, right, top, bottom) {
+            (true, false, true, false) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+            (false, true, true, false) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+            (true, false, false, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+            (false, true, false, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+            (true, false, false, false) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+            (false, true, false, false) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+            (false, false, true, false) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+            (false, false, false, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+            _ => None,
+        };
+        if let Some((resize_dir, cursor)) = dir {
+            if !ctx.egui_is_using_pointer() {
+                ctx.set_cursor_icon(cursor);
+                if ctx.input(|i| i.pointer.primary_pressed()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+                }
+            }
         }
     }
 
