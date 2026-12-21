@@ -1,5 +1,6 @@
 //! egui application shell: Darkline layout skeleton around [`AppState`].
 
+pub mod canvas;
 mod theme;
 mod widgets;
 
@@ -33,6 +34,7 @@ const TOOLS: [ToolKind; 12] = [
 
 pub struct WoolyApp {
     pub state: AppState,
+    canvas: canvas::CanvasViewState,
     atlas: IconAtlas,
     theme: ThemeColors,
     layers_open: bool,
@@ -50,6 +52,7 @@ impl WoolyApp {
         apply_theme(&cc.egui_ctx, &theme);
         Self {
             state,
+            canvas: canvas::CanvasViewState::new(),
             atlas: IconAtlas::new(),
             theme,
             layers_open: true,
@@ -64,6 +67,7 @@ impl WoolyApp {
         let theme = ThemeColors::dark();
         Self {
             state,
+            canvas: canvas::CanvasViewState::new(),
             atlas: IconAtlas::new(),
             theme,
             layers_open: true,
@@ -136,7 +140,10 @@ impl eframe::App for WoolyApp {
                             modified,
                         );
                         if resp.clicked() {
-                            self.state.switch_to_tab(id);
+                            canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+                            if self.state.switch_to_tab(id) {
+                                self.canvas.invalidate_textures();
+                            }
                         }
                     }
                     if widgets::icon_button(
@@ -149,12 +156,14 @@ impl eframe::App for WoolyApp {
                     )
                     .clicked()
                     {
+                        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
                         self.state.add_tab(
                             crate::document::Document::new(800, 600),
                             false,
                             false,
                             true,
                         );
+                        self.canvas.invalidate_textures();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if widgets::icon_button(
@@ -200,7 +209,7 @@ impl eframe::App for WoolyApp {
                                 )
                                 .clicked()
                                 {
-                                    self.state.tool = tool;
+                                    canvas::CanvasViewState::switch_tool(&mut self.state, tool);
                                 }
                                 if i % 4 == 3 {
                                     ui.end_row();
@@ -342,7 +351,11 @@ impl eframe::App for WoolyApp {
                         )
                         .clicked()
                         {
-                            self.state.zoom = (self.state.zoom / 1.25).clamp(0.05, 32.0);
+                            canvas::CanvasViewState::zoom_step(
+                                &mut self.state,
+                                self.canvas.last_viewport_rect,
+                                1.0 / 1.25,
+                            );
                         }
                         ui.label(
                             egui::RichText::new(format!("{:.0}%", self.state.zoom * 100.0))
@@ -359,7 +372,11 @@ impl eframe::App for WoolyApp {
                         )
                         .clicked()
                         {
-                            self.state.zoom = (self.state.zoom * 1.25).clamp(0.05, 32.0);
+                            canvas::CanvasViewState::zoom_step(
+                                &mut self.state,
+                                self.canvas.last_viewport_rect,
+                                1.25,
+                            );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if widgets::icon_button(
@@ -377,19 +394,14 @@ impl eframe::App for WoolyApp {
                         });
                     });
                     ui.add_space(6.0);
-                    let well = ui.available_rect_before_wrap();
-                    ui.painter()
-                        .rect_filled(well, 6.0, theme.canvas_well);
-                    ui.allocate_rect(well, egui::Sense::hover());
-                    ui.painter().text(
-                        well.center(),
-                        egui::Align2::CENTER_CENTER,
-                        format!(
-                            "{}×{}  ·  canvas placeholder",
-                            self.state.doc.width, self.state.doc.height
-                        ),
-                        egui::FontId::proportional(13.0),
-                        theme.text_muted,
+                    let space_held = ui.input(|i| i.key_down(egui::Key::Space));
+                    let _outcome = self.canvas.show_canvas(
+                        ui,
+                        &mut self.state,
+                        &mut self.atlas,
+                        &theme,
+                        false,
+                        space_held,
                     );
                 });
             });

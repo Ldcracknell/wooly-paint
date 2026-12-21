@@ -1,0 +1,2085 @@
+//! GPU-backed canvas viewport: composite upload, overlays, and all 12 tools.
+
+use crate::assets_embed::IconAtlas;
+use crate::document::{composite_layers_from_below_region_into, composite_layers_into};
+use crate::floating::{
+    self, apply_floating_resize_corner, apply_floating_resize_edge, float_press_at,
+    floating_image_to_doc_matrix, floating_quad_and_uvs, floating_rotate_handle_doc,
+    floating_transform_center, rasterize_floating_to_premul_clipped, FloatPress, FLOAT_HANDLE_PX,
+};
+use crate::selection::{region_mask_outline_segments, Selection};
+use crate::state::{AppState, ColorSlot, FloatingDrag, FloatingSelection};
+use crate::tools::{
+    clear_rect, clear_region_masked_rect, copy_rect, copy_region_masked, draw_ellipse,
+    draw_line_capsule, draw_rect_outline, flood_fill, flood_select_mask, paste_rect,
+    sample_composite_premul, stamp_circle_cached, stamp_square, stroke_line_spaced_cached,
+    stroke_line_square, stroke_quadratic_spaced_cached, ToolKind,
+};
+use crate::ui::theme::ThemeColors;
+use egui::{
+    Color32, ColorImage, CursorIcon, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureFilter,
+    TextureOptions, Vec2,
+};
+
+const ZOOM_MIN: f64 = 0.05;
+const ZOOM_MAX: f64 = 32.0;
+const ZOOM_FIT_PAD: f64 = 16.0;
+const CHECKER_PX: f32 = 8.0;
+const SELECT_CLICK_PX: f64 = 3.0;
+const RECENT_COLOR_CAP: usize = 4;
+
+/// Lightweight events reported back to the app shell after a canvas frame.
+#[derive(Clone, Debug, Default)]
+pub struct CanvasOutcome {
+    pub color_picked: Option<ColorSlot>,
+    pub recent_color_used: Option<[u8; 4]>,
+    pub cursor_doc_pos: Option<(f64, f64)>,
+    pub hidden_layer_paint_warning: bool,
+}
+
+/// Persistent GPU textures and pointer/pan state for the canvas viewport.
+pub struct CanvasViewState {
+    pub canvas_texture: Option<egui::TextureHandle>,
+    pub uploaded_revision: u64,
+    pub uploaded_doc_wh: (u32, u32),
+    pub uploaded_tab_id: u64,
+    pub floating_texture: Option<egui::TextureHandle>,
+    pub floating_texture_id: Option<u64>,
+    pub cursor_doc_pos: Option<(f64, f64)>,
+    pub last_viewport_rect: Rect,
+    pub space_panning: bool,
+    pub mmb_panning: bool,
+    pub pan_drag_origin_screen: Option<Pos2>,
+    pub pan_drag_origin_pan: (f64, f64),
+    uploaded_filter: TextureFilter,
+}
+
+impl Default for CanvasViewState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CanvasViewState {
+    pub fn new() -> Self {
+        Self {
+            canvas_texture: None,
+            uploaded_revision: u64::MAX,
+            uploaded_doc_wh: (0, 0),
+            uploaded_tab_id: 0,
+            floating_texture: None,
+            floating_texture_id: None,
+            cursor_doc_pos: None,
+            last_viewport_rect: Rect::NOTHING,
+            space_panning: false,
+            mmb_panning: false,
+            pan_drag_origin_screen: None,
+            pan_drag_origin_pan: (0.0, 0.0),
+            uploaded_filter: TextureFilter::Linear,
+        }
+    }
+
+    /// Drop GPU textures after a tab switch or document resize.
+    pub fn invalidate_textures(&mut self) {
+        self.canvas_texture = None;
+        self.uploaded_revision = u64::MAX;
+        self.uploaded_doc_wh = (0, 0);
+        self.uploaded_tab_id = 0;
+        self.floating_texture = None;
+        self.floating_texture_id = None;
+        self.uploaded_filter = TextureFilter::Linear;
+    }
+
+    pub fn zoom_to_fit(state: &mut AppState, viewport: Rect) {
+        let vw = viewport.width() as f64;
+        let vh = viewport.height() as f64;
+        let dw = state.doc.width.max(1) as f64;
+        let dh = state.doc.height.max(1) as f64;
+        if vw <= 1.0 || vh <= 1.0 {
+            return;
+        }
+        let zoom = ((vw - 2.0 * ZOOM_FIT_PAD) / dw)
+            .min((vh - 2.0 * ZOOM_FIT_PAD) / dh)
+            .clamp(ZOOM_MIN, ZOOM_MAX);
+        state.zoom = zoom;
+        state.pan_x = (vw - dw * zoom) * 0.5;
+        state.pan_y = (vh - dh * zoom) * 0.5;
+        state.active_tab_needs_fit = false;
+    }
+
+    pub fn zoom_step(state: &mut AppState, viewport: Rect, factor: f64) {
+        state.active_tab_needs_fit = false;
+        let center = viewport.center();
+        Self::zoom_at_screen_pos(state, viewport, center, factor);
+    }
+
+    pub fn zoom_at_screen_pos(state: &mut AppState, viewport: Rect, cursor: Pos2, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let old = state.zoom.max(1e-9);
+        let new_zoom = (old * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+        if (new_zoom - old).abs() < 1e-12 {
+            return;
+        }
+        let lx = (cursor.x - viewport.min.x) as f64;
+        let ly = (cursor.y - viewport.min.y) as f64;
+        let doc_x = (lx - state.pan_x) / old;
+        let doc_y = (ly - state.pan_y) / old;
+        state.zoom = new_zoom;
+        state.pan_x = lx - doc_x * new_zoom;
+        state.pan_y = ly - doc_y * new_zoom;
+        state.active_tab_needs_fit = false;
+    }
+
+    pub fn zoom_100(state: &mut AppState, viewport: Rect) {
+        let factor = if state.zoom.abs() < 1e-12 {
+            1.0
+        } else {
+            1.0 / state.zoom
+        };
+        Self::zoom_step(state, viewport, factor);
+    }
+
+    /// Rasterize `state.floating` onto the active layer with undo, then clear it.
+    pub fn commit_floating(state: &mut AppState) -> bool {
+        let Some(floating) = state.floating.take() else {
+            return false;
+        };
+        state.floating_drag = None;
+        let dw = state.doc.width;
+        let dh = state.doc.height;
+        let Some((x, y, w, h, pixels)) = rasterize_floating_to_premul_clipped(&floating, dw, dh)
+        else {
+            if floating.lifted_from_layer {
+                state.modified = true;
+                state.bump_stack_revision();
+                return true;
+            }
+            return false;
+        };
+        state.begin_stroke_undo();
+        state.capture_undo_rect(Some((x, y, w, h)));
+        if let Some(layer) = state.doc.active_layer_mut() {
+            paste_rect(layer, x, y, w, h, &pixels);
+        }
+        let committed = state.commit_stroke_undo();
+        if committed {
+            true
+        } else if floating.lifted_from_layer {
+            state.modified = true;
+            state.bump_stack_revision();
+            true
+        } else {
+            // Pasted float that landed without changing pixels still needs a visual refresh.
+            state.bump_document_revision();
+            true
+        }
+    }
+
+    /// Finish an in-progress stroke or drop a live shape/select/hand/float drag.
+    pub fn cancel_or_finish_active_drag(state: &mut AppState) {
+        if state.brush_stroke_in_progress {
+            finish_brush_stroke(state);
+        }
+        state.shape_drag_preview = None;
+        state.drag_start_doc = None;
+        state.floating_drag = None;
+        state.active_drag_tool = None;
+        state.pointer_drag_button = 1;
+    }
+
+    pub fn switch_tool(state: &mut AppState, new_tool: ToolKind) {
+        Self::cancel_or_finish_active_drag(state);
+        if new_tool != ToolKind::Move {
+            Self::commit_floating(state);
+        }
+        let old = state.tool;
+        if old == new_tool {
+            return;
+        }
+        if old == ToolKind::Pixel {
+            state.saved_pixel_size = state.brush_size;
+            state.brush_size = state.saved_brush_size;
+        } else if new_tool == ToolKind::Pixel {
+            state.saved_brush_size = state.brush_size;
+            state.brush_size = state.saved_pixel_size;
+        }
+        state.tool = new_tool;
+    }
+
+    /// Delete the floating selection, or clear the selected region on the active layer.
+    pub fn delete_selection_or_floating(state: &mut AppState) -> bool {
+        if let Some(floating) = state.floating.take() {
+            state.floating_drag = None;
+            if floating.lifted_from_layer {
+                state.modified = true;
+                state.bump_stack_revision();
+            }
+            // Pasted floats that were never committed leave a clean document clean.
+            return true;
+        }
+        let Some(selection) = state.selection.clone() else {
+            return false;
+        };
+        match selection {
+            Selection::Rect(x, y, w, h) => {
+                if w <= 0 || h <= 0 {
+                    return false;
+                }
+                state.begin_stroke_undo();
+                state.capture_undo_rect(Some((x, y, w, h)));
+                if let Some(layer) = state.doc.active_layer_mut() {
+                    clear_rect(layer, x, y, w, h);
+                }
+                state.commit_stroke_undo()
+            }
+            Selection::Region {
+                mask,
+                tight_bbox,
+                width,
+                height,
+                ..
+            } => {
+                let bbox = tight_bbox.or_else(|| {
+                    crate::tools::region_tight_bbox(&mask, width, height)
+                });
+                let Some((x, y, w, h)) = bbox else {
+                    return false;
+                };
+                state.begin_stroke_undo();
+                state.capture_undo_rect(Some((x, y, w, h)));
+                if let Some(layer) = state.doc.active_layer_mut() {
+                    clear_region_masked_rect(layer, &mask, x, y, w, h);
+                }
+                state.commit_stroke_undo()
+            }
+        }
+    }
+
+    pub fn select_all(state: &mut AppState) {
+        Self::commit_floating(state);
+        state.selection = Some(Selection::Rect(
+            0,
+            0,
+            state.doc.width as i32,
+            state.doc.height as i32,
+        ));
+    }
+
+    pub fn deselect(state: &mut AppState) {
+        Self::commit_floating(state);
+        state.selection = None;
+    }
+
+    pub fn show_canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut AppState,
+        atlas: &mut IconAtlas,
+        theme: &ThemeColors,
+        modal_open: bool,
+        space_held: bool,
+    ) -> CanvasOutcome {
+        let _ = atlas;
+        let mut outcome = CanvasOutcome::default();
+        let available = ui.available_rect_before_wrap();
+        let response = ui.allocate_rect(available, Sense::click_and_drag());
+        let viewport = response.rect;
+        self.last_viewport_rect = viewport;
+
+        if state.active_tab_needs_fit {
+            Self::zoom_to_fit(state, viewport);
+        }
+
+        self.sync_gpu_textures(ui.ctx(), state);
+        self.paint_viewport(ui, state, theme, viewport);
+
+        let pointer = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let pointer_in = pointer.filter(|p| viewport.contains(*p));
+        self.cursor_doc_pos = pointer_in.map(|p| screen_to_doc(state, viewport, p));
+        outcome.cursor_doc_pos = self.cursor_doc_pos;
+
+        if !modal_open {
+            self.handle_input(
+                ui,
+                state,
+                &response,
+                viewport,
+                space_held,
+                pointer,
+                &mut outcome,
+            );
+        } else {
+            self.reset_pan();
+        }
+
+        self.paint_brush_cursor(ui, state, viewport, pointer_in);
+        apply_tool_cursor(ui, state, self.mmb_panning || self.space_panning);
+
+        if state.brush_stroke_in_progress
+            || state.active_drag_tool.is_some()
+            || self.mmb_panning
+            || self.space_panning
+        {
+            ui.ctx().request_repaint();
+        }
+
+        outcome
+    }
+
+    fn sync_gpu_textures(&mut self, ctx: &egui::Context, state: &mut AppState) {
+        let w = state.doc.width;
+        let h = state.doc.height;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let filter = if state.zoom >= 1.5 {
+            TextureFilter::Nearest
+        } else {
+            TextureFilter::Linear
+        };
+        let options = texture_options(filter);
+        let expected = (w * h * 4) as usize;
+        if state.composite_cache_premul.len() != expected {
+            state.composite_cache_premul.resize(expected, 0);
+            state.composite_cache_at_revision = u64::MAX;
+        }
+
+        let tab_changed = self.uploaded_tab_id != state.active_tab_id;
+        let size_changed = self.uploaded_doc_wh != (w, h);
+        let filter_changed = self.uploaded_filter != filter;
+        let dims_or_tab = tab_changed || size_changed || self.canvas_texture.is_none();
+
+        let dirty = if state.brush_stroke_in_progress {
+            state.take_stroke_dirty_rect()
+        } else {
+            None
+        };
+
+        let cache_ready = state.composite_cache_premul.len() == expected
+            && state.composite_cache_at_revision != u64::MAX;
+
+        if let Some(rect) = dirty {
+            if cache_ready && state.below_cache_valid() && !dims_or_tab && !filter_changed {
+                state.ensure_stroke_composite_below();
+                let below = if state.below_cache_has_content {
+                    Some(state.below_cache_buf.as_slice())
+                } else {
+                    None
+                };
+                composite_layers_from_below_region_into(
+                    &mut state.composite_cache_premul,
+                    w,
+                    h,
+                    &state.doc.layers,
+                    state.doc.active_layer,
+                    below,
+                    rect,
+                );
+                if let Some((rx, ry, rw, rh)) = clip_rect_to_doc(w, h, rect) {
+                    let sub = extract_premul_rect(&state.composite_cache_premul, w, rx, ry, rw, rh);
+                    let sub_img = ColorImage::from_rgba_premultiplied(
+                        [rw as usize, rh as usize],
+                        &sub,
+                    );
+                    if let Some(tex) = self.canvas_texture.as_mut() {
+                        tex.set_partial([rx as usize, ry as usize], sub_img, options);
+                    }
+                    self.uploaded_filter = filter;
+                    return;
+                }
+            } else {
+                // Put the dirty rect back so a later full upload still sees a consistent cache.
+                state.add_stroke_dirty_rect(Some(rect));
+            }
+        }
+
+        let needs_full = dims_or_tab
+            || filter_changed
+            || self.uploaded_revision != state.document_visual_revision
+            || state.composite_cache_at_revision != state.document_visual_revision
+            || dirty.is_some();
+
+        if needs_full {
+            composite_layers_into(
+                &mut state.composite_cache_premul,
+                w,
+                h,
+                &state.doc.layers,
+            );
+            state.composite_cache_at_revision = state.document_visual_revision;
+            let _ = state.take_stroke_dirty_rect();
+            let image = ColorImage::from_rgba_premultiplied(
+                [w as usize, h as usize],
+                &state.composite_cache_premul,
+            );
+            match self.canvas_texture.as_mut() {
+                Some(tex) if !size_changed && !tab_changed => {
+                    tex.set(image, options);
+                }
+                _ => {
+                    self.canvas_texture =
+                        Some(ctx.load_texture("wooly_canvas", image, options));
+                }
+            }
+            self.uploaded_revision = state.document_visual_revision;
+            self.uploaded_doc_wh = (w, h);
+            self.uploaded_tab_id = state.active_tab_id;
+            self.uploaded_filter = filter;
+        }
+
+        self.sync_floating_texture(ctx, state, filter);
+    }
+
+    fn sync_floating_texture(
+        &mut self,
+        ctx: &egui::Context,
+        state: &AppState,
+        filter: TextureFilter,
+    ) {
+        let Some(f) = state.floating.as_ref() else {
+            self.floating_texture = None;
+            self.floating_texture_id = None;
+            return;
+        };
+        if self.floating_texture_id == Some(f.id) && self.floating_texture.is_some() {
+            return;
+        }
+        let fw = f.w.max(0) as usize;
+        let fh = f.h.max(0) as usize;
+        if fw == 0 || fh == 0 || f.data.len() < fw * fh * 4 {
+            self.floating_texture = None;
+            self.floating_texture_id = None;
+            return;
+        }
+        let image = ColorImage::from_rgba_premultiplied([fw, fh], &f.data);
+        let options = if floating::angle_is_axis_aligned(f.angle_deg) {
+            texture_options(filter)
+        } else {
+            TextureOptions::LINEAR
+        };
+        self.floating_texture = Some(ctx.load_texture(
+            format!("wooly_float_{}", f.id),
+            image,
+            options,
+        ));
+        self.floating_texture_id = Some(f.id);
+    }
+
+    fn paint_viewport(
+        &self,
+        ui: &mut egui::Ui,
+        state: &AppState,
+        theme: &ThemeColors,
+        viewport: Rect,
+    ) {
+        let painter = ui.painter().with_clip_rect(viewport);
+        painter.rect_filled(viewport, 0.0, theme.canvas_well);
+
+        let doc_rect = doc_screen_rect(state, viewport);
+        paint_checkerboard(&painter, doc_rect.intersect(viewport), theme);
+        painter.rect_stroke(
+            doc_rect,
+            0.0,
+            Stroke::new(1.0, theme.border_strong),
+            StrokeKind::Outside,
+        );
+
+        if let Some(tex) = self.canvas_texture.as_ref() {
+            painter.image(
+                tex.id(),
+                doc_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+
+        if let (Some(f), Some(tex)) = (state.floating.as_ref(), self.floating_texture.as_ref()) {
+            paint_floating_mesh(&painter, state, viewport, f, tex);
+        }
+
+        if let Some((tool, x0, y0, x1, y1)) = state.shape_drag_preview {
+            paint_shape_preview(&painter, state, viewport, tool, x0, y0, x1, y1);
+        }
+
+        if state.show_pixel_grid && state.zoom >= 4.0 {
+            paint_pixel_grid(&painter, state, viewport, doc_rect);
+        }
+
+        if state.floating.is_none() {
+            if let Some(sel) = state.selection.as_ref() {
+                paint_selection_marquee(&painter, state, viewport, sel);
+            }
+        }
+
+        if let Some(f) = state.floating.as_ref() {
+            paint_floating_handles(&painter, state, viewport, f);
+        }
+    }
+
+    fn paint_brush_cursor(
+        &self,
+        ui: &egui::Ui,
+        state: &AppState,
+        viewport: Rect,
+        pointer: Option<Pos2>,
+    ) {
+        let Some(pos) = pointer else {
+            return;
+        };
+        if !matches!(
+            state.tool,
+            ToolKind::Brush | ToolKind::Pixel | ToolKind::Eraser
+        ) {
+            return;
+        }
+        if self.mmb_panning || self.space_panning {
+            return;
+        }
+        let painter = ui.painter().with_clip_rect(viewport);
+        let radius = (state.brush_size * state.zoom * 0.5) as f32;
+        if state.tool == ToolKind::Pixel {
+            let half = radius.max(0.5);
+            let r = Rect::from_center_size(pos, Vec2::splat(half * 2.0));
+            painter.rect_stroke(
+                r,
+                0.0,
+                Stroke::new(1.0, Color32::from_white_alpha(220)),
+                StrokeKind::Outside,
+            );
+            painter.rect_stroke(
+                r.expand(1.0),
+                0.0,
+                Stroke::new(1.0, Color32::from_black_alpha(180)),
+                StrokeKind::Outside,
+            );
+        } else {
+            painter.circle_stroke(pos, radius.max(0.5), Stroke::new(1.0, Color32::WHITE));
+            painter.circle_stroke(
+                pos,
+                (radius + 1.0).max(1.0),
+                Stroke::new(1.0, Color32::from_black_alpha(180)),
+            );
+        }
+    }
+
+    fn handle_input(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut AppState,
+        response: &egui::Response,
+        viewport: Rect,
+        space_held: bool,
+        pointer: Option<Pos2>,
+        outcome: &mut CanvasOutcome,
+    ) {
+        let hovered = response.hovered() || pointer.is_some_and(|p| viewport.contains(p));
+        let pointer_gone = pointer.is_none() || !hovered && !response.is_pointer_button_down_on();
+
+        // Smooth wheel zoom toward the pointer. Ignore dy == 0 so a horizontal swipe cannot zoom.
+        if hovered {
+            let dy = ui.input(|i| i.smooth_scroll_delta.y) as f64;
+            if dy != 0.0 {
+                if let Some(p) = pointer {
+                    let factor = 1.0018_f64.powf(dy);
+                    Self::zoom_at_screen_pos(state, viewport, p, factor);
+                }
+            }
+        }
+
+        let (mmb_down, mmb_pressed, mmb_released, primary_down, secondary_down, primary_pressed,
+            secondary_pressed, primary_released, secondary_released, shift) = ui.input(|i| {
+            (
+                i.pointer.middle_down(),
+                i.pointer.button_pressed(egui::PointerButton::Middle),
+                i.pointer.button_released(egui::PointerButton::Middle),
+                i.pointer.primary_down(),
+                i.pointer.secondary_down(),
+                i.pointer.primary_pressed(),
+                i.pointer.secondary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.secondary_released(),
+                i.modifiers.shift,
+            )
+        });
+
+        if pointer_gone && (self.mmb_panning || self.space_panning) && !mmb_down && !primary_down {
+            self.reset_pan();
+        }
+        if mmb_released || (!mmb_down && self.mmb_panning) {
+            self.mmb_panning = false;
+            if !self.space_panning {
+                self.pan_drag_origin_screen = None;
+            }
+        }
+        let hand_panning = state.active_drag_tool == Some(ToolKind::Hand);
+        if self.space_panning && (!space_held || !primary_down) {
+            self.space_panning = false;
+            if !self.mmb_panning && !hand_panning {
+                self.pan_drag_origin_screen = None;
+            }
+        }
+
+        if hovered && mmb_pressed {
+            self.begin_pan(state, pointer, true, false);
+        }
+        if hovered && space_held && primary_pressed && state.active_drag_tool.is_none() {
+            self.begin_pan(state, pointer, false, true);
+        }
+
+        if (self.mmb_panning || self.space_panning) && (mmb_down || (self.space_panning && primary_down))
+        {
+            if let (Some(origin), Some(p)) = (self.pan_drag_origin_screen, pointer) {
+                state.pan_x = self.pan_drag_origin_pan.0 + (p.x - origin.x) as f64;
+                state.pan_y = self.pan_drag_origin_pan.1 + (p.y - origin.y) as f64;
+            }
+            return;
+        }
+
+        if state.tool == ToolKind::Hand
+            && state.active_drag_tool.is_none()
+            && hovered
+            && primary_pressed
+            && !space_held
+        {
+            state.active_drag_tool = Some(ToolKind::Hand);
+            self.begin_pan(state, pointer, false, false);
+        }
+        if state.active_drag_tool == Some(ToolKind::Hand) {
+            if primary_down {
+                if self.pan_drag_origin_screen.is_none() {
+                    self.begin_pan(state, pointer, false, false);
+                }
+                if let (Some(origin), Some(p)) = (self.pan_drag_origin_screen, pointer) {
+                    state.pan_x = self.pan_drag_origin_pan.0 + (p.x - origin.x) as f64;
+                    state.pan_y = self.pan_drag_origin_pan.1 + (p.y - origin.y) as f64;
+                }
+            }
+            if primary_released || !primary_down || pointer.is_none() {
+                state.active_drag_tool = None;
+                self.pan_drag_origin_screen = None;
+            }
+            return;
+        }
+
+        // Continue an in-progress tool drag even if the pointer leaves the viewport.
+        if let Some(tool) = state.active_drag_tool {
+            let button_down = if state.pointer_drag_button == 3 {
+                secondary_down
+            } else {
+                primary_down
+            };
+            if let Some(p) = pointer {
+                let doc = screen_to_doc(state, viewport, p);
+                self.cursor_doc_pos = Some(doc);
+                outcome.cursor_doc_pos = Some(doc);
+                if button_down {
+                    dispatch_drag(state, tool, doc, shift, outcome);
+                }
+            }
+            let released = if state.pointer_drag_button == 3 {
+                secondary_released || !secondary_down
+            } else {
+                primary_released || !primary_down
+            };
+            if released {
+                let doc = pointer
+                    .map(|p| screen_to_doc(state, viewport, p))
+                    .or(self.cursor_doc_pos)
+                    .unwrap_or((0.0, 0.0));
+                dispatch_release(state, tool, doc, shift, outcome);
+                state.active_drag_tool = None;
+                state.pointer_drag_button = 1;
+            }
+            return;
+        }
+
+        if !hovered {
+            return;
+        }
+
+        let press_button = if primary_pressed {
+            Some(1u32)
+        } else if secondary_pressed {
+            Some(3u32)
+        } else {
+            None
+        };
+        let Some(button) = press_button else {
+            return;
+        };
+        let Some(p) = pointer else {
+            return;
+        };
+        if space_held && button == 1 {
+            return;
+        }
+
+        let tool = state.tool;
+        if button == 3
+            && !matches!(
+                tool,
+                ToolKind::Brush
+                    | ToolKind::Pixel
+                    | ToolKind::Eraser
+                    | ToolKind::Eyedropper
+                    | ToolKind::Fill
+                    | ToolKind::Line
+                    | ToolKind::Rect
+                    | ToolKind::Ellipse
+            )
+        {
+            return;
+        }
+
+        state.pointer_drag_button = button;
+        state.active_drag_tool = Some(tool);
+        let doc = screen_to_doc(state, viewport, p);
+        dispatch_press(state, tool, doc, shift, outcome);
+    }
+
+    fn begin_pan(&mut self, state: &AppState, pointer: Option<Pos2>, mmb: bool, space: bool) {
+        self.mmb_panning = mmb;
+        self.space_panning = space || self.space_panning;
+        self.pan_drag_origin_screen = pointer;
+        self.pan_drag_origin_pan = (state.pan_x, state.pan_y);
+    }
+
+    fn reset_pan(&mut self) {
+        self.mmb_panning = false;
+        self.space_panning = false;
+        self.pan_drag_origin_screen = None;
+    }
+}
+
+fn texture_options(filter: TextureFilter) -> TextureOptions {
+    match filter {
+        TextureFilter::Nearest => TextureOptions::NEAREST,
+        TextureFilter::Linear => TextureOptions::LINEAR,
+    }
+}
+
+fn doc_to_screen(state: &AppState, viewport: Rect, x: f64, y: f64) -> Pos2 {
+    Pos2::new(
+        viewport.min.x + (x * state.zoom + state.pan_x) as f32,
+        viewport.min.y + (y * state.zoom + state.pan_y) as f32,
+    )
+}
+
+fn screen_to_doc(state: &AppState, viewport: Rect, p: Pos2) -> (f64, f64) {
+    let lx = (p.x - viewport.min.x) as f64;
+    let ly = (p.y - viewport.min.y) as f64;
+    let z = state.zoom.max(1e-9);
+    ((lx - state.pan_x) / z, (ly - state.pan_y) / z)
+}
+
+fn doc_screen_rect(state: &AppState, viewport: Rect) -> Rect {
+    let min = doc_to_screen(state, viewport, 0.0, 0.0);
+    let max = doc_to_screen(
+        state,
+        viewport,
+        state.doc.width as f64,
+        state.doc.height as f64,
+    );
+    Rect::from_min_max(min, max)
+}
+
+fn clip_rect_to_doc(w: u32, h: u32, rect: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    let (x, y, rw, rh) = rect;
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + rw).min(w as i32);
+    let y1 = (y + rh).min(h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some((x0, y0, x1 - x0, y1 - y0))
+    }
+}
+
+fn extract_premul_rect(buf: &[u8], doc_w: u32, x: i32, y: i32, rw: i32, rh: i32) -> Vec<u8> {
+    let mut out = vec![0u8; (rw * rh * 4) as usize];
+    let stride = doc_w as usize * 4;
+    let row_bytes = (rw * 4) as usize;
+    for row in 0..rh {
+        let src = (y + row) as usize * stride + x as usize * 4;
+        let dst = row as usize * row_bytes;
+        if src + row_bytes <= buf.len() {
+            out[dst..dst + row_bytes].copy_from_slice(&buf[src..src + row_bytes]);
+        }
+    }
+    out
+}
+
+fn paint_checkerboard(painter: &egui::Painter, rect: Rect, theme: &ThemeColors) {
+    if !rect.is_positive() {
+        return;
+    }
+    let (c0, c1) = if theme.dark {
+        (Color32::from_gray(0x2c), Color32::from_gray(0x3a))
+    } else {
+        (Color32::from_gray(0xc8), Color32::from_gray(0xf4))
+    };
+    painter.rect_filled(rect, 0.0, c0);
+    let x0 = rect.min.x;
+    let y0 = rect.min.y;
+    let cols = (rect.width() / CHECKER_PX).ceil() as i32 + 1;
+    let rows = (rect.height() / CHECKER_PX).ceil() as i32 + 1;
+    for row in 0..rows {
+        for col in 0..cols {
+            if (row + col) & 1 == 0 {
+                continue;
+            }
+            let min = Pos2::new(x0 + col as f32 * CHECKER_PX, y0 + row as f32 * CHECKER_PX);
+            let tile = Rect::from_min_size(min, Vec2::splat(CHECKER_PX)).intersect(rect);
+            if tile.is_positive() {
+                painter.rect_filled(tile, 0.0, c1);
+            }
+        }
+    }
+}
+
+fn paint_floating_mesh(
+    painter: &egui::Painter,
+    state: &AppState,
+    viewport: Rect,
+    f: &FloatingSelection,
+    tex: &egui::TextureHandle,
+) {
+    let (quad, uvs) = floating_quad_and_uvs(f);
+    let mut mesh = Mesh::with_texture(tex.id());
+    for i in 0..4 {
+        let pos = doc_to_screen(state, viewport, quad[i].0, quad[i].1);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv: Pos2::new(uvs[i].0, uvs[i].1),
+            color: Color32::WHITE,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(Shape::mesh(mesh));
+}
+
+fn paint_shape_preview(
+    painter: &egui::Painter,
+    state: &AppState,
+    viewport: Rect,
+    tool: ToolKind,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) {
+    let doc_clip = doc_screen_rect(state, viewport);
+    let mut clip = painter.clip_rect().intersect(doc_clip);
+    if let Some(Selection::Rect(sx, sy, sw, sh)) = state.selection.as_ref() {
+        let smin = doc_to_screen(state, viewport, *sx as f64, *sy as f64);
+        let smax = doc_to_screen(state, viewport, (*sx + *sw) as f64, (*sy + *sh) as f64);
+        clip = clip.intersect(Rect::from_min_max(smin, smax));
+    }
+    let painter = painter.with_clip_rect(clip);
+    let color = rgba_to_color32(state.active_paint_color());
+    let width = (state.brush_size * state.zoom).max(1.0) as f32;
+    let p0 = doc_to_screen(state, viewport, x0, y0);
+    let p1 = doc_to_screen(state, viewport, x1, y1);
+    match tool {
+        ToolKind::Line => {
+            painter.line_segment([p0, p1], Stroke::new(width, color));
+        }
+        ToolKind::Rect => {
+            let r = Rect::from_two_pos(p0, p1);
+            if state.shape_filled {
+                painter.rect_filled(r, 0.0, color);
+            } else {
+                painter.rect_stroke(r, 0.0, Stroke::new(width, color), StrokeKind::Middle);
+            }
+        }
+        ToolKind::Ellipse => {
+            let cx = (x0 + x1) * 0.5;
+            let cy = (y0 + y1) * 0.5;
+            let rx = (x1 - x0).abs() * 0.5;
+            let ry = (y1 - y0).abs() * 0.5;
+            let steps = 64;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let t = i as f64 / steps as f64 * std::f64::consts::TAU;
+                pts.push(doc_to_screen(
+                    state,
+                    viewport,
+                    cx + rx * t.cos(),
+                    cy + ry * t.sin(),
+                ));
+            }
+            if state.shape_filled {
+                painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+            } else {
+                painter.add(Shape::line(pts, Stroke::new(width, color)));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn paint_pixel_grid(painter: &egui::Painter, state: &AppState, viewport: Rect, doc_rect: Rect) {
+    let vis = doc_rect.intersect(viewport);
+    if !vis.is_positive() {
+        return;
+    }
+    let (dx0, dy0) = screen_to_doc(state, viewport, vis.min);
+    let (dx1, dy1) = screen_to_doc(state, viewport, vis.max);
+    let col0 = dx0.floor().max(0.0) as i32;
+    let row0 = dy0.floor().max(0.0) as i32;
+    let col1 = dx1.ceil().min(state.doc.width as f64) as i32;
+    let row1 = dy1.ceil().min(state.doc.height as f64) as i32;
+    let stroke = Stroke::new(1.0, Color32::from_black_alpha(50));
+    for col in col0..=col1 {
+        let x = doc_to_screen(state, viewport, col as f64, 0.0).x;
+        painter.vline(x, vis.y_range(), stroke);
+    }
+    for row in row0..=row1 {
+        let y = doc_to_screen(state, viewport, 0.0, row as f64).y;
+        painter.hline(vis.x_range(), y, stroke);
+    }
+}
+
+fn paint_dashed_segment(painter: &egui::Painter, a: Pos2, b: Pos2) {
+    let path = [a, b];
+    painter.add(Shape::dashed_line(
+        &path,
+        Stroke::new(1.0, Color32::WHITE),
+        4.0,
+        4.0,
+    ));
+    painter.add(Shape::dashed_line_with_offset(
+        &path,
+        Stroke::new(1.0, Color32::BLACK),
+        &[4.0],
+        &[4.0],
+        4.0,
+    ));
+}
+
+fn paint_selection_marquee(
+    painter: &egui::Painter,
+    state: &AppState,
+    viewport: Rect,
+    sel: &Selection,
+) {
+    match sel {
+        Selection::Rect(x, y, w, h) => {
+            let a = doc_to_screen(state, viewport, *x as f64, *y as f64);
+            let b = doc_to_screen(state, viewport, (*x + *w) as f64, *y as f64);
+            let c = doc_to_screen(state, viewport, (*x + *w) as f64, (*y + *h) as f64);
+            let d = doc_to_screen(state, viewport, *x as f64, (*y + *h) as f64);
+            paint_dashed_segment(painter, a, b);
+            paint_dashed_segment(painter, b, c);
+            paint_dashed_segment(painter, c, d);
+            paint_dashed_segment(painter, d, a);
+        }
+        Selection::Region {
+            outline_segments, ..
+        } => {
+            let vis = viewport.expand(4.0);
+            for &(x0, y0, x1, y1) in outline_segments {
+                let a = doc_to_screen(state, viewport, x0 as f64, y0 as f64);
+                let b = doc_to_screen(state, viewport, x1 as f64, y1 as f64);
+                let seg = Rect::from_two_pos(a, b).expand(2.0);
+                if vis.intersects(seg) {
+                    paint_dashed_segment(painter, a, b);
+                }
+            }
+        }
+    }
+}
+
+fn paint_floating_handles(
+    painter: &egui::Painter,
+    state: &AppState,
+    viewport: Rect,
+    f: &FloatingSelection,
+) {
+    let (quad, _) = floating_quad_and_uvs(f);
+    let sp: [Pos2; 4] = std::array::from_fn(|i| doc_to_screen(state, viewport, quad[i].0, quad[i].1));
+    for i in 0..4 {
+        painter.line_segment([sp[i], sp[(i + 1) % 4]], Stroke::new(1.0, Color32::WHITE));
+        painter.line_segment(
+            [sp[i], sp[(i + 1) % 4]],
+            Stroke::new(1.0, Color32::from_black_alpha(80)),
+        );
+    }
+    let hs = FLOAT_HANDLE_PX as f32;
+    let draw_handle = |p: Pos2| {
+        let r = Rect::from_center_size(p, Vec2::splat(hs));
+        painter.rect_filled(r, 0.0, Color32::from_white_alpha(242));
+        painter.rect_stroke(
+            r,
+            0.0,
+            Stroke::new(1.0, Color32::from_gray(30)),
+            StrokeKind::Outside,
+        );
+    };
+    for p in sp {
+        draw_handle(p);
+    }
+    for i in 0..4 {
+        let mid = Pos2::new((sp[i].x + sp[(i + 1) % 4].x) * 0.5, (sp[i].y + sp[(i + 1) % 4].y) * 0.5);
+        draw_handle(mid);
+    }
+    let top_mid = Pos2::new((sp[0].x + sp[1].x) * 0.5, (sp[0].y + sp[1].y) * 0.5);
+    let rot = floating_rotate_handle_doc(f, state.zoom);
+    let rot_s = doc_to_screen(state, viewport, rot.0, rot.1);
+    painter.line_segment([top_mid, rot_s], Stroke::new(1.0, Color32::WHITE));
+    painter.circle_filled(rot_s, hs * 0.5, Color32::from_white_alpha(242));
+    painter.circle_stroke(rot_s, hs * 0.5, Stroke::new(1.0, Color32::from_gray(30)));
+}
+
+fn rgba_to_color32(c: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+fn apply_tool_cursor(ui: &egui::Ui, state: &AppState, panning: bool) {
+    let icon = if panning {
+        CursorIcon::Grabbing
+    } else {
+        match state.tool {
+            ToolKind::Hand => CursorIcon::Grab,
+            ToolKind::Eyedropper => CursorIcon::Crosshair,
+            ToolKind::Fill => CursorIcon::Crosshair,
+            ToolKind::Move => CursorIcon::Move,
+            ToolKind::SelectRect | ToolKind::MagicSelect => CursorIcon::Crosshair,
+            ToolKind::Brush | ToolKind::Pixel | ToolKind::Eraser => CursorIcon::None,
+            _ => CursorIcon::Crosshair,
+        }
+    };
+    ui.ctx().set_cursor_icon(icon);
+}
+
+fn push_recent_color(state: &mut AppState, color: [u8; 4], outcome: &mut CanvasOutcome) {
+    state.recent_colors.retain(|c| *c != color);
+    state.recent_colors.insert(0, color);
+    state.recent_colors.truncate(RECENT_COLOR_CAP);
+    outcome.recent_color_used = Some(color);
+}
+
+fn layer_hidden_or_transparent(state: &AppState) -> bool {
+    state
+        .doc
+        .active_layer_ref()
+        .map(|l| !l.visible || l.opacity <= 0.0)
+        .unwrap_or(true)
+}
+
+fn in_doc_bounds(state: &AppState, x: f64, y: f64) -> bool {
+    x >= 0.0 && y >= 0.0 && x < state.doc.width as f64 && y < state.doc.height as f64
+}
+
+fn finish_brush_stroke(state: &mut AppState) {
+    if !state.brush_stroke_in_progress {
+        return;
+    }
+    if let Some(rect) = state.stroke_dirty_rect {
+        let w = state.doc.width;
+        let h = state.doc.height;
+        let expected = (w * h * 4) as usize;
+        if state.composite_cache_premul.len() == expected {
+            state.ensure_stroke_composite_below();
+            if state.below_cache_valid() {
+                let below = if state.below_cache_has_content {
+                    Some(state.below_cache_buf.as_slice())
+                } else {
+                    None
+                };
+                composite_layers_from_below_region_into(
+                    &mut state.composite_cache_premul,
+                    w,
+                    h,
+                    &state.doc.layers,
+                    state.doc.active_layer,
+                    below,
+                    rect,
+                );
+                state.composite_cache_at_revision = state.document_visual_revision;
+            }
+        }
+    }
+    let _ = state.take_stroke_dirty_rect();
+    state.commit_stroke_undo();
+    state.brush_stroke_in_progress = false;
+    state.stroke_next_dab_distance = 0.0;
+    state.stroke_smooth_prev_doc = None;
+    state.stroke_smooth_started = false;
+    state.stroke_paint_clip = None;
+}
+
+fn brush_radius(state: &AppState) -> f64 {
+    (state.brush_size * 0.5).max(0.5)
+}
+
+fn paint_color_for_tool(state: &AppState, tool: ToolKind) -> [u8; 4] {
+    if tool == ToolKind::Eraser {
+        [0, 0, 0, 255]
+    } else {
+        state.active_paint_color()
+    }
+}
+
+fn stamp_brush_point(state: &mut AppState, tool: ToolKind, x: f64, y: f64) -> Option<(i32, i32, i32, i32)> {
+    let color = paint_color_for_tool(state, tool);
+    let eraser = tool == ToolKind::Eraser;
+    let clip = state.stroke_paint_clip.clone();
+    let size = state.brush_size;
+    let hardness = state.brush_hardness;
+    let radius = brush_radius(state);
+    let dirty = {
+        let layer = state.doc.active_layer_mut()?;
+        match tool {
+            ToolKind::Pixel => stamp_square(layer, x, y, size, color, false, clip.as_ref()),
+            ToolKind::Eraser => stamp_circle_cached(
+                layer,
+                x,
+                y,
+                radius,
+                hardness,
+                color,
+                true,
+                clip.as_ref(),
+                &mut state.brush_stamp_cache,
+            ),
+            _ => stamp_circle_cached(
+                layer,
+                x,
+                y,
+                radius,
+                hardness,
+                color,
+                eraser,
+                clip.as_ref(),
+                &mut state.brush_stamp_cache,
+            ),
+        }
+    };
+    if let Some(rect) = dirty {
+        state.capture_undo_rect(Some(rect));
+        state.add_stroke_dirty_rect(Some(rect));
+    }
+    dirty
+}
+
+fn stroke_brush_line(
+    state: &mut AppState,
+    tool: ToolKind,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) {
+    let color = paint_color_for_tool(state, tool);
+    let clip = state.stroke_paint_clip.clone();
+    let size = state.brush_size;
+    let hardness = state.brush_hardness;
+    let radius = brush_radius(state);
+    let dirty = {
+        let layer = match state.doc.active_layer_mut() {
+            Some(l) => l,
+            None => return,
+        };
+        match tool {
+            ToolKind::Pixel => stroke_line_square(layer, x0, y0, x1, y1, size, color, false, clip.as_ref()),
+            ToolKind::Eraser => stroke_line_spaced_cached(
+                layer,
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+                hardness,
+                color,
+                true,
+                clip.as_ref(),
+                &mut state.stroke_next_dab_distance,
+                &mut state.brush_stamp_cache,
+            ),
+            _ => stroke_line_spaced_cached(
+                layer,
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+                hardness,
+                color,
+                false,
+                clip.as_ref(),
+                &mut state.stroke_next_dab_distance,
+                &mut state.brush_stamp_cache,
+            ),
+        }
+    };
+    if let Some(rect) = dirty {
+        state.capture_undo_rect(Some(rect));
+        state.add_stroke_dirty_rect(Some(rect));
+    }
+}
+
+fn begin_paint_stroke(state: &mut AppState, outcome: &mut CanvasOutcome) {
+    if layer_hidden_or_transparent(state) {
+        outcome.hidden_layer_paint_warning = true;
+    }
+    state.begin_stroke_undo();
+    state.stroke_paint_clip = state.selection.clone();
+    state.brush_stroke_in_progress = true;
+    state.stroke_next_dab_distance = 0.0;
+    state.stroke_smooth_prev_doc = None;
+    state.stroke_smooth_started = false;
+    state.ensure_stroke_composite_below();
+}
+
+fn dispatch_press(
+    state: &mut AppState,
+    tool: ToolKind,
+    doc: (f64, f64),
+    shift: bool,
+    outcome: &mut CanvasOutcome,
+) {
+    match tool {
+        ToolKind::Brush | ToolKind::Eraser | ToolKind::Pixel => {
+            begin_paint_stroke(state, outcome);
+            if shift {
+                if let Some((lx, ly)) = state.last_doc_pos {
+                    stamp_brush_point(state, tool, lx, ly);
+                    stroke_brush_line(state, tool, lx, ly, doc.0, doc.1);
+                } else {
+                    stamp_brush_point(state, tool, doc.0, doc.1);
+                }
+            } else {
+                stamp_brush_point(state, tool, doc.0, doc.1);
+            }
+            state.last_doc_pos = Some(doc);
+            if tool != ToolKind::Eraser {
+                push_recent_color(state, state.active_paint_color(), outcome);
+            }
+        }
+        ToolKind::Eyedropper => sample_eyedropper(state, doc, outcome),
+        ToolKind::Fill => apply_fill(state, doc, outcome),
+        ToolKind::Line | ToolKind::Rect | ToolKind::Ellipse => {
+            if layer_hidden_or_transparent(state) {
+                outcome.hidden_layer_paint_warning = true;
+            }
+            state.drag_start_doc = Some(doc);
+            state.shape_drag_preview = Some((tool, doc.0, doc.1, doc.0, doc.1));
+        }
+        ToolKind::SelectRect => {
+            state.drag_start_doc = Some(doc);
+        }
+        ToolKind::MagicSelect => apply_magic_select(state, doc),
+        ToolKind::Move => press_move(state, doc),
+        ToolKind::Hand => {}
+    }
+}
+
+fn dispatch_drag(
+    state: &mut AppState,
+    tool: ToolKind,
+    doc: (f64, f64),
+    shift: bool,
+    outcome: &mut CanvasOutcome,
+) {
+    match tool {
+        ToolKind::Brush | ToolKind::Eraser => drag_brush(state, tool, doc),
+        ToolKind::Pixel => drag_pixel(state, doc),
+        ToolKind::Eyedropper => sample_eyedropper(state, doc, outcome),
+        ToolKind::Line | ToolKind::Rect | ToolKind::Ellipse => {
+            if let Some((x0, y0)) = state.drag_start_doc {
+                let (x1, y1) = constrain_shape(tool, x0, y0, doc.0, doc.1, shift);
+                state.shape_drag_preview = Some((tool, x0, y0, x1, y1));
+            }
+        }
+        ToolKind::SelectRect => {
+            if let Some((x0, y0)) = state.drag_start_doc {
+                let (x1, y1) = if shift {
+                    constrain_square(x0, y0, doc.0, doc.1)
+                } else {
+                    (doc.0, doc.1)
+                };
+                if let Some(rect) = clip_selection_rect(state, x0, y0, x1, y1) {
+                    state.selection = Some(Selection::Rect(rect.0, rect.1, rect.2, rect.3));
+                }
+            }
+        }
+        ToolKind::Move => drag_move(state, doc, shift),
+        _ => {}
+    }
+}
+
+fn dispatch_release(
+    state: &mut AppState,
+    tool: ToolKind,
+    doc: (f64, f64),
+    shift: bool,
+    outcome: &mut CanvasOutcome,
+) {
+    match tool {
+        ToolKind::Brush | ToolKind::Eraser | ToolKind::Pixel => {
+            if let Some((lx, ly)) = state.last_doc_pos {
+                if tool == ToolKind::Pixel {
+                    stroke_brush_line(state, tool, lx, ly, doc.0, doc.1);
+                } else {
+                    stroke_brush_line(state, tool, lx, ly, doc.0, doc.1);
+                    stamp_brush_point(state, tool, doc.0, doc.1);
+                }
+            }
+            state.last_doc_pos = Some(doc);
+            finish_brush_stroke(state);
+        }
+        ToolKind::Line | ToolKind::Rect | ToolKind::Ellipse => {
+            commit_shape(state, tool, doc, shift, outcome);
+        }
+        ToolKind::SelectRect => {
+            release_select_rect(state, doc, shift);
+        }
+        ToolKind::Move => {
+            state.floating_drag = None;
+        }
+        ToolKind::Eyedropper => sample_eyedropper(state, doc, outcome),
+        _ => {}
+    }
+    state.drag_start_doc = None;
+    state.shape_drag_preview = None;
+}
+
+fn drag_pixel(state: &mut AppState, doc: (f64, f64)) {
+    let Some((lx, ly)) = state.last_doc_pos else {
+        stamp_brush_point(state, ToolKind::Pixel, doc.0, doc.1);
+        state.last_doc_pos = Some(doc);
+        return;
+    };
+    // No 0.25 doc-distance drop: Bresenham must run whenever the cell changes, even at 32× zoom.
+    if lx.floor() as i32 != doc.0.floor() as i32 || ly.floor() as i32 != doc.1.floor() as i32 {
+        stroke_brush_line(state, ToolKind::Pixel, lx, ly, doc.0, doc.1);
+        state.last_doc_pos = Some(doc);
+    }
+}
+
+fn drag_brush(state: &mut AppState, tool: ToolKind, doc: (f64, f64)) {
+    let Some((lx, ly)) = state.last_doc_pos else {
+        stamp_brush_point(state, tool, doc.0, doc.1);
+        state.last_doc_pos = Some(doc);
+        return;
+    };
+    let dx = doc.0 - lx;
+    let dy = doc.1 - ly;
+    if dx * dx + dy * dy < 1e-8 {
+        return;
+    }
+    let color = paint_color_for_tool(state, tool);
+    let clip = state.stroke_paint_clip.clone();
+    let hardness = state.brush_hardness;
+    let radius = brush_radius(state);
+    let eraser = tool == ToolKind::Eraser;
+
+    if !state.stroke_smooth_started {
+        let mx = (lx + doc.0) * 0.5;
+        let my = (ly + doc.1) * 0.5;
+        let dirty = {
+            let Some(layer) = state.doc.active_layer_mut() else {
+                return;
+            };
+            stroke_line_spaced_cached(
+                layer,
+                lx,
+                ly,
+                mx,
+                my,
+                radius,
+                hardness,
+                color,
+                eraser,
+                clip.as_ref(),
+                &mut state.stroke_next_dab_distance,
+                &mut state.brush_stamp_cache,
+            )
+        };
+        if let Some(rect) = dirty {
+            state.capture_undo_rect(Some(rect));
+            state.add_stroke_dirty_rect(Some(rect));
+        }
+        state.stroke_smooth_started = true;
+        state.stroke_smooth_prev_doc = Some(doc);
+        state.last_doc_pos = Some((mx, my));
+        return;
+    }
+
+    let prev_raw = state.stroke_smooth_prev_doc.unwrap_or((lx, ly));
+    let sx = (prev_raw.0 + doc.0) * 0.5;
+    let sy = (prev_raw.1 + doc.1) * 0.5;
+    let dirty = {
+        let Some(layer) = state.doc.active_layer_mut() else {
+            return;
+        };
+        stroke_quadratic_spaced_cached(
+            layer,
+            lx,
+            ly,
+            prev_raw.0,
+            prev_raw.1,
+            sx,
+            sy,
+            radius,
+            hardness,
+            color,
+            eraser,
+            clip.as_ref(),
+            &mut state.stroke_next_dab_distance,
+            &mut state.brush_stamp_cache,
+        )
+    };
+    if let Some(rect) = dirty {
+        state.capture_undo_rect(Some(rect));
+        state.add_stroke_dirty_rect(Some(rect));
+    }
+    state.stroke_smooth_prev_doc = Some(doc);
+    state.last_doc_pos = Some((sx, sy));
+}
+
+fn sample_eyedropper(state: &mut AppState, doc: (f64, f64), outcome: &mut CanvasOutcome) {
+    let x = doc.0.floor() as i32;
+    let y = doc.1.floor() as i32;
+    // Bounds check BEFORE compositing.
+    if x < 0 || y < 0 || x >= state.doc.width as i32 || y >= state.doc.height as i32 {
+        return;
+    }
+    ensure_composite_cache(state);
+    let Some(straight) = sample_composite_premul(
+        &state.composite_cache_premul,
+        state.doc.width,
+        state.doc.height,
+        x,
+        y,
+    ) else {
+        return;
+    };
+    if state.pointer_drag_button == 3 {
+        state.bg = straight;
+        state.picker_target = ColorSlot::Right;
+        outcome.color_picked = Some(ColorSlot::Right);
+    } else {
+        state.fg = straight;
+        state.picker_target = ColorSlot::Left;
+        outcome.color_picked = Some(ColorSlot::Left);
+        push_recent_color(state, straight, outcome);
+    }
+}
+
+fn ensure_composite_cache(state: &mut AppState) {
+    let w = state.doc.width;
+    let h = state.doc.height;
+    let expected = (w * h * 4) as usize;
+    if state.composite_cache_premul.len() != expected
+        || state.composite_cache_at_revision != state.document_visual_revision
+    {
+        state.composite_cache_premul.resize(expected, 0);
+        composite_layers_into(
+            &mut state.composite_cache_premul,
+            w,
+            h,
+            &state.doc.layers,
+        );
+        state.composite_cache_at_revision = state.document_visual_revision;
+    }
+}
+
+fn apply_fill(state: &mut AppState, doc: (f64, f64), outcome: &mut CanvasOutcome) {
+    if !in_doc_bounds(state, doc.0, doc.1) {
+        return;
+    }
+    if let Some(sel) = state.selection.as_ref() {
+        if !sel.contains_point(doc.0, doc.1) {
+            return;
+        }
+    }
+    if layer_hidden_or_transparent(state) {
+        outcome.hidden_layer_paint_warning = true;
+    }
+    let x = doc.0.floor() as u32;
+    let y = doc.1.floor() as u32;
+    let color = state.active_paint_color();
+    let premul = straight_rgba_to_premul(color);
+    let tol = state.fill_tolerance;
+    let clip = state.selection.clone();
+
+    // Validate first; snapshot only after we know the click can fill.
+    state.begin_stroke_undo();
+    // Capture the clip bbox (or full canvas) so undo stays sparse without a pre-fill full clone.
+    if let Some(sel) = clip.as_ref() {
+        match sel {
+            Selection::Rect(sx, sy, sw, sh) => {
+                state.capture_undo_rect(Some((*sx, *sy, *sw, *sh)));
+            }
+            Selection::Region { tight_bbox, width, height, mask, .. } => {
+                let bbox = tight_bbox.or_else(|| crate::tools::region_tight_bbox(mask, *width, *height));
+                if let Some(b) = bbox {
+                    state.capture_undo_rect(Some(b));
+                } else {
+                    state.capture_undo_rect(Some((0, 0, state.doc.width as i32, state.doc.height as i32)));
+                }
+            }
+        }
+    } else {
+        state.capture_undo_rect(Some((
+            0,
+            0,
+            state.doc.width as i32,
+            state.doc.height as i32,
+        )));
+    }
+
+    let dirty = {
+        let Some(layer) = state.doc.active_layer_mut() else {
+            state.undo_snapshot = None;
+            return;
+        };
+        flood_fill(layer, x, y, premul, tol, clip.as_ref())
+    };
+    if dirty.is_some() {
+        if state.commit_stroke_undo() {
+            state.add_stroke_dirty_rect(dirty);
+            push_recent_color(state, color, outcome);
+        }
+    } else {
+        state.undo_snapshot = None;
+    }
+}
+
+fn apply_magic_select(state: &mut AppState, doc: (f64, f64)) {
+    if !in_doc_bounds(state, doc.0, doc.1) {
+        return;
+    }
+    let x = doc.0.floor() as u32;
+    let y = doc.1.floor() as u32;
+    let Some(layer) = state.doc.active_layer_ref() else {
+        return;
+    };
+    let (mask, bbox) = flood_select_mask(layer, x, y, state.fill_tolerance);
+    if bbox.is_none() {
+        state.selection = None;
+        return;
+    }
+    let outline = region_mask_outline_segments(&mask, state.doc.width, state.doc.height);
+    state.selection = Some(Selection::Region {
+        width: state.doc.width,
+        height: state.doc.height,
+        mask,
+        tight_bbox: bbox,
+        outline_segments: outline,
+    });
+}
+
+fn constrain_shape(tool: ToolKind, x0: f64, y0: f64, x1: f64, y1: f64, shift: bool) -> (f64, f64) {
+    if !shift {
+        return (x1, y1);
+    }
+    match tool {
+        ToolKind::Line => constrain_line_15(x0, y0, x1, y1),
+        ToolKind::Rect | ToolKind::Ellipse | ToolKind::SelectRect => constrain_square(x0, y0, x1, y1),
+        _ => (x1, y1),
+    }
+}
+
+fn constrain_line_15(x0: f64, y0: f64, x1: f64, y1: f64) -> (f64, f64) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-9 {
+        return (x1, y1);
+    }
+    let step = std::f64::consts::PI / 12.0;
+    let ang = dy.atan2(dx);
+    let snapped = (ang / step).round() * step;
+    (x0 + len * snapped.cos(), y0 + len * snapped.sin())
+}
+
+fn constrain_square(x0: f64, y0: f64, x1: f64, y1: f64) -> (f64, f64) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let s = dx.abs().max(dy.abs());
+    let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+    let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+    (x0 + s * sx, y0 + s * sy)
+}
+
+fn commit_shape(
+    state: &mut AppState,
+    tool: ToolKind,
+    doc: (f64, f64),
+    shift: bool,
+    outcome: &mut CanvasOutcome,
+) {
+    let Some((x0, y0)) = state.drag_start_doc else {
+        return;
+    };
+    let (x1, y1) = constrain_shape(tool, x0, y0, doc.0, doc.1, shift);
+    let color = state.active_paint_color();
+    let radius = brush_radius(state);
+    let hardness = state.brush_hardness;
+    let filled = state.shape_filled;
+    let clip = state.selection.clone();
+    state.begin_stroke_undo();
+    let dirty = {
+        let Some(layer) = state.doc.active_layer_mut() else {
+            state.undo_snapshot = None;
+            return;
+        };
+        match tool {
+            ToolKind::Line => draw_line_capsule(
+                layer,
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+                hardness,
+                color,
+                false,
+                clip.as_ref(),
+                &mut state.brush_stamp_cache,
+            ),
+            ToolKind::Rect => draw_rect_outline(
+                layer,
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+                hardness,
+                color,
+                filled,
+                false,
+                clip.as_ref(),
+                &mut state.brush_stamp_cache,
+            ),
+            ToolKind::Ellipse => draw_ellipse(
+                layer,
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+                hardness,
+                color,
+                filled,
+                false,
+                clip.as_ref(),
+                &mut state.brush_stamp_cache,
+            ),
+            _ => None,
+        }
+    };
+    if let Some(rect) = dirty {
+        state.capture_undo_rect(Some(rect));
+        if state.commit_stroke_undo() {
+            push_recent_color(state, color, outcome);
+        }
+    } else {
+        state.undo_snapshot = None;
+    }
+}
+
+fn clip_selection_rect(
+    state: &AppState,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) -> Option<(i32, i32, i32, i32)> {
+    let (x, y, w, h) = AppState::normalize_rect(x0, y0, x1, y1);
+    clip_rect_to_doc(state.doc.width, state.doc.height, (x, y, w, h))
+}
+
+    fn release_select_rect(state: &mut AppState, doc: (f64, f64), shift: bool) {
+    let Some((x0, y0)) = state.drag_start_doc else {
+        return;
+    };
+    let (x1, y1) = if shift {
+        constrain_square(x0, y0, doc.0, doc.1)
+    } else {
+        (doc.0, doc.1)
+    };
+    let dist_screen = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt() * state.zoom;
+    if dist_screen < SELECT_CLICK_PX {
+        state.selection = None;
+        return;
+    }
+    state.selection = clip_selection_rect(state, x0, y0, x1, y1)
+        .map(|(x, y, w, h)| Selection::Rect(x, y, w, h));
+}
+
+fn press_move(state: &mut AppState, doc: (f64, f64)) {
+    if let Some(f) = state.floating.as_ref() {
+        match float_press_at(doc.0, doc.1, state.zoom, f) {
+            FloatPress::Body => {
+                state.floating_drag = Some(FloatingDrag::Move {
+                    grab_off_x: doc.0 - f.x,
+                    grab_off_y: doc.1 - f.y,
+                });
+            }
+            FloatPress::Corner(i) => {
+                let opp = (i + 2) % 4;
+                let fw = f.w.max(1) as f64;
+                let fh = f.h.max(1) as f64;
+                let m = floating_image_to_doc_matrix(f);
+                let (lx, ly) = floating::corner_local(opp, fw, fh);
+                let anchor = m.transform_point(lx, ly);
+                state.floating_drag = Some(FloatingDrag::ResizeCorner {
+                    dragged_corner: i,
+                    anchor_doc: anchor,
+                });
+            }
+            FloatPress::Edge(e) => {
+                let fw = f.w.max(1) as f64;
+                let fh = f.h.max(1) as f64;
+                let m = floating_image_to_doc_matrix(f);
+                let (lx, ly) = floating::edge_anchor_local_for_resize(e, fw, fh);
+                let anchor = m.transform_point(lx, ly);
+                state.floating_drag = Some(FloatingDrag::ResizeEdge {
+                    edge: e,
+                    anchor_doc: anchor,
+                });
+            }
+            FloatPress::Rotate => {
+                let c = floating_transform_center(f);
+                let start = (doc.1 - c.1).atan2(doc.0 - c.0);
+                state.floating_drag = Some(FloatingDrag::Rotate {
+                    base_angle_deg: f.angle_deg,
+                    start_pointer_rad: start,
+                });
+            }
+            FloatPress::Outside => {
+                CanvasViewState::commit_floating(state);
+            }
+        }
+        return;
+    }
+
+    let Some(sel) = state.selection.clone() else {
+        return;
+    };
+    if !sel.contains_point(doc.0, doc.1) {
+        return;
+    }
+    lift_selection(state, &sel, doc);
+}
+
+fn lift_selection(state: &mut AppState, sel: &Selection, doc: (f64, f64)) {
+    match sel {
+        Selection::Rect(x, y, w, h) => {
+            if *w <= 0 || *h <= 0 {
+                return;
+            }
+            let data = {
+                let Some(layer) = state.doc.active_layer_ref() else {
+                    return;
+                };
+                copy_rect(layer, *x, *y, *w, *h)
+            };
+            state.begin_stroke_undo();
+            state.capture_undo_rect(Some((*x, *y, *w, *h)));
+            if let Some(layer) = state.doc.active_layer_mut() {
+                clear_rect(layer, *x, *y, *w, *h);
+            }
+            state.commit_stroke_undo();
+            let mut f = FloatingSelection::new_lifted(*w, *h, data, *x as f64, *y as f64);
+            state.floating_drag = Some(FloatingDrag::Move {
+                grab_off_x: doc.0 - f.x,
+                grab_off_y: doc.1 - f.y,
+            });
+            // Keep a unique id; new_lifted already assigned one.
+            let _ = &mut f;
+            state.floating = Some(f);
+        }
+        Selection::Region {
+            mask,
+            tight_bbox,
+            width,
+            height,
+            ..
+        } => {
+            let bbox = tight_bbox.or_else(|| crate::tools::region_tight_bbox(mask, *width, *height));
+            let Some((x, y, w, h)) = bbox else {
+                return;
+            };
+            let data = {
+                let Some(layer) = state.doc.active_layer_ref() else {
+                    return;
+                };
+                copy_region_masked(layer, mask, x, y, w, h)
+            };
+            state.begin_stroke_undo();
+            state.capture_undo_rect(Some((x, y, w, h)));
+            if let Some(layer) = state.doc.active_layer_mut() {
+                clear_region_masked_rect(layer, mask, x, y, w, h);
+            }
+            state.commit_stroke_undo();
+            let f = FloatingSelection::new_lifted(w, h, data, x as f64, y as f64);
+            state.floating_drag = Some(FloatingDrag::Move {
+                grab_off_x: doc.0 - f.x,
+                grab_off_y: doc.1 - f.y,
+            });
+            state.floating = Some(f);
+        }
+    }
+}
+
+fn drag_move(state: &mut AppState, doc: (f64, f64), shift: bool) {
+    let Some(drag) = state.floating_drag else {
+        return;
+    };
+    let Some(f) = state.floating.as_mut() else {
+        return;
+    };
+    match drag {
+        FloatingDrag::Move {
+            grab_off_x,
+            grab_off_y,
+        } => {
+            f.x = doc.0 - grab_off_x;
+            f.y = doc.1 - grab_off_y;
+        }
+        FloatingDrag::Rotate {
+            base_angle_deg,
+            start_pointer_rad,
+        } => {
+            let c = floating_transform_center(f);
+            let now = (doc.1 - c.1).atan2(doc.0 - c.0);
+            let mut angle = base_angle_deg + (now - start_pointer_rad).to_degrees();
+            if shift {
+                angle = (angle / 15.0).round() * 15.0;
+            }
+            f.angle_deg = angle;
+        }
+        FloatingDrag::ResizeCorner {
+            dragged_corner,
+            anchor_doc,
+        } => {
+            apply_floating_resize_corner(f, dragged_corner, anchor_doc, doc);
+            if shift {
+                let s = f.scale_x.max(f.scale_y);
+                f.scale_x = s;
+                f.scale_y = s;
+                apply_floating_resize_corner(f, dragged_corner, anchor_doc, doc);
+                f.scale_x = s;
+                f.scale_y = s;
+            }
+        }
+        FloatingDrag::ResizeEdge { edge, anchor_doc } => {
+            apply_floating_resize_edge(f, edge, anchor_doc, doc);
+        }
+    }
+}
+
+fn straight_rgba_to_premul(c: [u8; 4]) -> [u8; 4] {
+    let v = crate::document::straight_to_premul(&c);
+    [v[0], v[1], v[2], v[3]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::Document;
+    use crate::tools::ToolKind;
+
+    fn viewport() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))
+    }
+
+    #[test]
+    fn canvas_view_state_default_and_invalidate() {
+        let mut view = CanvasViewState::new();
+        assert!(view.canvas_texture.is_none());
+        assert_eq!(view.uploaded_revision, u64::MAX);
+        view.uploaded_revision = 3;
+        view.uploaded_doc_wh = (10, 10);
+        view.invalidate_textures();
+        assert_eq!(view.uploaded_revision, u64::MAX);
+        assert_eq!(view.uploaded_doc_wh, (0, 0));
+        let _ = CanvasViewState::default();
+    }
+
+    #[test]
+    fn zoom_to_fit_centers_document() {
+        let mut state = AppState::new();
+        state.doc = Document::new(200, 100);
+        state.active_tab_needs_fit = true;
+        CanvasViewState::zoom_to_fit(&mut state, viewport());
+        assert!(!state.active_tab_needs_fit);
+        assert!(state.zoom > 1.0);
+        let dw = 200.0 * state.zoom;
+        let dh = 100.0 * state.zoom;
+        assert!((state.pan_x - (800.0 - dw) * 0.5).abs() < 1e-6);
+        assert!((state.pan_y - (600.0 - dh) * 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zoom_step_clears_needs_fit_and_clamps() {
+        let mut state = AppState::new();
+        state.zoom = 1.0;
+        state.active_tab_needs_fit = true;
+        CanvasViewState::zoom_step(&mut state, viewport(), 1.25);
+        assert!(!state.active_tab_needs_fit);
+        assert!((state.zoom - 1.25).abs() < 1e-9);
+
+        state.zoom = 31.0;
+        CanvasViewState::zoom_step(&mut state, viewport(), 2.0);
+        assert!((state.zoom - 32.0).abs() < 1e-9);
+
+        state.zoom = 0.06;
+        CanvasViewState::zoom_step(&mut state, viewport(), 0.1);
+        assert!((state.zoom - 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zoom_at_screen_pos_keeps_doc_point_under_cursor() {
+        let mut state = AppState::new();
+        state.zoom = 1.0;
+        state.pan_x = 0.0;
+        state.pan_y = 0.0;
+        let cursor = Pos2::new(100.0, 80.0);
+        let before = screen_to_doc(&state, viewport(), cursor);
+        CanvasViewState::zoom_at_screen_pos(&mut state, viewport(), cursor, 2.0);
+        let after = screen_to_doc(&state, viewport(), cursor);
+        assert!((before.0 - after.0).abs() < 1e-6);
+        assert!((before.1 - after.1).abs() < 1e-6);
+        assert!((state.zoom - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zoom_100_sets_actual_size() {
+        let mut state = AppState::new();
+        state.zoom = 2.5;
+        CanvasViewState::zoom_100(&mut state, viewport());
+        assert!((state.zoom - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn commit_floating_stamps_and_clears() {
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.doc.layers[0].pixels.fill(0);
+        let data = vec![255u8; 4 * 4 * 4];
+        state.floating = Some(FloatingSelection::new_pasted(4, 4, data, 2.0, 2.0));
+        assert!(CanvasViewState::commit_floating(&mut state));
+        assert!(state.floating.is_none());
+        assert!(state.floating_drag.is_none());
+        assert!(state.modified);
+        assert!(state.history.can_undo());
+        let px = state.doc.layers[0].pixel_premul(3, 3);
+        assert_eq!(px, [255, 255, 255, 255]);
+        assert!(state.document_visual_revision > 0);
+        assert!(state.layers_stack_revision > 0);
+        assert!(state.save_revision > 0);
+    }
+
+    #[test]
+    fn cancel_or_finish_active_drag_commits_mid_stroke() {
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        state.begin_stroke_undo();
+        state.brush_stroke_in_progress = true;
+        state.active_drag_tool = Some(ToolKind::Brush);
+        state.capture_undo_rect(Some((0, 0, 4, 4)));
+        state.doc.layers[0].pixels[0..4].copy_from_slice(&[9, 8, 7, 255]);
+        state.add_stroke_dirty_rect(Some((0, 0, 4, 4)));
+        CanvasViewState::switch_tool(&mut state, ToolKind::Hand);
+        assert!(!state.brush_stroke_in_progress);
+        assert!(state.active_drag_tool.is_none());
+        assert!(state.undo_snapshot.is_none());
+        assert!(state.history.can_undo());
+        assert_eq!(state.tool, ToolKind::Hand);
+        assert!(state.undo());
+        assert_eq!(&state.doc.layers[0].pixels[0..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn switch_tool_pixel_vs_brush_size_persistence() {
+        let mut state = AppState::new();
+        state.tool = ToolKind::Brush;
+        state.brush_size = 12.0;
+        state.saved_brush_size = 12.0;
+        state.saved_pixel_size = 1.0;
+        CanvasViewState::switch_tool(&mut state, ToolKind::Pixel);
+        assert_eq!(state.tool, ToolKind::Pixel);
+        assert_eq!(state.brush_size, 1.0);
+        assert_eq!(state.saved_brush_size, 12.0);
+        state.brush_size = 3.0;
+        CanvasViewState::switch_tool(&mut state, ToolKind::Eraser);
+        assert_eq!(state.tool, ToolKind::Eraser);
+        assert_eq!(state.brush_size, 12.0);
+        assert_eq!(state.saved_pixel_size, 3.0);
+        CanvasViewState::switch_tool(&mut state, ToolKind::Pixel);
+        assert_eq!(state.brush_size, 3.0);
+    }
+
+    #[test]
+    fn select_all_deselect_and_delete() {
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        CanvasViewState::select_all(&mut state);
+        assert!(matches!(state.selection, Some(Selection::Rect(0, 0, 8, 8))));
+        CanvasViewState::deselect(&mut state);
+        assert!(state.selection.is_none());
+
+        state.selection = Some(Selection::Rect(1, 1, 2, 2));
+        assert!(CanvasViewState::delete_selection_or_floating(&mut state));
+        assert_eq!(state.doc.layers[0].pixel_premul(1, 1), [0, 0, 0, 0]);
+        assert!(state.history.can_undo());
+    }
+
+    #[test]
+    fn delete_uncommitted_paste_does_not_dirty_clean_doc() {
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        state.modified = false;
+        state.floating = Some(FloatingSelection::new_pasted(
+            2,
+            2,
+            vec![1u8; 16],
+            0.0,
+            0.0,
+        ));
+        assert!(CanvasViewState::delete_selection_or_floating(&mut state));
+        assert!(state.floating.is_none());
+        assert!(!state.modified);
+        assert!(!state.history.can_undo());
+    }
+
+    #[test]
+    fn select_all_commits_floating_first() {
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        state.doc.layers[0].pixels.fill(0);
+        state.floating = Some(FloatingSelection::new_pasted(
+            2,
+            2,
+            vec![255u8; 16],
+            1.0,
+            1.0,
+        ));
+        CanvasViewState::select_all(&mut state);
+        assert!(state.floating.is_none());
+        assert_eq!(state.doc.layers[0].pixel_premul(1, 1), [255, 255, 255, 255]);
+        assert!(matches!(state.selection, Some(Selection::Rect(0, 0, 8, 8))));
+    }
+
+    #[test]
+    fn cancel_clears_shape_preview_without_committing() {
+        let mut state = AppState::new();
+        state.active_drag_tool = Some(ToolKind::Rect);
+        state.drag_start_doc = Some((1.0, 1.0));
+        state.shape_drag_preview = Some((ToolKind::Rect, 1.0, 1.0, 8.0, 8.0));
+        CanvasViewState::cancel_or_finish_active_drag(&mut state);
+        assert!(state.shape_drag_preview.is_none());
+        assert!(state.drag_start_doc.is_none());
+        assert!(state.active_drag_tool.is_none());
+        assert!(!state.history.can_undo());
+    }
+}
