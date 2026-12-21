@@ -327,14 +327,6 @@ impl CanvasViewState {
         let show_canvas_cursor =
             !modal_open && (canvas_hovered || panning || state.active_drag_tool.is_some());
 
-        self.paint_brush_cursor(
-            ui,
-            state,
-            viewport,
-            active_cursor_pos,
-            !modal_open && !panning && (canvas_hovered || state.active_drag_tool.is_some()),
-        );
-
         if show_canvas_cursor {
             if let Some(os_cursor) = hardware_override_cursor(state, panning, self.cursor_doc_pos) {
                 ui.ctx().set_cursor_icon(os_cursor);
@@ -544,56 +536,6 @@ impl CanvasViewState {
 
         if let Some(f) = state.floating.as_ref() {
             paint_floating_handles(&painter, state, viewport, f);
-        }
-    }
-
-    fn paint_brush_cursor(
-        &self,
-        ui: &egui::Ui,
-        state: &AppState,
-        viewport: Rect,
-        pointer: Option<Pos2>,
-        paint: bool,
-    ) {
-        if !paint {
-            return;
-        }
-        let Some(pos) = pointer else {
-            return;
-        };
-        if !matches!(
-            state.tool,
-            ToolKind::Brush | ToolKind::Pixel | ToolKind::Eraser
-        ) {
-            return;
-        }
-        if self.mmb_panning || self.space_panning {
-            return;
-        }
-        let painter = ui.painter().with_clip_rect(viewport);
-        let radius = (state.brush_size * state.zoom * 0.5) as f32;
-        if state.tool == ToolKind::Pixel {
-            let half = radius.max(0.5);
-            let r = Rect::from_center_size(pos, Vec2::splat(half * 2.0));
-            painter.rect_stroke(
-                r,
-                0.0,
-                Stroke::new(1.0, Color32::from_white_alpha(220)),
-                StrokeKind::Outside,
-            );
-            painter.rect_stroke(
-                r.expand(1.0),
-                0.0,
-                Stroke::new(1.0, Color32::from_black_alpha(180)),
-                StrokeKind::Outside,
-            );
-        } else {
-            painter.circle_stroke(pos, radius.max(0.5), Stroke::new(1.0, Color32::WHITE));
-            painter.circle_stroke(
-                pos,
-                (radius + 1.0).max(1.0),
-                Stroke::new(1.0, Color32::from_black_alpha(180)),
-            );
         }
     }
 
