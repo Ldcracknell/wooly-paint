@@ -60,13 +60,14 @@ impl WoolyApp {
         install_fonts(&cc.egui_ctx);
         let mut state = AppState::new();
         settings::load_into(&mut state);
+        state.gpu_compositing_override = match std::env::var("WOOLY_PAINT_GPU").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        };
         let theme = resolve_theme(&cc.egui_ctx, state.color_theme);
         apply_theme(&cc.egui_ctx, &theme);
-        let mut app = Self::from_parts(state, theme, open_paths, true);
-        if std::env::var("WOOLY_PAINT_GPU").as_deref() == Ok("1") {
-            app.canvas.gpu = cc.wgpu_render_state.as_ref().and_then(gpu::Compositor::new);
-        }
-        app
+        Self::from_parts(state, theme, open_paths, true)
     }
 
     /// Construct without an eframe window, for `egui_kittest`.
@@ -976,6 +977,12 @@ impl WoolyApp {
                 self.theme_applied = false;
                 settings::persist(&self.state);
             }
+            TopBarAction::SetGpuCompositing(enabled) => {
+                self.state.gpu_compositing_override = None;
+                self.state.gpu_compositing = enabled;
+                settings::persist(&self.state);
+                ctx.request_repaint();
+            }
             TopBarAction::Keybinds => {
                 self.modal = Some(ModalDialog::Keybinds {
                     draft: self.state.tool_keybinds.clone(),
@@ -1547,7 +1554,13 @@ fn resolve_theme(ctx: &egui::Context, pref: ColorTheme) -> ThemeColors {
 }
 
 impl eframe::App for WoolyApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Err(message) = self.canvas.sync_gpu_preference(
+            self.state.gpu_compositing_enabled(),
+            frame.wgpu_render_state(),
+        ) {
+            self.show_toast(message);
+        }
         self.show(ui);
     }
 

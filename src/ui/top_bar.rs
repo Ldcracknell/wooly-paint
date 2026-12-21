@@ -60,6 +60,7 @@ pub enum TopBarAction {
     ImportPalette,
     ExportPalette,
     SetTheme(ColorTheme),
+    SetGpuCompositing(bool),
     Keybinds,
     CheckUpdates,
     SelectTab(u64),
@@ -293,6 +294,18 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
             appearance_item(ui, "Dark", ColorTheme::Dark, state.color_theme, actions);
             appearance_item(ui, "Light", ColorTheme::Light, state.color_theme, actions);
         });
+        let mut enabled = state.gpu_compositing_enabled();
+        if ui
+            .checkbox(&mut enabled, "GPU Compositing")
+            .on_hover_text(
+                "Blend layers on the GPU for faster opacity and visibility changes. \
+                 Uses more video memory. Unsupported documents use the CPU.",
+            )
+            .changed()
+        {
+            actions.push(TopBarAction::SetGpuCompositing(enabled));
+            ui.close();
+        }
         menu_item(ui, "Keybinds…", "", TopBarAction::Keybinds, actions);
         menu_item(ui, "Check for Updates…", "", TopBarAction::CheckUpdates, actions);
     });

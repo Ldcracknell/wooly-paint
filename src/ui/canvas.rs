@@ -39,7 +39,8 @@ pub struct CanvasOutcome {
 
 /// Persistent GPU textures and pointer/pan state for the canvas viewport.
 pub struct CanvasViewState {
-    pub(super) gpu: Option<super::gpu::Compositor>,
+    gpu: Option<super::gpu::Compositor>,
+    gpu_requested: bool,
     pub canvas_texture: Option<egui::TextureHandle>,
     // A CPU fallback still has to fit egui's per-texture dimension limit.
     oversized_tiles: Vec<(crate::tools::DirtyRect, egui::TextureHandle)>,
@@ -68,6 +69,7 @@ impl CanvasViewState {
     pub fn new() -> Self {
         Self {
             gpu: None,
+            gpu_requested: false,
             canvas_texture: None,
             oversized_tiles: Vec::new(),
             uploaded_revision: u64::MAX,
@@ -84,6 +86,27 @@ impl CanvasViewState {
             uploaded_filter: TextureFilter::Linear,
             checkerboard: None,
         }
+    }
+
+    /// Apply changes before painting: the previous frame may still reference
+    /// the registered GPU texture when the Settings menu action is handled.
+    pub(super) fn sync_gpu_preference(
+        &mut self,
+        enabled: bool,
+        renderer: Option<&eframe::egui_wgpu::RenderState>,
+    ) -> Result<(), &'static str> {
+        if self.gpu_requested == enabled {
+            return Ok(());
+        }
+        // Only retry a failed initialization when explicitly re-enabled.
+        self.gpu_requested = enabled;
+        self.gpu = if enabled {
+            Some(renderer.and_then(super::gpu::Compositor::new)
+                .ok_or("GPU compositing unavailable. Using CPU.")?)
+        } else {
+            None
+        };
+        Ok(())
     }
 
     /// Drop GPU textures after a tab switch or document resize.
@@ -1916,10 +1939,22 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_gpu_falls_back_without_retrying_every_frame() {
+        let ctx = egui::Context::default();
+        let mut view = CanvasViewState::new();
+        let mut state = AppState::new();
+        assert!(view.sync_gpu_preference(true, None).is_err());
+        view.sync_gpu_preference(true, None).unwrap();
+        view.sync_gpu_textures(&ctx, &mut state);
+        assert!(view.canvas_texture.is_some());
+        view.sync_gpu_preference(false, None).unwrap();
+        assert!(view.sync_gpu_preference(true, None).is_err());
+    }
+
+    #[test]
     #[ignore = "requires a compute-capable wgpu adapter"]
     fn gpu_canvas_matches_cpu_through_opacity_strokes_and_fallback() {
         use crate::document::BlendMode;
-        use crate::ui::gpu::Compositor;
         use eframe::egui_wgpu::{RendererOptions, WgpuSetup};
 
         let rs = egui_kittest::wgpu::create_render_state(
@@ -1929,7 +1964,7 @@ mod tests {
         eprintln!("Canvas test adapter: {:?}", rs.adapter.get_info());
         let ctx = egui::Context::default();
         let mut view = CanvasViewState::new();
-        view.gpu = Some(Compositor::new(&rs).expect("compute pipeline"));
+        view.sync_gpu_preference(true, Some(&rs)).unwrap();
         let mut state = AppState::new();
         state.doc = Document::new(67, 73);
         for _ in 1..5 {
@@ -1999,6 +2034,19 @@ mod tests {
         state.bump_layer_properties(4);
         view.sync_gpu_textures(&ctx, &mut state);
         view.gpu.as_ref().unwrap().assert_matches(&state.doc);
+
+        let registered = view.gpu.as_ref().unwrap().texture_id().unwrap();
+        let revision = state.save_revision;
+        view.sync_gpu_preference(false, Some(&rs)).unwrap();
+        assert!(rs.renderer.read().texture(&registered).is_none());
+        view.sync_gpu_textures(&ctx, &mut state);
+        assert!(view.canvas_texture.is_some());
+        assert_eq!(state.composite_cache_premul, state.doc.composite());
+        view.sync_gpu_preference(true, Some(&rs)).unwrap();
+        view.sync_gpu_textures(&ctx, &mut state);
+        assert!(view.canvas_texture.is_none());
+        view.gpu.as_ref().unwrap().assert_matches(&state.doc);
+        assert_eq!(revision, state.save_revision);
     }
 
     #[test]

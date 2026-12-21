@@ -183,6 +183,10 @@ pub struct AppState {
     pub recent_files: Vec<PathBuf>,
     /// Appearance preference persisted with other settings.
     pub color_theme: ColorTheme,
+    /// Global preference, independent of the current tab's blend modes.
+    pub gpu_compositing: bool,
+    /// A launch override must not rewrite the saved preference.
+    pub gpu_compositing_override: Option<bool>,
     /// Tool captured at pointer-down so mid-drag tool switches cannot corrupt the stroke.
     pub active_drag_tool: Option<ToolKind>,
     /// Monotonically bumped on every document mutation, including incremental stroke commits.
@@ -220,6 +224,10 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn gpu_compositing_enabled(&self) -> bool {
+        self.gpu_compositing_override.unwrap_or(self.gpu_compositing)
+    }
+
     /// Paint color for the active pointer drag (left → [`Self::fg`], right → [`Self::bg`]).
     pub fn active_paint_color(&self) -> [u8; 4] {
         if self.pointer_drag_button == 3 {
@@ -290,6 +298,8 @@ impl AppState {
             palette_book: PaletteBook::new_builtin_only(),
             recent_files: Vec::new(),
             color_theme: ColorTheme::System,
+            gpu_compositing: false,
+            gpu_compositing_override: None,
             active_drag_tool: None,
             save_revision: 0,
             document_visual_revision: 0,

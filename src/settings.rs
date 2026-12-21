@@ -54,6 +54,8 @@ struct FileSettings {
     #[serde(default)]
     show_pixel_grid: bool,
     #[serde(default)]
+    gpu_compositing: bool,
+    #[serde(default)]
     deleted_builtin_palettes: Vec<String>,
 }
 
@@ -179,6 +181,7 @@ fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (ColorTheme, bool) {
     state.palette_book.deleted_builtin_palettes = parsed.deleted_builtin_palettes;
     let merged_presets = state.palette_book.merge_missing_builtin_presets();
     state.show_pixel_grid = parsed.show_pixel_grid;
+    state.gpu_compositing = parsed.gpu_compositing;
     state.recent_files = parsed
         .recent_files
         .into_iter()
@@ -228,8 +231,7 @@ fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
     }
 }
 
-/// Write current preferences to disk (best-effort; ignores I/O errors).
-pub fn persist(state: &AppState) {
+fn file_settings(state: &AppState) -> FileSettings {
     let binds: Vec<StoredBind> = state
         .tool_keybinds
         .iter()
@@ -243,15 +245,21 @@ pub fn persist(state: &AppState) {
         .iter()
         .filter_map(|p| p.to_str().map(str::to_owned))
         .collect();
-    let data = FileSettings {
+    FileSettings {
         color_scheme: state.color_theme.to_storage().to_string(),
         tool_keybinds: binds,
         recent_files,
         palettes: state.palette_book.entries.clone(),
         active_palette: state.palette_book.active,
         show_pixel_grid: state.show_pixel_grid,
+        gpu_compositing: state.gpu_compositing,
         deleted_builtin_palettes: state.palette_book.deleted_builtin_palettes.clone(),
-    };
+    }
+}
+
+/// Write current preferences to disk (best-effort; ignores I/O errors).
+pub fn persist(state: &AppState) {
+    let data = file_settings(state);
     let path = config_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -422,6 +430,22 @@ mod tests {
         assert_eq!(state.tool_keybinds[0], (ToolKind::Brush, Some('z')));
         assert!(state.palette_book.entries.iter().any(|p| p.name == "Custom"));
         assert!(state.palette_book.entries.iter().any(|p| p.name == "Pico-8"));
+    }
+
+    #[test]
+    fn gpu_compositing_round_trips_without_persisting_session_overrides() {
+        let mut state = AppState::new();
+        load_from_bytes(&mut state, b"{}");
+        assert!(!state.gpu_compositing_enabled());
+        for enabled in [true, false] {
+            state.gpu_compositing = enabled;
+            state.gpu_compositing_override = Some(!enabled);
+            assert_eq!(state.gpu_compositing_enabled(), !enabled);
+            let bytes = serde_json::to_vec(&file_settings(&state)).unwrap();
+            let mut restored = AppState::new();
+            load_from_bytes(&mut restored, &bytes);
+            assert_eq!(restored.gpu_compositing_enabled(), enabled);
+        }
     }
 
     #[test]
