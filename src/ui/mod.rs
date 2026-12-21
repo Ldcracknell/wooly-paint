@@ -17,7 +17,7 @@ use crate::palette::parse_palette_text;
 use crate::selection::Selection;
 use crate::settings::{self, ColorTheme};
 use crate::state::{AppState, FloatingSelection};
-use crate::tools::{copy_rect, copy_region_masked, ToolKind};
+use crate::tools::{copy_rect, copy_region_selection, ToolKind};
 use crate::updater::{self, UpdateApplyResult, UpdateCheckResult};
 use color_panel::{ColorPanelAction, ColorPanelState};
 use dialogs::{
@@ -1102,13 +1102,18 @@ impl WoolyApp {
                 tight_bbox,
                 width,
                 height,
+                seed_color,
                 ..
             }) => {
                 let bbox = tight_bbox.or_else(|| {
                     crate::tools::region_tight_bbox(mask, *width, *height)
                 })?;
                 let (x, y, w, h) = bbox;
-                Some((w, h, copy_region_masked(layer, mask, x, y, w, h)))
+                Some((
+                    w,
+                    h,
+                    copy_region_selection(layer, mask, x, y, w, h, *seed_color),
+                ))
             }
             None => {
                 let w = self.state.doc.width as i32;

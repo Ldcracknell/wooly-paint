@@ -13,6 +13,8 @@ pub enum Selection {
         tight_bbox: Option<(i32, i32, i32, i32)>,
         /// Cached mask boundary line segments `(x0, y0, x1, y1)` for fast marquee redraws.
         outline_segments: Vec<RegionOutlineSegment>,
+        /// Clicked premultiplied seed color for Magic Select when `tolerance > 0`.
+        seed_color: Option<[u8; 4]>,
     },
 }
 
@@ -174,6 +176,7 @@ mod tests {
             mask,
             tight_bbox: None,
             outline_segments: vec![],
+            seed_color: None,
         };
         assert!(region.contains_point(1.0, 1.0));
         assert!(!region.contains_point(0.0, 1.0));
@@ -192,6 +195,7 @@ mod tests {
             mask,
             tight_bbox: None,
             outline_segments: vec![],
+            seed_color: None,
         };
         assert!(region.contains_point(0.0, 0.0));
         assert!(!region.contains_point(1.0, 0.0));

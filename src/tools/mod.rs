@@ -942,8 +942,10 @@ pub fn stroke_line_square(
     }
 }
 
-/// Connected pixels matching `layer[(x,y)]` within `tolerance` (premul RGBA). Does not modify the layer.
-/// Uses a fast scanline fill (O(H) stack instead of 4× per-pixel pushes).
+/// Connected pixels matching `layer[(x,y)]` within `tolerance` (straight RGBA).
+/// Does not modify the layer. Uses a fast scanline fill (O(H) stack instead of 4× per-pixel pushes).
+/// When `tolerance > 0` on opaque or transparent seeds, extends a 2-ring antialiased fringe (`2`)
+/// up to the 50% coverage edge while keeping core pixels marked as `1`.
 pub fn flood_select_mask(
     layer: &Layer,
     x: u32,
@@ -1013,11 +1015,130 @@ pub fn flood_select_mask(
         }
     }
 
-    let bbox = if max_x < min_x {
-        None
-    } else {
-        Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
-    };
+    if max_x < min_x {
+        return (mask, None);
+    }
+
+    if tolerance > 0 && (start[3] == 255 || start[3] == 0) {
+        let scan_x0 = min_x as usize;
+        let scan_y0 = min_y as usize;
+        let scan_x1 = max_x as usize;
+        let scan_y1 = max_y as usize;
+
+        let mut ring1: Vec<(usize, usize)> = Vec::new();
+        for sy in scan_y0..=scan_y1 {
+            let row = sy * w;
+            for sx in scan_x0..=scan_x1 {
+                if mask[row + sx] != 1 {
+                    continue;
+                }
+                let neighbors = [
+                    sx.checked_sub(1).map(|nx| (nx, sy)),
+                    (sx + 1 < w).then_some((sx + 1, sy)),
+                    sy.checked_sub(1).map(|ny| (sx, ny)),
+                    (sy + 1 < h).then_some((sx, sy + 1)),
+                ];
+                for (nx, ny) in neighbors.into_iter().flatten() {
+                    let nidx = ny * w + nx;
+                    if mask[nidx] == 0 {
+                        mask[nidx] = 3;
+                        ring1.push((nx, ny));
+                    }
+                }
+            }
+        }
+
+        let mut ring2: Vec<(usize, usize)> = Vec::new();
+        if start[3] == 255 {
+            for &(fx, fy) in &ring1 {
+                let idx = fy * w + fx;
+                let keep = matches!(
+                    estimate_opaque_boundary_coverage(&layer.pixels, &mask, w, h, fx, fy, start),
+                    Some((_, t)) if t < 0.50
+                );
+                if keep {
+                    mask[idx] = 2;
+                    min_x = min_x.min(fx as i32);
+                    max_x = max_x.max(fx as i32);
+                    min_y = min_y.min(fy as i32);
+                    max_y = max_y.max(fy as i32);
+                    let neighbors = [
+                        fx.checked_sub(1).map(|nx| (nx, fy)),
+                        (fx + 1 < w).then_some((fx + 1, fy)),
+                        fy.checked_sub(1).map(|ny| (fx, ny)),
+                        (fy + 1 < h).then_some((fx, fy + 1)),
+                    ];
+                    for (nx, ny) in neighbors.into_iter().flatten() {
+                        let nidx = ny * w + nx;
+                        if mask[nidx] == 0 {
+                            mask[nidx] = 4;
+                            ring2.push((nx, ny));
+                        }
+                    }
+                } else {
+                    mask[idx] = 0;
+                }
+            }
+            for &(fx, fy) in &ring2 {
+                let idx = fy * w + fx;
+                let keep = matches!(
+                    estimate_opaque_boundary_coverage(&layer.pixels, &mask, w, h, fx, fy, start),
+                    Some((_, t)) if t < 0.50
+                );
+                if keep {
+                    mask[idx] = 2;
+                    min_x = min_x.min(fx as i32);
+                    max_x = max_x.max(fx as i32);
+                    min_y = min_y.min(fy as i32);
+                    max_y = max_y.max(fy as i32);
+                } else {
+                    mask[idx] = 0;
+                }
+            }
+        } else {
+            for &(fx, fy) in &ring1 {
+                let idx = fy * w + fx;
+                let a = layer.pixels[idx * 4 + 3];
+                if a > 0 && a < 128 {
+                    mask[idx] = 2;
+                    min_x = min_x.min(fx as i32);
+                    max_x = max_x.max(fx as i32);
+                    min_y = min_y.min(fy as i32);
+                    max_y = max_y.max(fy as i32);
+                    let neighbors = [
+                        fx.checked_sub(1).map(|nx| (nx, fy)),
+                        (fx + 1 < w).then_some((fx + 1, fy)),
+                        fy.checked_sub(1).map(|ny| (fx, ny)),
+                        (fy + 1 < h).then_some((fx, fy + 1)),
+                    ];
+                    for (nx, ny) in neighbors.into_iter().flatten() {
+                        let nidx = ny * w + nx;
+                        if mask[nidx] == 0 {
+                            mask[nidx] = 4;
+                            ring2.push((nx, ny));
+                        }
+                    }
+                } else {
+                    mask[idx] = 0;
+                }
+            }
+            for &(fx, fy) in &ring2 {
+                let idx = fy * w + fx;
+                let a = layer.pixels[idx * 4 + 3];
+                if a > 0 && a < 128 {
+                    mask[idx] = 2;
+                    min_x = min_x.min(fx as i32);
+                    max_x = max_x.max(fx as i32);
+                    min_y = min_y.min(fy as i32);
+                    max_y = max_y.max(fy as i32);
+                } else {
+                    mask[idx] = 0;
+                }
+            }
+        }
+    }
+
+    let bbox = Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1));
     (mask, bbox)
 }
 
@@ -1091,6 +1212,61 @@ pub fn copy_region_masked(
     out
 }
 
+pub fn copy_region_selection(
+    layer: &Layer,
+    mask: &[u8],
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+    seed_color: Option<[u8; 4]>,
+) -> Vec<u8> {
+    let Some(start) = seed_color else {
+        return copy_region_masked(layer, mask, bx, by, bw, bh);
+    };
+    if start[3] != 255 {
+        return copy_region_masked(layer, mask, bx, by, bw, bh);
+    }
+    let w = layer.width;
+    let h = layer.height;
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut out = vec![0u8; (bw * bh * 4) as usize];
+    for row in 0..bh {
+        for col in 0..bw {
+            let sx = bx + col;
+            let sy = by + row;
+            let oi = ((row * bw + col) * 4) as usize;
+            if sx >= 0 && sy >= 0 && sx < w as i32 && sy < h as i32 {
+                let mi = (sy as u32 * w + sx as u32) as usize;
+                let mv = mask.get(mi).copied().unwrap_or(0);
+                if mv == 1 {
+                    let i = layer.idx(sx as u32, sy as u32);
+                    out[oi..oi + 4].copy_from_slice(&layer.pixels[i..i + 4]);
+                } else if mv == 2 {
+                    if let Some((_, t)) = estimate_opaque_boundary_coverage(
+                        &layer.pixels,
+                        mask,
+                        wu,
+                        hu,
+                        sx as usize,
+                        sy as usize,
+                        start,
+                    ) {
+                        let alpha = ((1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        let px = straight_to_premul_rgba(start[0], start[1], start[2], alpha);
+                        out[oi..oi + 4].copy_from_slice(&px);
+                    } else {
+                        let i = layer.idx(sx as u32, sy as u32);
+                        out[oi..oi + 4].copy_from_slice(&layer.pixels[i..i + 4]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn clear_region_masked_rect(
     layer: &mut Layer,
     mask: &[u8],
@@ -1121,6 +1297,196 @@ pub fn clear_region_masked_rect(
     }
 }
 
+/// Clear a region selection from `layer`. When `seed_color` is provided (Magic Select with
+/// `tolerance > 0`), unmixes antialiased boundary pixels against `seed_color` so deleting
+/// inside soft strokes leaves smooth semi-transparent edges instead of pale halo flecks.
+pub fn clear_region_selection(
+    layer: &mut Layer,
+    mask: &[u8],
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+    seed_color: Option<[u8; 4]>,
+) {
+    let Some(start) = seed_color else {
+        clear_region_masked_rect(layer, mask, bx, by, bw, bh);
+        return;
+    };
+    let w = layer.width as usize;
+    let h = layer.height as usize;
+    if mask.len() != w * h || bw <= 0 || bh <= 0 {
+        return;
+    }
+    let x0 = bx.max(0) as usize;
+    let y0 = by.max(0) as usize;
+    let x1 = (bx + bw).min(layer.width as i32).max(0) as usize;
+    let y1 = (by + bh).min(layer.height as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    if start[3] == 255 {
+        let ex0 = x0.saturating_sub(3);
+        let ey0 = y0.saturating_sub(3);
+        let ex1 = (x1 + 3).min(w);
+        let ey1 = (y1 + 3).min(h);
+        let ew = ex1 - ex0;
+        let eh = ey1 - ey0;
+        let mut ring_state = vec![0u8; ew * eh];
+        let mut ring1: Vec<(usize, usize)> = Vec::new();
+
+        for sy in y0..y1 {
+            let row = sy * w;
+            for sx in x0..x1 {
+                if mask[row + sx] != 1 {
+                    continue;
+                }
+                let neighbors = [
+                    sx.checked_sub(1).map(|nx| (nx, sy)),
+                    (sx + 1 < w).then_some((sx + 1, sy)),
+                    sy.checked_sub(1).map(|ny| (sx, ny)),
+                    (sy + 1 < h).then_some((sx, sy + 1)),
+                ];
+                for (nx, ny) in neighbors.into_iter().flatten() {
+                    if nx < ex0 || nx >= ex1 || ny < ey0 || ny >= ey1 {
+                        continue;
+                    }
+                    let nidx = ny * w + nx;
+                    if mask[nidx] == 1 {
+                        continue;
+                    }
+                    let ridx = (ny - ey0) * ew + (nx - ex0);
+                    if ring_state[ridx] == 0 {
+                        ring_state[ridx] = 1;
+                        ring1.push((nx, ny));
+                    }
+                }
+            }
+        }
+
+        let mut fringe_updates: Vec<(usize, [u8; 4])> = Vec::new();
+        let eval_fringe =
+            |pixels: &[u8], fx: usize, fy: usize, updates: &mut Vec<(usize, [u8; 4])>| {
+                let idx = fy * w + fx;
+                if let Some((best_l, t)) =
+                    estimate_opaque_boundary_coverage(pixels, mask, w, h, fx, fy, start)
+                {
+                    let alpha = (t * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let new_px = straight_to_premul_rgba(best_l[0], best_l[1], best_l[2], alpha);
+                    updates.push((idx, new_px));
+                    Some(t)
+                } else {
+                    if mask[idx] == 2 && pixels[idx * 4 + 3] == 255 {
+                        updates.push((idx, [0, 0, 0, 0]));
+                    }
+                    None
+                }
+            };
+
+        let mut ring2: Vec<(usize, usize)> = Vec::new();
+        for &(fx, fy) in &ring1 {
+            if let Some(t) = eval_fringe(&layer.pixels, fx, fy, &mut fringe_updates) {
+                if t < 0.75 {
+                    let neighbors = [
+                        fx.checked_sub(1).map(|nx| (nx, fy)),
+                        (fx + 1 < w).then_some((fx + 1, fy)),
+                        fy.checked_sub(1).map(|ny| (fx, ny)),
+                        (fy + 1 < h).then_some((fx, fy + 1)),
+                    ];
+                    for (nx, ny) in neighbors.into_iter().flatten() {
+                        if nx < ex0 || nx >= ex1 || ny < ey0 || ny >= ey1 {
+                            continue;
+                        }
+                        if mask[ny * w + nx] == 1 {
+                            continue;
+                        }
+                        let ridx = (ny - ey0) * ew + (nx - ex0);
+                        if ring_state[ridx] == 0 {
+                            ring_state[ridx] = 2;
+                            ring2.push((nx, ny));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ring3: Vec<(usize, usize)> = Vec::new();
+        for &(fx, fy) in &ring2 {
+            if let Some(t) = eval_fringe(&layer.pixels, fx, fy, &mut fringe_updates) {
+                if t < 0.55 {
+                    let neighbors = [
+                        fx.checked_sub(1).map(|nx| (nx, fy)),
+                        (fx + 1 < w).then_some((fx + 1, fy)),
+                        fy.checked_sub(1).map(|ny| (fx, ny)),
+                        (fy + 1 < h).then_some((fx, fy + 1)),
+                    ];
+                    for (nx, ny) in neighbors.into_iter().flatten() {
+                        if nx < ex0 || nx >= ex1 || ny < ey0 || ny >= ey1 {
+                            continue;
+                        }
+                        if mask[ny * w + nx] == 1 {
+                            continue;
+                        }
+                        let ridx = (ny - ey0) * ew + (nx - ex0);
+                        if ring_state[ridx] == 0 {
+                            ring_state[ridx] = 3;
+                            ring3.push((nx, ny));
+                        }
+                    }
+                }
+            }
+        }
+
+        for &(fx, fy) in &ring3 {
+            let _ = eval_fringe(&layer.pixels, fx, fy, &mut fringe_updates);
+        }
+
+        // Safety fallback for any mask==2 pixel outside the reached rings (e.g. other layers).
+        for sy in y0..y1 {
+            let row = sy * w;
+            for sx in x0..x1 {
+                let idx = row + sx;
+                if mask[idx] == 2 {
+                    let ridx = (sy - ey0) * ew + (sx - ex0);
+                    if ring_state[ridx] == 0 && layer.pixels[idx * 4 + 3] == 255 {
+                        fringe_updates.push((idx, [0, 0, 0, 0]));
+                    }
+                }
+            }
+        }
+
+        for y in y0..y1 {
+            let row = y * w;
+            for x in x0..x1 {
+                let mi = row + x;
+                if mask[mi] == 1 {
+                    let i = mi * 4;
+                    layer.pixels[i..i + 4].fill(0);
+                }
+            }
+        }
+        for (idx, new_px) in fringe_updates {
+            let i = idx * 4;
+            layer.pixels[i..i + 4].copy_from_slice(&new_px);
+        }
+    } else if start[3] == 0 {
+        for y in y0..y1 {
+            let row = y * w;
+            for x in x0..x1 {
+                let mi = row + x;
+                let mv = mask[mi];
+                let i = mi * 4;
+                if mv == 1 || (mv == 2 && layer.pixels[i + 3] == 255) {
+                    layer.pixels[i..i + 4].fill(0);
+                }
+            }
+        }
+    } else {
+        clear_region_masked_rect(layer, mask, bx, by, bw, bh);
+    }
+}
+
 fn blend_dst_over_premul(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
     let inv_da = 255u32 - dst[3] as u32;
     if inv_da == 0 {
@@ -1135,17 +1501,17 @@ fn blend_dst_over_premul(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
 }
 
 /// Estimate whether an opaque boundary pixel `orig` is an antialiased transition between the
-/// filled background color `start` and a nearby opaque stroke core `L`, and if so replace the
-/// `start` share with `fill_bg_rgb` while keeping the stroke's exact coverage `t`.
-fn dehalo_opaque_boundary_pixel(
+/// seed background color `start` and a nearby non-core opaque stroke pixel `best_l`, returning
+/// `Some((best_l, t))` where `t` is the stroke coverage in `[0.0, 0.98)`.
+/// Only pixels where `core_mask[nidx] == 1` are skipped as core background.
+fn estimate_opaque_boundary_coverage(
     pixels: &[u8],
-    visited: &[u8],
+    core_mask: &[u8],
     w: usize,
     h: usize,
     x: usize,
     y: usize,
     start: [u8; 4],
-    fill_bg_rgb: [u8; 3],
 ) -> Option<([u8; 4], f32)> {
     let pi = (y * w + x) * 4;
     let orig = [pixels[pi], pixels[pi + 1], pixels[pi + 2], pixels[pi + 3]];
@@ -1163,7 +1529,7 @@ fn dehalo_opaque_boundary_pixel(
         let nrow = ny * w;
         for nx in x0..=x1 {
             let nidx = nrow + nx;
-            if visited[nidx] == 1 {
+            if core_mask[nidx] == 1 {
                 continue;
             }
             let np = nidx * 4;
@@ -1209,6 +1575,23 @@ fn dehalo_opaque_boundary_pixel(
         return None;
     }
 
+    Some((best_l, t))
+}
+
+/// Estimate whether an opaque boundary pixel `orig` is an antialiased transition between the
+/// filled background color `start` and a nearby opaque stroke core `L`, and if so replace the
+/// `start` share with `fill_bg_rgb` while keeping the stroke's exact coverage `t`.
+fn dehalo_opaque_boundary_pixel(
+    pixels: &[u8],
+    visited: &[u8],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    start: [u8; 4],
+    fill_bg_rgb: [u8; 3],
+) -> Option<([u8; 4], f32)> {
+    let (best_l, t) = estimate_opaque_boundary_coverage(pixels, visited, w, h, x, y, start)?;
     let inv = 1.0 - t;
     let nr = (t * best_l[0] as f32 + inv * fill_bg_rgb[0] as f32)
         .round()
@@ -2540,5 +2923,202 @@ mod tests {
             }
         }
         assert_eq!(trans.pixel_premul(2, 2), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn t25_magic_select_delete_eliminates_antialiased_halo_and_preserves_crisp() {
+        let mut cache = BrushStampCache::new();
+        let mut draw_tilted_rect = |layer: &mut Layer, color: [u8; 4], radius: f64, hardness: f64| {
+            let corners = [
+                (18.0, 12.0),
+                (84.0, 13.5),
+                (81.0, 68.0),
+                (15.0, 62.0),
+            ];
+            for i in 0..4 {
+                let (x0, y0) = corners[i];
+                let (x1, y1) = corners[(i + 1) % 4];
+                draw_line_capsule(
+                    layer, x0, y0, x1, y1, radius, hardness, color, false, None, &mut cache,
+                );
+            }
+        };
+
+        // 1. Tilted antialiased black rectangle on opaque white (mirrors user screenshot).
+        let mut layer = Layer::new(100, 80, "aa_del");
+        layer.pixels.fill(255);
+        draw_tilted_rect(&mut layer, [0, 0, 0, 255], 3.0, 0.85);
+        let (mask, bbox) = flood_select_mask(&layer, 50, 40, 32);
+        let (bx, by, bw, bh) = bbox.expect("tilted rect interior bbox");
+        assert!(
+            mask.iter().all(|&v| v <= 2),
+            "temporary sentinel values leaked into flood_select_mask result"
+        );
+        let white = [255, 255, 255, 255];
+        clear_region_selection(&mut layer, &mask, bx, by, bw, bh, Some(white));
+
+        // Render 6x zoomed composite: left half over dark checkerboard, right half over orange.
+        let scale = 6u32;
+        let mut img = image::RgbaImage::new(layer.width * scale, layer.height * scale);
+        for y in 0..layer.height {
+            for x in 0..layer.width {
+                let p = layer.pixel_premul(x, y);
+                let inv = 255u32 - p[3] as u32;
+                let bg = if x < layer.width / 2 {
+                    if ((x / 2) + (y / 2)) & 1 == 0 {
+                        [56u8, 56, 56, 255]
+                    } else {
+                        [40u8, 40, 40, 255]
+                    }
+                } else {
+                    [245u8, 115, 20, 255]
+                };
+                let comp = [
+                    (p[0] as u32 + div255(bg[0] as u32 * inv)).min(255) as u8,
+                    (p[1] as u32 + div255(bg[1] as u32 * inv)).min(255) as u8,
+                    (p[2] as u32 + div255(bg[2] as u32 * inv)).min(255) as u8,
+                    255,
+                ];
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        img.put_pixel(x * scale + dx, y * scale + dy, image::Rgba(comp));
+                    }
+                }
+            }
+        }
+        let dir = std::path::Path::new("target/test-screenshots");
+        let _ = std::fs::create_dir_all(dir);
+        let _ = img.save(dir.join("magic_select_delete_check.png"));
+
+        // Zero bright/gray halo pixels anywhere inside or along the inner AA edge;
+        // smooth semi-transparent AA edge preserved.
+        let mut saw_semi_alpha = false;
+        let check_no_gray_halo = |l: &Layer, m: &[u8], label: &str| {
+            let lw = l.width as usize;
+            let lh = l.height as usize;
+            let mut semi = 0usize;
+            for y in 0..lh {
+                for x in 0..lw {
+                    let idx = y * lw + x;
+                    let p = l.pixel_premul(x as u32, y as u32);
+                    if p[3] > 0 && p[3] < 255 {
+                        semi += 1;
+                    }
+                    let near_sel = m[idx] != 0
+                        || (x > 0 && m[idx - 1] == 1)
+                        || (x + 1 < lw && m[idx + 1] == 1)
+                        || (y > 0 && m[idx - lw] == 1)
+                        || (y + 1 < lh && m[idx + lw] == 1);
+                    if near_sel || p[3] < 255 {
+                        assert!(
+                            p[0] <= 20 && p[1] <= 20 && p[2] <= 20,
+                            "{label}: bright/gray halo pixel left at ({x},{y}): {p:?}"
+                        );
+                    }
+                }
+            }
+            semi
+        };
+        if check_no_gray_halo(&layer, &mask, "aa_del") > 0 {
+            saw_semi_alpha = true;
+        }
+        assert!(
+            saw_semi_alpha,
+            "expected smooth semi-transparent AA edge pixels after unmixing"
+        );
+        assert_eq!(layer.pixel_premul(2, 2), white);
+        assert_eq!(layer.pixel_premul(95, 75), white);
+
+        // Idempotency: deleting the same selection a second time must be a no-op.
+        let after_first_delete = layer.pixels.clone();
+        clear_region_selection(&mut layer, &mask, bx, by, bw, bh, Some(white));
+        assert_eq!(
+            layer.pixels, after_first_delete,
+            "repeated Delete on the same Magic Select region must be idempotent"
+        );
+
+        // 2. Softer brush (radius = 4.0, hardness = 0.5).
+        let mut soft = Layer::new(100, 80, "aa_soft");
+        soft.pixels.fill(255);
+        draw_tilted_rect(&mut soft, [0, 0, 0, 255], 4.0, 0.5);
+        let (smask, sbbox) = flood_select_mask(&soft, 50, 40, 32);
+        let (sbx, sby, sbw, sbh) = sbbox.expect("soft rect interior bbox");
+        clear_region_selection(&mut soft, &smask, sbx, sby, sbw, sbh, Some(white));
+        assert!(
+            check_no_gray_halo(&soft, &smask, "aa_soft") > 0,
+            "expected smooth semi-transparent AA edge pixels on soft brush"
+        );
+        assert_eq!(soft.pixel_premul(2, 2), white);
+        assert_eq!(soft.pixel_premul(95, 75), white);
+
+        // 3. Colored antialiased red outline on white: unmix leaves pure red alpha edge.
+        let mut red_layer = Layer::new(100, 80, "aa_red");
+        red_layer.pixels.fill(255);
+        draw_tilted_rect(&mut red_layer, [255, 0, 0, 255], 3.0, 0.85);
+        let (rmask, rbbox) = flood_select_mask(&red_layer, 50, 40, 32);
+        let (rbx, rby, rbw, rbh) = rbbox.expect("red rect interior bbox");
+        clear_region_selection(&mut red_layer, &rmask, rbx, rby, rbw, rbh, Some(white));
+        let mut red_semi = 0usize;
+        for y in 0..red_layer.height as usize {
+            for x in 0..red_layer.width as usize {
+                let idx = y * red_layer.width as usize + x;
+                let p = red_layer.pixel_premul(x as u32, y as u32);
+                if p[3] > 0 && p[3] < 255 {
+                    red_semi += 1;
+                }
+                let near_sel = rmask[idx] != 0
+                    || (x > 0 && rmask[idx - 1] == 1)
+                    || (x + 1 < red_layer.width as usize && rmask[idx + 1] == 1)
+                    || (y > 0 && rmask[idx - red_layer.width as usize] == 1)
+                    || (y + 1 < red_layer.height as usize
+                        && rmask[idx + red_layer.width as usize] == 1);
+                if near_sel || p[3] < 255 {
+                    assert!(
+                        p[1] <= 12 && p[2] <= 12,
+                        "pink/white halo pixel left on red outline at ({x},{y}): {p:?}"
+                    );
+                }
+            }
+        }
+        assert!(red_semi > 0, "expected semi-transparent red AA edge pixels");
+
+        // 4. Crisp 1px pixel-art outline must stay untouched with zero bleed.
+        let mut crisp = Layer::new(12, 12, "crisp");
+        crisp.pixels.fill(255);
+        for i in 3..=8 {
+            for (x, y) in [(i, 3), (i, 8), (3, i), (8, i)] {
+                let idx = crisp.idx(x, y);
+                crisp.pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        let (cmask, cbbox) = flood_select_mask(&crisp, 5, 5, 32);
+        let (cbx, cby, cbw, cbh) = cbbox.expect("crisp interior bbox");
+        clear_region_selection(&mut crisp, &cmask, cbx, cby, cbw, cbh, Some(white));
+        assert_eq!(crisp.pixel_premul(5, 5), [0, 0, 0, 0]);
+        for i in 3..=8 {
+            assert_eq!(crisp.pixel_premul(i, 3), [0, 0, 0, 255]);
+            assert_eq!(crisp.pixel_premul(i, 8), [0, 0, 0, 255]);
+            assert_eq!(crisp.pixel_premul(3, i), [0, 0, 0, 255]);
+            assert_eq!(crisp.pixel_premul(8, i), [0, 0, 0, 255]);
+        }
+        assert_eq!(crisp.pixel_premul(2, 5), white);
+
+        // 5. Multi-layer delete: applying Layer 1's mask onto solid orange Layer 2 clears cleanly.
+        let mut orange_layer = Layer::new(100, 80, "orange");
+        let orange = [245, 115, 20, 255];
+        for px in orange_layer.pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&orange);
+        }
+        clear_region_selection(&mut orange_layer, &mask, bx, by, bw, bh, Some(white));
+        assert_eq!(orange_layer.pixel_premul(50, 40), [0, 0, 0, 0]);
+        for y in 0..orange_layer.height {
+            for x in 0..orange_layer.width {
+                let p = orange_layer.pixel_premul(x, y);
+                assert!(
+                    p == [0, 0, 0, 0] || p == orange,
+                    "unexpected pixel on second layer at ({x},{y}): {p:?}"
+                );
+            }
+        }
     }
 }

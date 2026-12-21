@@ -10,7 +10,7 @@ use crate::floating::{
 use crate::selection::{region_mask_outline_segments, Selection};
 use crate::state::{AppState, ColorSlot, FloatingDrag, FloatingSelection};
 use crate::tools::{
-    clear_rect, clear_region_masked_rect, copy_rect, copy_region_masked, draw_ellipse,
+    clear_rect, clear_region_selection, copy_rect, copy_region_selection, draw_ellipse,
     draw_line_capsule, draw_rect_outline, flood_fill, flood_select_mask, paste_rect,
     sample_composite_premul, stamp_circle_cached, stamp_square, stroke_line_spaced_cached,
     stroke_line_square, stroke_quadratic_spaced_cached, ToolKind,
@@ -239,6 +239,7 @@ impl CanvasViewState {
                 tight_bbox,
                 width,
                 height,
+                seed_color,
                 ..
             } => {
                 let bbox = tight_bbox.or_else(|| {
@@ -247,10 +248,20 @@ impl CanvasViewState {
                 let Some((x, y, w, h)) = bbox else {
                     return false;
                 };
+                let undo_rect = if seed_color.is_some() {
+                    (
+                        x.saturating_sub(3),
+                        y.saturating_sub(3),
+                        w.saturating_add(6),
+                        h.saturating_add(6),
+                    )
+                } else {
+                    (x, y, w, h)
+                };
                 state.begin_stroke_undo();
-                state.capture_undo_rect(Some((x, y, w, h)));
+                state.capture_undo_rect(Some(undo_rect));
                 if let Some(layer) = state.doc.active_layer_mut() {
-                    clear_region_masked_rect(layer, &mask, x, y, w, h);
+                    clear_region_selection(layer, &mask, x, y, w, h, seed_color);
                 }
                 state.commit_stroke_undo()
             }
@@ -1611,6 +1622,7 @@ fn apply_magic_select(state: &mut AppState, doc: (f64, f64)) {
     let Some(layer) = state.doc.active_layer_ref() else {
         return;
     };
+    let seed_color = (state.fill_tolerance > 0).then_some(layer.pixel_premul(x, y));
     let (mask, bbox) = flood_select_mask(layer, x, y, state.fill_tolerance);
     if bbox.is_none() {
         state.selection = None;
@@ -1623,6 +1635,7 @@ fn apply_magic_select(state: &mut AppState, doc: (f64, f64)) {
         mask,
         tight_bbox: bbox,
         outline_segments: outline,
+        seed_color,
     });
 }
 
@@ -1853,6 +1866,7 @@ fn lift_selection(state: &mut AppState, sel: &Selection, doc: (f64, f64)) {
             tight_bbox,
             width,
             height,
+            seed_color,
             ..
         } => {
             let bbox = tight_bbox.or_else(|| crate::tools::region_tight_bbox(mask, *width, *height));
@@ -1863,12 +1877,22 @@ fn lift_selection(state: &mut AppState, sel: &Selection, doc: (f64, f64)) {
                 let Some(layer) = state.doc.active_layer_ref() else {
                     return;
                 };
-                copy_region_masked(layer, mask, x, y, w, h)
+                copy_region_selection(layer, mask, x, y, w, h, *seed_color)
+            };
+            let undo_rect = if seed_color.is_some() {
+                (
+                    x.saturating_sub(3),
+                    y.saturating_sub(3),
+                    w.saturating_add(6),
+                    h.saturating_add(6),
+                )
+            } else {
+                (x, y, w, h)
             };
             state.begin_stroke_undo();
-            state.capture_undo_rect(Some((x, y, w, h)));
+            state.capture_undo_rect(Some(undo_rect));
             if let Some(layer) = state.doc.active_layer_mut() {
-                clear_region_masked_rect(layer, mask, x, y, w, h);
+                clear_region_selection(layer, mask, x, y, w, h, *seed_color);
             }
             state.commit_stroke_undo();
             let f = FloatingSelection::new_lifted(w, h, data, x as f64, y as f64);
@@ -2182,5 +2206,52 @@ mod tests {
                 "{tool:?} redo must restore painted pixels bit-for-bit"
             );
         }
+    }
+
+    #[test]
+    fn magic_select_delete_undo_restores_antialiased_fringe_bit_for_bit() {
+        let mut state = AppState::new();
+        state.doc = Document::new(100, 80);
+        state.doc.layers[0].pixels.fill(255);
+        state.fill_tolerance = 32;
+        let mut cache = crate::tools::BrushStampCache::new();
+        let corners = [
+            (18.0, 12.0),
+            (84.0, 13.5),
+            (81.0, 68.0),
+            (15.0, 62.0),
+        ];
+        for i in 0..4 {
+            let (x0, y0) = corners[i];
+            let (x1, y1) = corners[(i + 1) % 4];
+            draw_line_capsule(
+                &mut state.doc.layers[0],
+                x0,
+                y0,
+                x1,
+                y1,
+                3.0,
+                0.85,
+                [0, 0, 0, 255],
+                false,
+                None,
+                &mut cache,
+            );
+        }
+        let original = state.doc.layers[0].pixels.clone();
+
+        apply_magic_select(&mut state, (50.0, 40.0));
+        assert!(state.selection.is_some());
+        assert!(CanvasViewState::delete_selection_or_floating(&mut state));
+        let deleted = state.doc.layers[0].pixels.clone();
+        assert_ne!(deleted, original);
+
+        assert!(state.undo(), "undo after magic select delete must succeed");
+        assert_eq!(
+            state.doc.layers[0].pixels, original,
+            "undo must restore unmixed fringe pixels bit-for-bit"
+        );
+        assert!(state.redo());
+        assert_eq!(state.doc.layers[0].pixels, deleted);
     }
 }
