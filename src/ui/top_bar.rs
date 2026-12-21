@@ -85,11 +85,12 @@ pub fn show_tab_strip(
         });
 
         let ids = state.tab_ids();
-        let tabs_width = (ui.available_width() - 36.0).max(80.0);
+        // Leave room for the + button, a 6px gap, and the layers toggle.
+        let tabs_width = (ui.available_width() - 72.0).max(80.0);
         egui::ScrollArea::horizontal()
             .id_salt("tab_strip_scroll")
             .max_width(tabs_width)
-            .auto_shrink([false, true])
+            .auto_shrink([true, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -122,13 +123,12 @@ pub fn show_tab_strip(
                             }
                         });
                     }
-                    if widgets::icon_button(ui, atlas, theme, UiIcon::Plus, false, "New tab")
-                        .clicked()
-                    {
-                        actions.push(TopBarAction::NewTab);
-                    }
                 });
             });
+        ui.add_space(2.0);
+        if widgets::icon_button(ui, atlas, theme, UiIcon::Plus, false, "New tab").clicked() {
+            actions.push(TopBarAction::NewTab);
+        }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::icon_button(
@@ -307,7 +307,7 @@ pub fn show_workspace_toolbar(
 ) {
     let full = ui.available_rect_before_wrap();
     ui.set_min_size(full.size());
-    let right_w = 248.0;
+    let right_w = 208.0;
     let right_rect = egui::Rect::from_min_max(
         egui::pos2((full.right() - right_w).max(full.left()), full.top()),
         full.max,
@@ -319,44 +319,59 @@ pub fn show_workspace_toolbar(
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
         ui.set_clip_rect(left_rect);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if widgets::icon_button(
-                ui,
-                atlas,
-                theme,
-                UiIcon::PanelLeft,
-                sidebar_open,
-                "Color sidebar",
-            )
-            .clicked()
-            {
-                actions.push(TopBarAction::ToggleSidebar);
-            }
-            widgets::subtle_divider(ui, theme);
-            for tool in TOOLS {
-                let active = state.tool == tool;
-                let tooltip = tool_tooltip(state, tool);
-                if widgets::icon_button(ui, atlas, theme, UiIcon::Tool(tool), active, &tooltip)
+        egui::ScrollArea::horizontal()
+            .id_salt("workspace_toolbar_left")
+            .auto_shrink([false, true])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if widgets::icon_button_compact(
+                        ui,
+                        atlas,
+                        theme,
+                        UiIcon::PanelLeft,
+                        sidebar_open,
+                        "Color sidebar",
+                    )
                     .clicked()
-                {
-                    actions.push(TopBarAction::SwitchTool(tool));
-                }
-            }
-            widgets::subtle_divider(ui, theme);
-            show_tool_options(ui, state, atlas, theme);
-        });
+                    {
+                        actions.push(TopBarAction::ToggleSidebar);
+                    }
+                    widgets::subtle_divider(ui, theme);
+                    for tool in TOOLS {
+                        let active = state.tool == tool;
+                        let tooltip = tool_tooltip(state, tool);
+                        if widgets::icon_button_compact(
+                            ui,
+                            atlas,
+                            theme,
+                            UiIcon::Tool(tool),
+                            active,
+                            &tooltip,
+                        )
+                        .clicked()
+                        {
+                            actions.push(TopBarAction::SwitchTool(tool));
+                        }
+                    }
+                    widgets::subtle_divider(ui, theme);
+                    show_tool_options(ui, state, theme);
+                });
+            });
     });
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if widgets::icon_button(ui, atlas, theme, UiIcon::Resize, false, "Fit to screen")
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if widgets::icon_button_compact(ui, atlas, theme, UiIcon::Resize, false, "Fit to screen")
                 .clicked()
             {
                 actions.push(TopBarAction::ZoomFit);
             }
-            if widgets::icon_button(ui, atlas, theme, UiIcon::ZoomIn, false, "Zoom in").clicked() {
+            if widgets::icon_button_compact(ui, atlas, theme, UiIcon::ZoomIn, false, "Zoom in")
+                .clicked()
+            {
                 actions.push(TopBarAction::ZoomIn);
             }
             let zoom_label = format!("{:.0}%", state.zoom * 100.0);
@@ -373,11 +388,12 @@ pub fn show_workspace_toolbar(
                 actions.push(TopBarAction::Zoom100);
             }
             zoom_btn.on_hover_text("Reset zoom to 100%");
-            if widgets::icon_button(ui, atlas, theme, UiIcon::ZoomOut, false, "Zoom out").clicked()
+            if widgets::icon_button_compact(ui, atlas, theme, UiIcon::ZoomOut, false, "Zoom out")
+                .clicked()
             {
                 actions.push(TopBarAction::ZoomOut);
             }
-            if widgets::icon_button(
+            if widgets::icon_button_compact(
                 ui,
                 atlas,
                 theme,
@@ -390,38 +406,26 @@ pub fn show_workspace_toolbar(
                 actions.push(TopBarAction::TogglePixelGrid);
             }
             widgets::subtle_divider(ui, theme);
-            if widgets::icon_button(ui, atlas, theme, UiIcon::Redo, false, "Redo").clicked() {
+            if widgets::icon_button_compact(ui, atlas, theme, UiIcon::Redo, false, "Redo").clicked()
+            {
                 actions.push(TopBarAction::Redo);
             }
-            if widgets::icon_button(ui, atlas, theme, UiIcon::Undo, false, "Undo").clicked() {
+            if widgets::icon_button_compact(ui, atlas, theme, UiIcon::Undo, false, "Undo").clicked()
+            {
                 actions.push(TopBarAction::Undo);
             }
         });
     });
 }
 
-fn show_tool_options(
-    ui: &mut egui::Ui,
-    state: &mut AppState,
-    atlas: &mut IconAtlas,
-    theme: &ThemeColors,
-) {
+fn show_tool_options(ui: &mut egui::Ui, state: &mut AppState, theme: &ThemeColors) {
     match state.tool {
         ToolKind::Brush | ToolKind::Eraser => {
             compact_label(ui, theme, "Size");
             compact_size(ui, &mut state.brush_size, 1.0, 256.0);
             compact_label(ui, theme, "Hard");
             let mut hardness_pct = (state.brush_hardness * 100.0).round() as i32;
-            let slider = ui
-                .allocate_ui(egui::vec2(96.0, 20.0), |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut hardness_pct, 0..=100)
-                            .show_value(true)
-                            .suffix("%"),
-                    )
-                })
-                .inner;
-            if slider.changed() {
+            if compact_pct_slider(ui, &mut hardness_pct, 0, 100) {
                 state.brush_hardness = (hardness_pct as f64 / 100.0).clamp(0.0, 1.0);
             }
         }
@@ -432,8 +436,9 @@ fn show_tool_options(
         ToolKind::Fill | ToolKind::MagicSelect => {
             compact_label(ui, theme, "Tol");
             let mut tol = state.fill_tolerance as i32;
-            widgets::stepper_i32(ui, atlas, theme, &mut tol, 1, 0, 255);
-            state.fill_tolerance = tol.clamp(0, 255) as u8;
+            if compact_int_slider(ui, &mut tol, 0, 255) {
+                state.fill_tolerance = tol.clamp(0, 255) as u8;
+            }
         }
         ToolKind::Line => {
             compact_label(ui, theme, "Size");
@@ -450,7 +455,7 @@ fn show_tool_options(
         }
         ToolKind::Move if state.floating.is_some() => {
             ui.label(
-                egui::RichText::new("Drag handles · Shift snap · Enter commit")
+                egui::RichText::new("Handles · Shift snap · Enter")
                     .size(12.0)
                     .color(theme.text_muted),
             );
@@ -460,13 +465,47 @@ fn show_tool_options(
 }
 
 fn compact_size(ui: &mut egui::Ui, value: &mut f64, min: f64, max: f64) {
-    ui.add(
+    ui.add_sized(
+        egui::vec2(44.0, 20.0),
         egui::DragValue::new(value)
             .range(min..=max)
             .speed(1.0)
             .max_decimals(0),
     );
     *value = value.clamp(min, max);
+}
+
+fn compact_pct_slider(ui: &mut egui::Ui, value: &mut i32, min: i32, max: i32) -> bool {
+    ui.spacing_mut().slider_width = 60.0;
+    let slider = ui.add(
+        egui::Slider::new(value, min..=max)
+            .show_value(false)
+            .trailing_fill(true),
+    );
+    ui.label(
+        egui::RichText::new(format!("{}%", *value))
+            .size(11.0)
+            .monospace(),
+    );
+    slider.changed()
+}
+
+fn compact_int_slider(ui: &mut egui::Ui, value: &mut i32, min: i32, max: i32) -> bool {
+    ui.spacing_mut().slider_width = 60.0;
+    let slider = ui.add(
+        egui::Slider::new(value, min..=max)
+            .show_value(false)
+            .trailing_fill(true),
+    );
+    let drag = ui.add_sized(
+        egui::vec2(32.0, 20.0),
+        egui::DragValue::new(value)
+            .range(min..=max)
+            .speed(1.0)
+            .max_decimals(0),
+    );
+    *value = (*value).clamp(min, max);
+    slider.changed() || drag.changed()
 }
 
 fn compact_label(ui: &mut egui::Ui, theme: &ThemeColors, text: &str) {

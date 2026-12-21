@@ -520,6 +520,7 @@ pub fn rasterize_floating_to_premul_clipped(
 }
 
 /// Rasterize an unclipped preview whose longest side is at most `max_dim`.
+#[cfg(test)]
 pub fn rasterize_floating_preview_rgba(
     f: &FloatingSelection,
     max_dim: u32,

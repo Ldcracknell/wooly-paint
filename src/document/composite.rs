@@ -67,6 +67,7 @@ pub fn composite_layers_prefix_into(
 
 /// `below` must equal `composite_layers_prefix(..., active)` (or `None` when no visible layers exist
 /// below `active`). Copies/zeros it into `out`, then blends `layers[active]` and every layer above.
+#[cfg(test)]
 pub fn composite_layers_from_below_into(
     out: &mut [u8],
     width: u32,
@@ -408,6 +409,7 @@ fn swizzle_rgba_to_bgra_slice(dst: &mut [u8], src: &[u8]) {
 /// Pack premultiplied RGBA (`width`×`height`, row stride `width * 4`) into Cairo
 /// `Format::ARgb32` memory (BGRA premultiplied on little-endian). `dst_stride` must come from
 /// `Format::ARgb32.stride_for_width(width)`.
+#[cfg(test)]
 pub fn premul_rgba_to_cairo_argb32(
     dst: &mut [u8],
     dst_stride: usize,

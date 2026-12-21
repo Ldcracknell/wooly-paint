@@ -14,6 +14,7 @@ impl BlendMode {
         }
     }
 
+    #[cfg(test)]
     pub fn dropdown_index(self) -> u32 {
         match self {
             BlendMode::Normal => 0,
@@ -22,6 +23,7 @@ impl BlendMode {
         }
     }
 
+    #[cfg(test)]
     pub fn from_dropdown_index(idx: u32) -> Self {
         match idx {
             1 => BlendMode::Multiply,

@@ -266,6 +266,7 @@ fn replace_running_binary(new_binary: &Path, current_exe: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
 fn escape_windows_bat_path(path: &str) -> Result<String> {
     if path.is_empty()
         || path.contains('"')
@@ -279,6 +280,7 @@ fn escape_windows_bat_path(path: &str) -> Result<String> {
     Ok(path.replace('%', "%%"))
 }
 
+#[cfg(any(windows, test))]
 fn windows_updater_script(new_exe: &str, current_exe: &str, pid: u32) -> Result<String> {
     let new_s = escape_windows_bat_path(new_exe)?;
     let cur_s = escape_windows_bat_path(current_exe)?;

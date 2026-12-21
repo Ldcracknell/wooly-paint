@@ -1022,6 +1022,7 @@ pub fn flood_select_mask(
 }
 
 /// Uses `hint` when present (caller must guarantee it matches `mask`), else scans the mask.
+#[cfg(test)]
 pub fn region_tight_bbox_or_hint(
     mask: &[u8],
     width: u32,

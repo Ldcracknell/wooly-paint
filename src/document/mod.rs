@@ -234,6 +234,7 @@ impl Document {
         true
     }
 
+    #[cfg(test)]
     pub fn resize_canvas(&mut self, new_w: u32, new_h: u32) {
         let copy_w = self.width.min(new_w);
         let copy_h = self.height.min(new_h);

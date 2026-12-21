@@ -174,13 +174,26 @@ impl LayersPanelState {
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 let eye = if visible { UiIcon::Eye } else { UiIcon::EyeOff };
                 if widgets::icon_button(ui, atlas, theme, eye, false, "Visibility").clicked() {
                     toggle_vis = true;
                 }
 
                 let badge = layer_badge(opacity, blend);
-                let badge_w = if badge.is_empty() { 0.0 } else { 36.0 };
+                let badge_w = if badge.is_empty() {
+                    0.0
+                } else {
+                    ui.painter()
+                        .layout_no_wrap(
+                            badge.clone(),
+                            egui::FontId::monospace(11.0),
+                            theme.text_muted,
+                        )
+                        .size()
+                        .x
+                        + 4.0
+                };
                 let name_w = (ui.available_width() - badge_w).max(24.0);
 
                 if renaming {
@@ -214,8 +227,15 @@ impl LayersPanelState {
                             .size(13.0),
                     )
                     .truncate()
+                    .halign(egui::Align::LEFT)
                     .sense(Sense::click());
-                    let resp = ui.add_sized(Vec2::new(name_w, 22.0), label);
+                    let resp = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(name_w, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| ui.add(label),
+                        )
+                        .inner;
                     if resp.double_clicked() {
                         start_rename = true;
                     } else if resp.clicked() {
@@ -492,7 +512,7 @@ fn layer_badge(opacity: f32, blend: BlendMode) -> String {
         BlendMode::Add => parts.push("Add".to_string()),
         BlendMode::Normal => {}
     }
-    parts.join(" ")
+    parts.join(" · ")
 }
 
 #[cfg(test)]
@@ -585,5 +605,13 @@ mod tests {
         assert_eq!(state.doc.layers.len(), 4);
         assert_eq!(state.doc.active_layer, 2);
         assert_eq!(state.doc.layers[3].name, "Top");
+    }
+
+    #[test]
+    fn layer_badge_formats_opacity_and_blend() {
+        assert_eq!(layer_badge(1.0, BlendMode::Normal), "");
+        assert_eq!(layer_badge(0.8, BlendMode::Normal), "80%");
+        assert_eq!(layer_badge(0.8, BlendMode::Multiply), "80% · Mul");
+        assert_eq!(layer_badge(1.0, BlendMode::Add), "Add");
     }
 }

@@ -5,7 +5,9 @@ use super::widgets;
 use crate::assets_embed::{IconAtlas, UiIcon};
 use crate::palette::NEW_PALETTE_DROPDOWN_LABEL;
 use crate::state::{AppState, ColorSlot};
-use egui::{Color32, CornerRadius, Mesh, PointerButton, Sense, Stroke, StrokeKind, Vec2};
+use egui::{
+    Color32, ColorImage, CornerRadius, PointerButton, Sense, Stroke, StrokeKind, TextureOptions, Vec2,
+};
 
 const FG_BG_BOX: f32 = 42.0;
 const SWATCH_SLOT: f32 = 24.0;
@@ -14,6 +16,10 @@ const PALETTE_GAP: f32 = 4.0;
 const SLIDER_H: f32 = 20.0;
 const SLIDER_RADIUS: u8 = 4;
 const SV_HEIGHT: f32 = 140.0;
+const SV_TEX: usize = 128;
+const BAR_TEX_W: usize = 128;
+const BAR_TEX_H: usize = 8;
+const SV_EDGE_PAD: f32 = 8.0;
 const DRAG_W: f32 = 38.0;
 const RECENT_CAP: usize = 8;
 const CHECKER_LIGHT: Color32 = Color32::from_rgb(158, 158, 158);
@@ -34,7 +40,7 @@ pub enum ColorPanelAction {
     PersistSettings,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ColorPanelState {
     pub mode: ColorMode,
     fg_hsv: (f64, f64, f64),
@@ -43,6 +49,9 @@ pub struct ColorPanelState {
     last_synced_bg: [u8; 4],
     hex_buf: String,
     hex_editing: bool,
+    sv_texture: Option<egui::TextureHandle>,
+    sv_hue: f64,
+    bar_textures: [Option<egui::TextureHandle>; 4],
 }
 
 impl Default for ColorPanelState {
@@ -63,13 +72,18 @@ impl ColorPanelState {
             last_synced_bg: bg,
             hex_buf: format_hex(fg),
             hex_editing: false,
+            sv_texture: None,
+            sv_hue: f64::NAN,
+            bar_textures: [None, None, None, None],
         }
     }
 
+    #[cfg(test)]
     pub fn fg_hsv(&self) -> (f64, f64, f64) {
         self.fg_hsv
     }
 
+    #[cfg(test)]
     pub fn bg_hsv(&self) -> (f64, f64, f64) {
         self.bg_hsv
     }
@@ -203,6 +217,7 @@ impl ColorPanelState {
         let mut action = ColorPanelAction::None;
 
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        ui.add_space(3.0);
 
         action = merge_action(action, self.fg_bg_and_palette_row(ui, state, atlas, theme));
         ui.add_space(2.0);
@@ -241,6 +256,7 @@ impl ColorPanelState {
     ) -> ColorPanelAction {
         let mut action = ColorPanelAction::None;
         ui.horizontal(|ui| {
+            ui.add_space(3.0);
             let (box_rect, box_resp) =
                 ui.allocate_exact_size(Vec2::splat(FG_BG_BOX), Sense::hover());
             let fg_rect = egui::Rect::from_min_size(box_rect.min, Vec2::splat(SWATCH_SLOT));
@@ -567,7 +583,7 @@ impl ColorPanelState {
             let bar_w = (ui.available_width() - DRAG_W - 8.0).max(48.0);
             let (rect, resp) =
                 ui.allocate_exact_size(Vec2::new(bar_w, SLIDER_H), Sense::click_and_drag());
-            paint_slider_track(ui, rect, kind, hsv, rgba, theme);
+            self.paint_slider_track(ui, rect, kind, hsv, rgba, theme);
 
             let t = ((*value - min) / (max - min)).clamp(0.0, 1.0) as f32;
             paint_slider_thumb(ui, rect, t, theme);
@@ -651,25 +667,45 @@ impl ColorPanelState {
     }
 
     fn sv_square(&mut self, ui: &mut egui::Ui, state: &mut AppState, theme: &ThemeColors) {
-        let width = ui.available_width().max(32.0);
-        let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(width, SV_HEIGHT), Sense::click_and_drag());
         let hsv = self.active_hsv(state);
-        paint_sv_mesh(ui, rect, hsv.0);
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0, theme.border_strong),
-            StrokeKind::Inside,
-        );
+        self.ensure_sv_texture(ui.ctx(), hsv.0);
 
-        let cx = rect.left() + hsv.1 as f32 * rect.width();
-        let cy = rect.top() + (1.0 - hsv.2 as f32) * rect.height();
-        let center = egui::pos2(cx, cy);
-        ui.painter()
-            .circle_stroke(center, 6.0, Stroke::new(1.5, Color32::WHITE));
-        ui.painter()
-            .circle_stroke(center, 4.5, Stroke::new(1.0, Color32::BLACK));
+        ui.horizontal(|ui| {
+            ui.add_space(SV_EDGE_PAD);
+            let width = (ui.available_width() - SV_EDGE_PAD).max(32.0);
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(width, SV_HEIGHT), Sense::click_and_drag());
+            if let Some(tex) = self.sv_texture.as_ref() {
+                egui::Image::from_texture(tex)
+                    .fit_to_exact_size(rect.size())
+                    .corner_radius(6.0)
+                    .paint_at(ui, rect);
+            }
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0, theme.border_strong),
+                StrokeKind::Inside,
+            );
+
+            let cx = rect.left() + hsv.1 as f32 * rect.width();
+            let cy = rect.top() + (1.0 - hsv.2 as f32) * rect.height();
+            let center = egui::pos2(cx, cy);
+            ui.painter()
+                .circle_stroke(center, 6.0, Stroke::new(1.5, Color32::WHITE));
+            ui.painter()
+                .circle_stroke(center, 4.5, Stroke::new(1.0, Color32::BLACK));
+
+            self.handle_sv_pointer(state, rect, resp);
+        });
+    }
+
+    fn handle_sv_pointer(
+        &mut self,
+        state: &mut AppState,
+        rect: egui::Rect,
+        resp: egui::Response,
+    ) {
 
         if resp.dragged_by(PointerButton::Primary)
             || resp.dragged_by(PointerButton::Secondary)
@@ -696,6 +732,63 @@ impl ColorPanelState {
                 self.apply_hsv_to_slot(state, slot, next);
             }
         }
+    }
+
+    fn ensure_sv_texture(&mut self, ctx: &egui::Context, hue: f64) {
+        if self.sv_texture.is_some() && (self.sv_hue - hue).abs() < 1e-6 {
+            return;
+        }
+        let mut pixels = Vec::with_capacity(SV_TEX * SV_TEX);
+        let denom = (SV_TEX - 1) as f64;
+        for y in 0..SV_TEX {
+            let v = 1.0 - y as f64 / denom;
+            for x in 0..SV_TEX {
+                let s = x as f64 / denom;
+                let rgb = hsv_to_rgb(hue, s, v);
+                pixels.push(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            }
+        }
+        let image = ColorImage::new([SV_TEX, SV_TEX], pixels);
+        upsert_texture(
+            ctx,
+            &mut self.sv_texture,
+            "wooly_sv_square",
+            image,
+            TextureOptions::LINEAR,
+        );
+        self.sv_hue = hue;
+    }
+
+    fn paint_slider_track(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        kind: SliderKind,
+        hsv: (f64, f64, f64),
+        rgba: [u8; 4],
+        theme: &ThemeColors,
+    ) {
+        let slot = slider_texture_slot(kind);
+        let image = slider_bar_image(kind, hsv, rgba);
+        upsert_texture(
+            ui.ctx(),
+            &mut self.bar_textures[slot],
+            slider_texture_name(kind),
+            image,
+            TextureOptions::LINEAR,
+        );
+        if let Some(tex) = self.bar_textures[slot].as_ref() {
+            egui::Image::from_texture(tex)
+                .fit_to_exact_size(rect.size())
+                .corner_radius(SLIDER_RADIUS)
+                .paint_at(ui, rect);
+        }
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(SLIDER_RADIUS),
+            Stroke::new(1.0, theme.border_subtle),
+            StrokeKind::Inside,
+        );
     }
 
     fn last_used_row(&mut self, ui: &mut egui::Ui, state: &mut AppState, theme: &ThemeColors) {
@@ -974,92 +1067,88 @@ fn paint_plus_tile(ui: &mut egui::Ui, theme: &ThemeColors) -> egui::Response {
     resp
 }
 
-fn paint_slider_track(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
+fn upsert_texture(
+    ctx: &egui::Context,
+    slot: &mut Option<egui::TextureHandle>,
+    name: &str,
+    image: ColorImage,
+    options: TextureOptions,
+) {
+    match slot {
+        Some(tex) => tex.set(image, options),
+        None => *slot = Some(ctx.load_texture(name, image, options)),
+    }
+}
+
+fn slider_texture_slot(kind: SliderKind) -> usize {
+    match kind {
+        SliderKind::Hue | SliderKind::Red => 0,
+        SliderKind::Sat | SliderKind::Green => 1,
+        SliderKind::Val | SliderKind::Blue => 2,
+        SliderKind::Alpha => 3,
+    }
+}
+
+fn slider_texture_name(kind: SliderKind) -> &'static str {
+    match kind {
+        SliderKind::Hue | SliderKind::Red => "wooly_bar_0",
+        SliderKind::Sat | SliderKind::Green => "wooly_bar_1",
+        SliderKind::Val | SliderKind::Blue => "wooly_bar_2",
+        SliderKind::Alpha => "wooly_bar_3",
+    }
+}
+
+fn slider_bar_image(kind: SliderKind, hsv: (f64, f64, f64), rgba: [u8; 4]) -> ColorImage {
+    let mut pixels = Vec::with_capacity(BAR_TEX_W * BAR_TEX_H);
+    let denom = (BAR_TEX_W - 1) as f64;
+    for _y in 0..BAR_TEX_H {
+        for x in 0..BAR_TEX_W {
+            let t = x as f64 / denom;
+            pixels.push(slider_bar_pixel(kind, hsv, rgba, t, x, _y));
+        }
+    }
+    ColorImage::new([BAR_TEX_W, BAR_TEX_H], pixels)
+}
+
+fn slider_bar_pixel(
     kind: SliderKind,
     hsv: (f64, f64, f64),
     rgba: [u8; 4],
-    theme: &ThemeColors,
-) {
-    if matches!(kind, SliderKind::Alpha) {
-        paint_checkerboard(ui.painter(), rect, 5.0);
-    }
-    let mut mesh = Mesh::default();
-    let stops: Vec<(f32, Color32)> = match kind {
-        SliderKind::Hue => (0..=6)
-            .map(|i| {
-                let t = i as f32 / 6.0;
-                let rgb = hsv_to_rgb(i as f64 * 60.0, 1.0, 1.0);
-                (t, Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
-            })
-            .collect(),
+    t: f64,
+    x: usize,
+    y: usize,
+) -> Color32 {
+    match kind {
+        SliderKind::Hue => {
+            let rgb = hsv_to_rgb(t * 360.0, 1.0, 1.0);
+            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+        }
         SliderKind::Sat => {
             let v = if hsv.2 <= 1e-6 { 1.0 } else { hsv.2 };
-            let a = hsv_to_rgb(hsv.0, 0.0, v);
-            let b = hsv_to_rgb(hsv.0, 1.0, v);
-            vec![
-                (0.0, Color32::from_rgb(a[0], a[1], a[2])),
-                (1.0, Color32::from_rgb(b[0], b[1], b[2])),
-            ]
+            let rgb = hsv_to_rgb(hsv.0, t, v);
+            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
         }
         SliderKind::Val => {
-            let s = hsv.1;
-            let top = hsv_to_rgb(hsv.0, s, 1.0);
-            vec![
-                (0.0, Color32::from_rgb(0, 0, 0)),
-                (1.0, Color32::from_rgb(top[0], top[1], top[2])),
-            ]
+            let rgb = hsv_to_rgb(hsv.0, hsv.1, t);
+            Color32::from_rgb(rgb[0], rgb[1], rgb[2])
         }
-        SliderKind::Red => vec![
-            (0.0, Color32::from_rgb(0, rgba[1], rgba[2])),
-            (1.0, Color32::from_rgb(255, rgba[1], rgba[2])),
-        ],
-        SliderKind::Green => vec![
-            (0.0, Color32::from_rgb(rgba[0], 0, rgba[2])),
-            (1.0, Color32::from_rgb(rgba[0], 255, rgba[2])),
-        ],
-        SliderKind::Blue => vec![
-            (0.0, Color32::from_rgb(rgba[0], rgba[1], 0)),
-            (1.0, Color32::from_rgb(rgba[0], rgba[1], 255)),
-        ],
-        SliderKind::Alpha => vec![
-            (
-                0.0,
-                Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], 0),
-            ),
-            (
-                1.0,
-                Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], 255),
-            ),
-        ],
-    };
-    paint_gradient_strip(&mut mesh, rect, &stops);
-    ui.painter().add(egui::Shape::mesh(mesh));
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(SLIDER_RADIUS),
-        Stroke::new(1.0, theme.border_subtle),
-        StrokeKind::Inside,
-    );
-}
-
-fn paint_gradient_strip(mesh: &mut Mesh, rect: egui::Rect, stops: &[(f32, Color32)]) {
-    if stops.len() < 2 {
-        return;
-    }
-    for window in stops.windows(2) {
-        let (t0, c0) = window[0];
-        let (t1, c1) = window[1];
-        let x0 = rect.left() + t0 * rect.width();
-        let x1 = rect.left() + t1 * rect.width();
-        let i = mesh.vertices.len() as u32;
-        mesh.colored_vertex(egui::pos2(x0, rect.top()), c0);
-        mesh.colored_vertex(egui::pos2(x1, rect.top()), c1);
-        mesh.colored_vertex(egui::pos2(x1, rect.bottom()), c1);
-        mesh.colored_vertex(egui::pos2(x0, rect.bottom()), c0);
-        mesh.add_triangle(i, i + 1, i + 2);
-        mesh.add_triangle(i, i + 2, i + 3);
+        SliderKind::Red => Color32::from_rgb((t * 255.0).round() as u8, rgba[1], rgba[2]),
+        SliderKind::Green => Color32::from_rgb(rgba[0], (t * 255.0).round() as u8, rgba[2]),
+        SliderKind::Blue => Color32::from_rgb(rgba[0], rgba[1], (t * 255.0).round() as u8),
+        SliderKind::Alpha => {
+            let checker = if ((x / 4) + (y / 4)) & 1 == 0 {
+                CHECKER_LIGHT
+            } else {
+                CHECKER_DARK
+            };
+            let alpha = t;
+            let inv = 1.0 - alpha;
+            Color32::from_rgb(
+                (rgba[0] as f64 * alpha + checker.r() as f64 * inv).round() as u8,
+                (rgba[1] as f64 * alpha + checker.g() as f64 * inv).round() as u8,
+                (rgba[2] as f64 * alpha + checker.b() as f64 * inv).round() as u8,
+            )
+        }
     }
 }
 
@@ -1084,20 +1173,6 @@ fn paint_slider_thumb(ui: &mut egui::Ui, rect: egui::Rect, t: f32, theme: &Theme
         ),
         StrokeKind::Outside,
     );
-}
-
-fn paint_sv_mesh(ui: &mut egui::Ui, rect: egui::Rect, hue: f64) {
-    let hue_rgb = hsv_to_rgb(hue, 1.0, 1.0);
-    let hue_c = Color32::from_rgb(hue_rgb[0], hue_rgb[1], hue_rgb[2]);
-    let mut mesh = Mesh::default();
-    let i = 0u32;
-    mesh.colored_vertex(rect.left_top(), Color32::WHITE);
-    mesh.colored_vertex(rect.right_top(), hue_c);
-    mesh.colored_vertex(rect.right_bottom(), Color32::BLACK);
-    mesh.colored_vertex(rect.left_bottom(), Color32::BLACK);
-    mesh.add_triangle(i, i + 1, i + 2);
-    mesh.add_triangle(i, i + 2, i + 3);
-    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 #[cfg(test)]

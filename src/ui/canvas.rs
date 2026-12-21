@@ -477,14 +477,8 @@ impl CanvasViewState {
         let painter = ui.painter().with_clip_rect(viewport);
         painter.rect_filled(viewport, 0.0, theme.canvas_well);
 
-        let doc_rect = doc_screen_rect(state, viewport);
+        let doc_rect = snap_screen_rect(doc_screen_rect(state, viewport));
         paint_checkerboard(&painter, doc_rect.intersect(viewport), theme);
-        painter.rect_stroke(
-            doc_rect,
-            0.0,
-            Stroke::new(1.0, theme.border_strong),
-            StrokeKind::Outside,
-        );
 
         if let Some(tex) = self.canvas_texture.as_ref() {
             painter.image(
@@ -494,6 +488,13 @@ impl CanvasViewState {
                 Color32::WHITE,
             );
         }
+
+        painter.rect_stroke(
+            doc_rect,
+            0.0,
+            Stroke::new(1.0, theme.border_strong),
+            StrokeKind::Outside,
+        );
 
         if let (Some(f), Some(tex)) = (state.floating.as_ref(), self.floating_texture.as_ref()) {
             paint_floating_mesh(&painter, state, viewport, f, tex);
@@ -785,6 +786,13 @@ fn doc_screen_rect(state: &AppState, viewport: Rect) -> Rect {
     Rect::from_min_max(min, max)
 }
 
+fn snap_screen_rect(rect: Rect) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(rect.min.x.round(), rect.min.y.round()),
+        Pos2::new(rect.max.x.round(), rect.max.y.round()),
+    )
+}
+
 fn clip_rect_to_doc(w: u32, h: u32, rect: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
     let (x, y, rw, rh) = rect;
     let x0 = x.max(0);
@@ -871,7 +879,7 @@ fn paint_shape_preview(
     x1: f64,
     y1: f64,
 ) {
-    let doc_clip = doc_screen_rect(state, viewport);
+    let doc_clip = snap_screen_rect(doc_screen_rect(state, viewport));
     let mut clip = painter.clip_rect().intersect(doc_clip);
     if let Some(Selection::Rect(sx, sy, sw, sh)) = state.selection.as_ref() {
         let smin = doc_to_screen(state, viewport, *sx as f64, *sy as f64);
@@ -928,7 +936,7 @@ fn paint_shape_preview(
 }
 
 fn paint_pixel_grid(painter: &egui::Painter, state: &AppState, viewport: Rect, doc_rect: Rect) {
-    let vis = doc_rect.intersect(viewport);
+    let vis = snap_screen_rect(doc_rect).intersect(viewport);
     if !vis.is_positive() {
         return;
     }
@@ -1964,6 +1972,14 @@ mod tests {
         state.zoom = 2.5;
         CanvasViewState::zoom_100(&mut state, viewport());
         assert!((state.zoom - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn snap_screen_rect_rounds_fractional_edges() {
+        let rect = Rect::from_min_max(Pos2::new(10.4, 20.6), Pos2::new(110.49, 220.51));
+        let snapped = snap_screen_rect(rect);
+        assert_eq!(snapped.min, Pos2::new(10.0, 21.0));
+        assert_eq!(snapped.max, Pos2::new(110.0, 221.0));
     }
 
     #[test]

@@ -6,6 +6,8 @@ use egui::{Color32, CornerRadius, Frame, Response, Sense, Stroke, Ui, Vec2};
 
 const ICON_BTN: f32 = 28.0;
 const ICON_PX: f32 = 16.0;
+const ICON_BTN_COMPACT: f32 = 24.0;
+const ICON_PX_COMPACT: f32 = 14.0;
 
 pub fn icon_button(
     ui: &mut Ui,
@@ -15,7 +17,41 @@ pub fn icon_button(
     active: bool,
     tooltip: &str,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(ICON_BTN), Sense::click());
+    icon_button_sized(ui, atlas, theme, icon, active, tooltip, ICON_BTN, ICON_PX)
+}
+
+/// Compact 24×24 toolbar icon used so Size/Hardness stay visible on narrow windows.
+pub fn icon_button_compact(
+    ui: &mut Ui,
+    atlas: &mut IconAtlas,
+    theme: &ThemeColors,
+    icon: UiIcon,
+    active: bool,
+    tooltip: &str,
+) -> Response {
+    icon_button_sized(
+        ui,
+        atlas,
+        theme,
+        icon,
+        active,
+        tooltip,
+        ICON_BTN_COMPACT,
+        ICON_PX_COMPACT,
+    )
+}
+
+fn icon_button_sized(
+    ui: &mut Ui,
+    atlas: &mut IconAtlas,
+    theme: &ThemeColors,
+    icon: UiIcon,
+    active: bool,
+    tooltip: &str,
+    btn: f32,
+    icon_px: f32,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(btn), Sense::click());
     let fill = if active {
         theme.bg_active
     } else if response.hovered() {
@@ -42,8 +78,8 @@ pub fn icon_button(
     } else {
         theme.text_secondary
     };
-    let image = atlas.image(ui.ctx(), icon, ICON_PX, tint);
-    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(ICON_PX));
+    let image = atlas.image(ui.ctx(), icon, icon_px, tint);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_px));
     image.paint_at(ui, icon_rect);
     response.on_hover_text(tooltip)
 }
@@ -303,6 +339,7 @@ pub fn stepper_f64(
     changed
 }
 
+#[allow(dead_code)]
 pub fn stepper_i32(
     ui: &mut Ui,
     atlas: &mut IconAtlas,

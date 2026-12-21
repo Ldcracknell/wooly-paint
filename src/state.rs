@@ -379,6 +379,7 @@ impl AppState {
     }
 
     /// Drop GPU-adjacent composite caches on application shutdown so heap blocks are freed before exit.
+    #[cfg(test)]
     pub fn release_drawing_caches(&mut self) {
         self.below_cache_buf.clear();
         self.below_cache_buf.shrink_to_fit();
@@ -394,6 +395,7 @@ impl AppState {
         ((wx - self.pan_x) / self.zoom, (wy - self.pan_y) / self.zoom)
     }
 
+    #[cfg(test)]
     pub fn begin_full_undo(&mut self) {
         if let Some(layer) = self.doc.active_layer_ref() {
             self.undo_snapshot = Some(PendingUndoSnapshot {
@@ -647,6 +649,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub fn tab_title(&self, id: u64) -> String {
         let base = self.tab_display_base_name(id);
         if self.tab_modified(id).unwrap_or(false) {
@@ -736,6 +739,7 @@ impl AppState {
         None
     }
 
+    #[cfg(test)]
     pub fn modified_tab_ids(&self) -> Vec<u64> {
         self.tabs
             .iter()
@@ -781,6 +785,7 @@ impl AppState {
             .any(|t| self.tab_modified(t.id) == Some(true))
     }
 
+    #[cfg(test)]
     pub fn clear_all_modified(&mut self) {
         self.modified = false;
         for slot in &mut self.tabs {
@@ -992,6 +997,7 @@ impl AppState {
         Some(next_id)
     }
 
+    #[cfg(test)]
     pub fn reorder_tab(&mut self, id: u64, new_pos: usize) -> bool {
         let Some(old_pos) = self.tab_index(id) else {
             return false;

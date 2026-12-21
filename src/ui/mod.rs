@@ -65,6 +65,7 @@ impl WoolyApp {
     }
 
     /// Construct without an eframe window, for `egui_kittest`.
+    #[cfg(test)]
     pub fn new_for_test(state: AppState) -> Self {
         let theme = match state.color_theme {
             ColorTheme::Light => ThemeColors::light(),
@@ -996,6 +997,7 @@ impl WoolyApp {
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
         if self.state.floating.is_some() {
             canvas::CanvasViewState::commit_floating(&mut self.state);
+            self.canvas.invalidate_textures();
         }
         if self.state.redo() {
             self.canvas.invalidate_textures();
@@ -1526,7 +1528,16 @@ mod visual_tests {
                 state.doc.layers[1].pixels[i..i + 4].copy_from_slice(&[240, 190, 40, 180]);
             }
         }
+        state.doc.layers[0].name = "Background".into();
+        state.doc.layers[1].name = "Layer 2".into();
+        state.doc.layers[1].opacity = 0.8;
         state.doc.active_layer = 1;
+        state.fg = [255, 107, 92, 255];
+        state.bg = [64, 140, 255, 255];
+        state.recent_colors = vec![[255, 107, 92, 255], [64, 140, 255, 255]];
+        state.tool = ToolKind::Brush;
+        state.brush_size = 8.0;
+        state.brush_hardness = 0.85;
         state.bump_stack_revision();
         let mut second = Document::new(320, 240);
         second.layers[0].pixels.fill(255);
@@ -1607,6 +1618,59 @@ mod visual_tests {
         let image = harness.render().expect("wgpu render dialog");
         assert_frame(&image);
         save_png(&image, "wooly_dialog_resize.png");
+    }
+
+    #[test]
+    fn visual_keybinds_dialog() {
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        let mut app = WoolyApp::new_for_test(state);
+        app.modal = Some(ModalDialog::Keybinds {
+            draft: app.state.tool_keybinds.clone(),
+            capturing: None,
+            error: None,
+        });
+        let mut harness = harness_for(app);
+        harness.run_steps(3);
+        let image = harness.render().expect("wgpu render keybinds");
+        assert_frame(&image);
+        save_png(&image, "wooly_dialog_keybinds.png");
+    }
+
+    #[test]
+    fn visual_canvas_float_grid() {
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        state.show_pixel_grid = true;
+        state.zoom = 8.0;
+        // Frame the floating selection in the canvas viewport at 800% zoom.
+        state.pan_x = -1180.0;
+        state.pan_y = -860.0;
+        state.active_tab_needs_fit = false;
+        state.tool = ToolKind::Move;
+        let mut data = vec![0u8; 48 * 48 * 4];
+        for y in 0..48 {
+            for x in 0..48 {
+                let i = (y * 48 + x) * 4;
+                let edge = x < 2 || y < 2 || x >= 46 || y >= 46;
+                let color = if edge {
+                    [255, 255, 255, 255]
+                } else {
+                    [255, 107, 92, 255]
+                };
+                data[i..i + 4].copy_from_slice(&color);
+            }
+        }
+        let mut floating = FloatingSelection::new_lifted(48, 48, data, 180.0, 140.0);
+        floating.angle_deg = 28.0;
+        floating.scale_x = 1.15;
+        floating.scale_y = 0.9;
+        state.floating = Some(floating);
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+        let image = harness.render().expect("wgpu render float grid");
+        assert_frame(&image);
+        save_png(&image, "wooly_canvas_float_grid.png");
     }
 
     #[test]

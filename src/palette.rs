@@ -268,6 +268,7 @@ impl PaletteBook {
         self.clamp_active();
     }
 
+    #[cfg(test)]
     pub fn duplicate_entry(&mut self, index: usize) -> bool {
         if index >= self.entries.len() {
             return false;
@@ -280,6 +281,7 @@ impl PaletteBook {
         true
     }
 
+    #[cfg(test)]
     pub fn new_empty_swatch(&mut self) {
         self.entries
             .push(NamedPalette::new("New palette", vec![[0, 0, 0, 255]]));
@@ -554,6 +556,7 @@ pub fn parse_palette_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
     }
 }
 
+#[cfg(test)]
 fn color_from_token_lenient(mut token: &[u8]) -> Option<[u8; 4]> {
     token = trim_ascii(token);
     if token.first() == Some(&b'#') {
@@ -567,6 +570,7 @@ fn color_from_token_lenient(mut token: &[u8]) -> Option<[u8; 4]> {
 }
 
 /// Parse a single color from a text field (optional `#`, one token; ignores extra whitespace).
+#[cfg(test)]
 pub fn parse_hex_color_input(text: &str) -> Option<[u8; 4]> {
     let line = text.trim();
     if line.is_empty() {
