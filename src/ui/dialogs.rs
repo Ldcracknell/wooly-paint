@@ -343,7 +343,7 @@ pub fn resize_document_with_anchor(
                 }
             }
         }
-        layer.pixels = next;
+        layer.pixels = next.into();
         layer.width = new_w;
         layer.height = new_h;
     }
@@ -1121,28 +1121,19 @@ fn capture_keybind_input(
     if modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd {
         return;
     }
-    let texts: Vec<String> = ctx.input(|i| {
-        i.events
-            .iter()
-            .filter_map(|e| match e {
-                egui::Event::Text(t) => Some(t.clone()),
-                _ => None,
-            })
-            .collect()
+    let first_char = ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Text(t) => t.chars().next(),
+            _ => None,
+        })
     });
-    for text in texts {
-        for ch in text.chars() {
-            match try_assign_keybind(draft, tool, ch) {
-                Ok(()) => {
-                    *capturing = None;
-                    *error = None;
-                    return;
-                }
-                Err(msg) => {
-                    *error = Some(msg);
-                    return;
-                }
+    if let Some(ch) = first_char {
+        match try_assign_keybind(draft, tool, ch) {
+            Ok(()) => {
+                *capturing = None;
+                *error = None;
             }
+            Err(msg) => *error = Some(msg),
         }
     }
 }

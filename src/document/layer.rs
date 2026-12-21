@@ -1,3 +1,6 @@
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlendMode {
     Normal,
@@ -49,12 +52,37 @@ impl BlendMode {
     }
 }
 
+/// Document snapshots and duplicated layers share storage until the first write.
+/// Acquire the mutable slice once outside pixel loops to avoid repeated Arc checks.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct LayerPixels(Arc<Vec<u8>>);
+
+impl From<Vec<u8>> for LayerPixels {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+}
+
+impl Deref for LayerPixels {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl DerefMut for LayerPixels {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        Arc::make_mut(&mut self.0).as_mut_slice()
+    }
+}
+
 /// Premultiplied RGBA8, `width * height * 4` bytes.
 #[derive(Clone)]
 pub struct Layer {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: LayerPixels,
     pub name: String,
     pub opacity: f32,
     pub visible: bool,
@@ -67,10 +95,15 @@ impl Layer {
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
             .expect("layer dimensions overflow pixel buffer size");
+        Self::from_premul(width, height, name, vec![0; len])
+    }
+
+    pub(super) fn from_premul(width: u32, height: u32, name: impl Into<String>, pixels: Vec<u8>) -> Self {
+        debug_assert_eq!(pixels.len(), width as usize * height as usize * 4);
         Self {
             width,
             height,
-            pixels: vec![0u8; len],
+            pixels: pixels.into(),
             name: name.into(),
             opacity: 1.0,
             visible: true,

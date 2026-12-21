@@ -4,7 +4,8 @@ use super::theme::ThemeColors;
 use super::widgets;
 use crate::assets_embed::{IconAtlas, UiIcon};
 use crate::document::{BlendMode, Layer};
-use crate::state::AppState;
+use crate::state::{AppState, VisualChange};
+use crate::tools::DirtyRect;
 use egui::{Color32, ColorImage, CornerRadius, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
 
 const THUMB_PX: usize = 26;
@@ -124,15 +125,30 @@ impl LayersPanelState {
 
     fn sync_thumbnails(&mut self, ctx: &egui::Context, state: &AppState) {
         let len = state.doc.layers.len();
-        if self.thumb_tab_id == state.active_tab_id
-            && self.thumb_revision == state.document_visual_revision
-            && self.thumbs.len() == len
-        {
-            return;
+        if self.thumb_tab_id == state.active_tab_id && self.thumbs.len() == len {
+            if self.thumb_revision == state.document_visual_revision {
+                return;
+            }
+            match state.change_since(self.thumb_revision) {
+                VisualChange::LayerProperties => {
+                    // The preview represents raw pixels, before visibility, blend and opacity.
+                    self.thumb_revision = state.document_visual_revision;
+                    return;
+                }
+                VisualChange::Pixels { layer, bounds } => {
+                    if let Some(handle) = self.thumbs[layer].as_mut() {
+                        let (pos, patch) = build_layer_thumbnail(&state.doc.layers[layer], Some(bounds));
+                        handle.set_partial(pos, patch, TextureOptions::LINEAR);
+                        self.thumb_revision = state.document_visual_revision;
+                        return;
+                    }
+                }
+                VisualChange::Full => {}
+            }
         }
         self.thumbs.resize(len, None);
         for (i, layer) in state.doc.layers.iter().enumerate() {
-            let img = build_layer_thumbnail(layer, THUMB_PX);
+            let (_, img) = build_layer_thumbnail(layer, None);
             match self.thumbs[i].as_mut() {
                 Some(handle) => handle.set(img, TextureOptions::LINEAR),
                 None => {
@@ -216,7 +232,7 @@ impl LayersPanelState {
         }
         if changed {
             state.doc.layers[active].opacity = (opacity_pct as f32 / 100.0).clamp(0.0, 1.0);
-            state.bump_stack_revision();
+            state.bump_layer_properties(active);
             state.modified = true;
         }
         None
@@ -360,7 +376,7 @@ impl LayersPanelState {
 
         if toggle_vis {
             state.doc.layers[index].visible = !visible;
-            state.bump_stack_revision();
+            state.bump_layer_properties(index);
             state.modified = true;
         }
         if start_rename {
@@ -382,9 +398,9 @@ impl LayersPanelState {
             self.rename_buf.clear();
             self.rename_just_started = false;
         }
-        if select && state.doc.active_layer != index {
+        // The composite is unchanged; the below-cache key includes the layer index.
+        if select {
             state.doc.active_layer = index;
-            state.bump_stack_revision();
         }
         None
     }
@@ -644,12 +660,14 @@ fn paint_thumb_checkerboard(painter: &egui::Painter, rect: egui::Rect, cell: f32
     }
 }
 
-fn build_layer_thumbnail(layer: &Layer, size: usize) -> ColorImage {
-    let mut out = vec![0u8; size * size * 4];
+/// Box-filter only the thumbnail cells intersecting the changed source rectangle.
+/// Recompute whole cells so partial updates match a full rebuild exactly.
+fn build_layer_thumbnail(layer: &Layer, dirty: Option<DirtyRect>) -> ([usize; 2], ColorImage) {
+    let size = THUMB_PX;
     let lw = layer.width as usize;
     let lh = layer.height as usize;
     if lw == 0 || lh == 0 || layer.pixels.len() < lw * lh * 4 {
-        return ColorImage::from_rgba_premultiplied([size, size], &out);
+        return ([0, 0], ColorImage::filled([size, size], Color32::TRANSPARENT));
     }
 
     let scale = (size as f32 / lw as f32).min(size as f32 / lh as f32);
@@ -658,10 +676,21 @@ fn build_layer_thumbnail(layer: &Layer, size: usize) -> ColorImage {
     let ox = (size.saturating_sub(dw)) / 2;
     let oy = (size.saturating_sub(dh)) / 2;
 
-    for dy in 0..dh {
+    let (x0, y0, x1, y1) = if let Some((x, y, w, h)) = dirty {
+        (
+            ox + x as usize * dw / lw,
+            oy + y as usize * dh / lh,
+            ox + ((x + w) as usize * dw).div_ceil(lw),
+            oy + ((y + h) as usize * dh).div_ceil(lh),
+        )
+    } else {
+        (0, 0, size, size)
+    };
+    let mut out = ColorImage::filled([x1 - x0, y1 - y0], Color32::TRANSPARENT);
+    for dy in y0.saturating_sub(oy)..(y1 - oy).min(dh) {
         let sy0 = (dy * lh) / dh;
         let sy1 = (((dy + 1) * lh) / dh).max(sy0 + 1).min(lh);
-        for dx in 0..dw {
+        for dx in x0.saturating_sub(ox)..(x1 - ox).min(dw) {
             let sx0 = (dx * lw) / dw;
             let sx1 = (((dx + 1) * lw) / dw).max(sx0 + 1).min(lw);
             let mut sum_r = 0u32;
@@ -681,15 +710,16 @@ fn build_layer_thumbnail(layer: &Layer, size: usize) -> ColorImage {
                 }
             }
             if count > 0 {
-                let di = ((oy + dy) * size + (ox + dx)) * 4;
-                out[di] = (sum_r / count) as u8;
-                out[di + 1] = (sum_g / count) as u8;
-                out[di + 2] = (sum_b / count) as u8;
-                out[di + 3] = (sum_a / count) as u8;
+                out[(ox + dx - x0, oy + dy - y0)] = Color32::from_rgba_premultiplied(
+                    (sum_r / count) as u8,
+                    (sum_g / count) as u8,
+                    (sum_b / count) as u8,
+                    (sum_a / count) as u8,
+                );
             }
         }
     }
-    ColorImage::from_rgba_premultiplied([size, size], &out)
+    ([x0, y0], out)
 }
 
 #[cfg(test)]
@@ -707,6 +737,63 @@ mod tests {
         state.doc.layers[2].name = "Top".into();
         state.doc.active_layer = 1;
         state
+    }
+
+    #[test]
+    fn thumbnail_patches_match_full_box_filter_at_edges_and_odd_sizes() {
+        for (w, h) in [(387, 179), (91, 201), (8, 3), (1, 31)] {
+            let mut layer = Layer::new(w, h, "test");
+            let (_, mut previous) = build_layer_thumbnail(&layer, None);
+            for (x, y) in [(0, 0), (w / 2, h / 2), (w - 1, h - 1)] {
+                let i = layer.idx(x, y);
+                layer.pixels[i..i + 4].copy_from_slice(&[60, 80, 100, 255]);
+                let ([ox, oy], patch) =
+                    build_layer_thumbnail(&layer, Some((x as i32, y as i32, 1, 1)));
+                for py in 0..patch.height() {
+                    for px in 0..patch.width() {
+                        previous[(ox + px, oy + py)] = patch[(px, py)];
+                    }
+                }
+                assert!(previous == build_layer_thumbnail(&layer, None).1);
+            }
+        }
+    }
+
+    #[test]
+    fn thumbnails_patch_only_edited_layer_and_skip_metadata() {
+        let mut state = AppState::new();
+        state.doc = Document::new(320, 200);
+        state.doc.add_layer();
+        let ctx = egui::Context::default();
+        let mut panel = LayersPanelState::new();
+        panel.sync_thumbnails(&ctx, &state);
+        let id = panel.thumbs[1].as_ref().unwrap().id();
+        ctx.tex_manager().write().take_delta().clear();
+
+        state.begin_stroke_undo();
+        state.capture_undo_rect(Some((0, 0, 1, 1)));
+        state.doc.layers[1].pixels[..4].fill(255);
+        assert!(state.commit_stroke_undo());
+        panel.sync_thumbnails(&ctx, &state);
+        let mut delta = ctx.tex_manager().write().take_delta();
+        assert_eq!(delta.set.len(), 1);
+        let patch = &delta.set[&id][0];
+        assert!(patch.pos.is_some());
+        assert!(patch.image.width() < THUMB_PX);
+        delta.clear();
+
+        state.doc.layers[1].visible = false;
+        state.bump_layer_properties(1);
+        panel.sync_thumbnails(&ctx, &state);
+        assert!(ctx.tex_manager().write().take_delta().is_empty());
+
+        // A collapsed panel can miss several revisions, including a pixel edit.
+        assert!(state.undo());
+        state.bump_layer_properties(1);
+        panel.sync_thumbnails(&ctx, &state);
+        let mut delta = ctx.tex_manager().write().take_delta();
+        assert_eq!(delta.set.len(), 2);
+        delta.clear();
     }
 
     #[test]

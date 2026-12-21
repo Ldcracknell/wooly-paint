@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 /// Rectangular marquee or magic-wand (connected) region in document space.
 pub type RegionOutlineSegment = (i32, i32, i32, i32);
 
@@ -8,11 +10,12 @@ pub enum Selection {
     Region {
         width: u32,
         height: u32,
-        mask: Vec<u8>,
+        // Share immutable region data with the clip captured at pointer-down.
+        mask: Arc<Vec<u8>>,
         /// When set (e.g. magic wand), tight bounds of `mask` to skip a full-mask scan.
         tight_bbox: Option<(i32, i32, i32, i32)>,
         /// Cached mask boundary line segments `(x0, y0, x1, y1)` for fast marquee redraws.
-        outline_segments: Vec<RegionOutlineSegment>,
+        outline_segments: Arc<Vec<RegionOutlineSegment>>,
         /// Clicked premultiplied seed color for Magic Select when `tolerance > 0`.
         seed_color: Option<[u8; 4]>,
     },
@@ -173,9 +176,9 @@ mod tests {
         let region = Selection::Region {
             width: 2,
             height: 2,
-            mask,
+            mask: mask.into(),
             tight_bbox: None,
-            outline_segments: vec![],
+            outline_segments: Default::default(),
             seed_color: None,
         };
         assert!(region.contains_point(1.0, 1.0));
@@ -192,9 +195,9 @@ mod tests {
         let region = Selection::Region {
             width: 3,
             height: 3,
-            mask,
+            mask: mask.into(),
             tight_bbox: None,
-            outline_segments: vec![],
+            outline_segments: Default::default(),
             seed_color: None,
         };
         assert!(region.contains_point(0.0, 0.0));

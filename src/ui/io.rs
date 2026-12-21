@@ -1,6 +1,6 @@
 //! Async file I/O, native dialogs, OS clipboard, and updater worker.
 
-use crate::document::{premul_to_straight_rgba, straight_to_premul, Document};
+use crate::document::{composite::premultiply_in_place, premul_to_straight_rgba, Document};
 use crate::state::{AppState, FloatingSelection};
 use crate::updater::{self, UpdateApplyResult, UpdateCheckResult, UpdateInfo};
 use std::collections::HashSet;
@@ -281,7 +281,7 @@ pub fn initial_dialog_dir(state: &AppState) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Clone a tab's document and bake any uncommitted floating selection into the clone.
+/// Share layer pixels with the snapshot. Baking a float detaches only its target layer.
 pub fn clone_tab_doc_with_floating_committed(state: &AppState, tab_id: u64) -> Option<Document> {
     let mut doc = state.tab_doc(tab_id)?.clone();
     if let Some(floating) = tab_floating(state, tab_id) {
@@ -294,7 +294,7 @@ pub fn clone_tab_doc_with_floating_committed(state: &AppState, tab_id: u64) -> O
 pub fn copy_premul_to_clipboard(
     w: i32,
     h: i32,
-    premul_rgba: &[u8],
+    mut premul_rgba: Vec<u8>,
     internal_fallback: &mut Option<(i32, i32, Vec<u8>)>,
 ) {
     if w <= 0 || h <= 0 {
@@ -309,10 +309,10 @@ pub fn copy_premul_to_clipboard(
     if premul_rgba.len() < expected {
         return;
     }
-    let premul = premul_rgba[..expected].to_vec();
-    *internal_fallback = Some((w, h, premul.clone()));
-    let straight = premul_to_straight_rgba(&premul);
+    premul_rgba.truncate(expected);
+    let (_, _, premul) = internal_fallback.insert((w, h, premul_rgba));
     if let Ok(mut clipboard) = arboard::Clipboard::new() {
+        let straight = premul_to_straight_rgba(premul);
         let _ = clipboard.set_image(arboard::ImageData {
             width: w as usize,
             height: h as usize,
@@ -330,7 +330,9 @@ pub fn paste_premul_from_clipboard(
             if image.width > 0 && image.height > 0 {
                 let expected = image.width.saturating_mul(image.height).saturating_mul(4);
                 if image.bytes.len() >= expected {
-                    let premul = straight_to_premul(&image.bytes[..expected]);
+                    let mut premul = image.bytes.into_owned();
+                    premul.truncate(expected);
+                    premultiply_in_place(&mut premul);
                     return Some((image.width as i32, image.height as i32, premul));
                 }
             }
@@ -604,6 +606,21 @@ mod tests {
     }
 
     #[test]
+    fn save_snapshot_detaches_only_mutated_layers() {
+        let mut state = AppState::new();
+        state.doc = Document::new(128, 128);
+        state.doc.add_layer();
+        let snapshot = clone_tab_doc_with_floating_committed(&state, state.active_tab_id).unwrap();
+        for (live, saved) in state.doc.layers.iter().zip(&snapshot.layers) {
+            assert_eq!(live.pixels.as_ptr(), saved.pixels.as_ptr());
+        }
+        state.doc.layers[1].pixels[..4].copy_from_slice(&[1, 2, 3, 255]);
+        assert_ne!(state.doc.layers[1].pixels.as_ptr(), snapshot.layers[1].pixels.as_ptr());
+        assert_eq!(state.doc.layers[0].pixels.as_ptr(), snapshot.layers[0].pixels.as_ptr());
+        assert_eq!(snapshot.layers[1].pixel_premul(0, 0), [0; 4]);
+    }
+
+    #[test]
     fn clone_tab_doc_commits_active_and_parked_floating() {
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
@@ -680,9 +697,11 @@ mod tests {
     fn copy_and_paste_clipboard_roundtrip_uses_fallback() {
         let premul = vec![128, 0, 0, 128, 0, 255, 0, 255];
         let mut fallback = None;
-        copy_premul_to_clipboard(2, 1, &premul, &mut fallback);
+        let original = premul.as_ptr();
+        copy_premul_to_clipboard(2, 1, premul, &mut fallback);
         assert_eq!(fallback.as_ref().map(|c| (c.0, c.1)), Some((2, 1)));
-        assert_eq!(fallback.as_ref().unwrap().2, premul);
+        assert_eq!(fallback.as_ref().unwrap().2.as_ptr(), original);
+        assert_eq!(fallback.as_ref().unwrap().2, [128, 0, 0, 128, 0, 255, 0, 255]);
 
         let pasted = paste_premul_from_clipboard(&fallback).expect("paste");
         assert_eq!(pasted.0, 2);

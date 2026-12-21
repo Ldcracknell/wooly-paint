@@ -1,8 +1,9 @@
-use super::Document;
+use super::{layer::LayerPixels, Document};
 use std::collections::VecDeque;
 
-/// Maximum undo steps retained (oldest dropped). Bounds memory from unbounded layer buffer copies.
+/// Per-document limits. Always keep the newest edit, even if it alone exceeds the budget.
 const MAX_UNDO_ENTRIES: usize = 64;
+const MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Tile edge in document pixels for sparse stroke undo snapshots.
 pub const UNDO_TILE_SIZE: i32 = 64;
@@ -20,7 +21,7 @@ pub struct UndoTile {
 pub enum LayerUndoEntry {
     Full {
         layer_index: usize,
-        pixels: Vec<u8>,
+        pixels: LayerPixels,
     },
     Rect {
         layer_index: usize,
@@ -37,6 +38,17 @@ pub enum LayerUndoEntry {
 }
 
 impl LayerUndoEntry {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Full { pixels, .. } => pixels.len(),
+            Self::Rect { pixels, .. } => pixels.capacity(),
+            Self::Tiles { tiles, .. } => {
+                tiles.capacity() * size_of::<UndoTile>()
+                    + tiles.iter().map(|t| t.pixels.capacity()).sum::<usize>()
+            }
+        }
+    }
+
     fn layer_index(&self) -> usize {
         match self {
             Self::Full { layer_index, .. }
@@ -57,6 +69,9 @@ impl LayerUndoEntry {
 pub struct History {
     undo: VecDeque<LayerUndoEntry>,
     redo: Vec<LayerUndoEntry>,
+    // Undo/redo swap equal-sized pixel data. Only a new edit changes the total.
+    retained_bytes: usize,
+    byte_limit: usize,
 }
 
 #[allow(dead_code)]
@@ -65,24 +80,41 @@ impl History {
         Self {
             undo: VecDeque::new(),
             redo: Vec::new(),
+            retained_bytes: 0,
+            byte_limit: MAX_HISTORY_BYTES,
         }
     }
 
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.retained_bytes = 0;
     }
 
     fn push_undo(&mut self, entry: LayerUndoEntry) {
-        if self.undo.len() >= MAX_UNDO_ENTRIES {
-            self.undo.pop_front();
+        for discarded in self.redo.drain(..) {
+            self.retained_bytes -= discarded.bytes();
         }
+        let bytes = entry.bytes();
+        while self.undo.len() >= MAX_UNDO_ENTRIES
+            || self.retained_bytes + bytes > self.byte_limit
+        {
+            let Some(oldest) = self.undo.pop_front() else {
+                break;
+            };
+            self.retained_bytes -= oldest.bytes();
+        }
+        self.retained_bytes += bytes;
         self.undo.push_back(entry);
-        self.redo.clear();
+    }
+
+    #[cfg(test)]
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes
     }
 
     /// `before` is the layer pixel buffer before the edit; call after the edit is applied.
-    pub fn commit_change(&mut self, layer_index: usize, before: Vec<u8>) {
+    pub fn commit_change(&mut self, layer_index: usize, before: LayerPixels) {
         self.push_undo(LayerUndoEntry::Full {
             layer_index,
             pixels: before,
@@ -158,6 +190,7 @@ impl History {
         };
         let idx = entry.layer_index();
         let Some(layer) = doc.layers.get_mut(idx) else {
+            self.retained_bytes -= entry.bytes();
             return false;
         };
         apply_swap(layer, &mut entry);
@@ -171,6 +204,7 @@ impl History {
         };
         let idx = entry.layer_index();
         let Some(layer) = doc.layers.get_mut(idx) else {
+            self.retained_bytes -= entry.bytes();
             return false;
         };
         apply_swap(layer, &mut entry);
@@ -216,12 +250,13 @@ fn swap_rect_pixels(
         return;
     }
     let span_bytes = ((col_end - col_start) * 4) as usize;
+    let dst = &mut layer.pixels[..];
     for row in row_start..row_end {
         let sy = (y + row) as u32;
         let sx = (x + col_start) as u32;
-        let li = layer.idx(sx, sy);
+        let li = ((sy * lw as u32 + sx) * 4) as usize;
         let pi = ((row * w + col_start) * 4) as usize;
-        layer.pixels[li..li + span_bytes].swap_with_slice(&mut pixels[pi..pi + span_bytes]);
+        dst[li..li + span_bytes].swap_with_slice(&mut pixels[pi..pi + span_bytes]);
     }
 }
 
@@ -362,15 +397,55 @@ mod tests {
     }
 
     #[test]
+    fn byte_budget_evicts_oldest_and_accounts_for_redo_branches() {
+        let mut history = History::new();
+        let mut doc = Document::new(2, 2);
+        history.byte_limit = 32;
+        for value in 1..=3 {
+            history.commit_change(0, doc.layers[0].pixels.clone());
+            doc.layers[0].pixels[0] = value;
+        }
+        assert_eq!(history.retained_bytes(), 32);
+        assert!(history.undo(&mut doc));
+        assert!(history.undo(&mut doc));
+        assert!(!history.can_undo());
+        assert_eq!(doc.layers[0].pixels[0], 1);
+        assert!(history.redo(&mut doc));
+        assert_eq!(history.retained_bytes(), 32);
+        history.commit_rect_change(0, 0, 0, 1, 1, vec![0; 4]);
+        assert!(!history.can_redo());
+        assert_eq!(history.retained_bytes(), 20);
+
+        // A single large tile must remain undoable even under a very small budget.
+        history.commit_tiles_change(0, vec![UndoTile {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+            pixels: vec![0; 16],
+        }]);
+        assert_eq!(history.undo.len(), 1);
+        assert!(history.retained_bytes() > history.byte_limit);
+        assert!(history.undo(&mut doc));
+        assert!(history.redo(&mut doc));
+        history.commit_change(0, doc.layers[0].pixels.clone());
+        assert_eq!(history.retained_bytes(), 16);
+        history.clear();
+        assert_eq!(history.retained_bytes(), 0);
+    }
+
+    #[test]
     fn t18_invalid_layer_index_returns_false() {
         let mut doc = Document::new(2, 2);
         let mut history = History::new();
-        history.commit_change(5, vec![0; 16]);
+        history.commit_change(5, vec![0; 16].into());
         assert!(!history.undo(&mut doc));
-        history.redo.push(LayerUndoEntry::Full {
-            layer_index: 5,
-            pixels: vec![0; 16],
-        });
+        assert_eq!(history.retained_bytes(), 0);
+        doc.add_layer();
+        history.commit_change(1, doc.layers[1].pixels.clone());
+        assert!(history.undo(&mut doc));
+        doc.remove_layer(1);
         assert!(!history.redo(&mut doc));
+        assert_eq!(history.retained_bytes(), 0);
     }
 }

@@ -3,13 +3,24 @@ use crate::document::{
 };
 use crate::palette::PaletteBook;
 use crate::settings::ColorTheme;
-use crate::tools::{BrushStampCache, ToolKind};
+use crate::tools::{union_dirty, BrushStampCache, DirtyRect, FillScratch, ToolKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_FLOATING_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
+/// These buffers are overwritten in full. Don't copy their old contents on growth,
+/// or keep a large document's high-water allocation after switching to a small one.
+pub(crate) fn prepare_render_buffer(buffer: &mut Vec<u8>, len: usize) {
+    const MAX_UNUSED_BYTES: usize = 16 * 1024 * 1024;
+    if buffer.capacity() < len || buffer.capacity() - len > MAX_UNUSED_BYTES {
+        *buffer = vec![0; len];
+    } else {
+        buffer.resize(len, 0);
+    }
+}
 
 #[derive(Clone)]
 pub struct FloatingSelection {
@@ -87,9 +98,17 @@ pub enum ColorSlot {
 
 pub struct PendingUndoSnapshot {
     pub layer_index: usize,
-    pub full_pixels: Option<Vec<u8>>,
+    pub full_pixels: Option<crate::document::layer::LayerPixels>,
     /// Sparse 64×64 tile snapshots keyed by `(tile_x, tile_y)`.
     pub tiles: HashMap<(u32, u32), UndoTile>,
+}
+
+/// Damage for one visual revision. Consumers that missed a revision must refresh fully.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisualChange {
+    Full,
+    LayerProperties,
+    Pixels { layer: usize, bounds: DirtyRect },
 }
 
 /// Per-tab document and viewport state parked while another tab is active.
@@ -174,13 +193,16 @@ pub struct AppState {
     pub save_revision: u64,
     /// Bumped when layer pixels, stack, visibility, opacity, or canvas size change (not selection/pan/zoom).
     pub document_visual_revision: u64,
-    /// Bumped when layers other than the active layer (or stack structure/visibility/opacity/blend/size) change.
+    last_change: VisualChange,
+    /// Generation of the layer stack, including committed pixel edits.
     pub layers_stack_revision: u64,
     /// Cached full-document composite (premultiplied RGBA), valid when `composite_cache_at_revision == document_visual_revision`.
     pub composite_cache_premul: Vec<u8>,
     pub composite_cache_at_revision: u64,
     /// Persistent brush falloff + subpixel mask cache across drag events and strokes.
     pub brush_stamp_cache: BrushStampCache,
+    /// Reused across fills, not retained per tab.
+    pub fill_scratch: FillScratch,
     /// While true, incremental dirty-rect compositing is used during brush/pixel/eraser strokes.
     pub brush_stroke_in_progress: bool,
     /// Distance from the latest stroke sample to the next brush dab, carried across drag events.
@@ -275,10 +297,12 @@ impl AppState {
             active_drag_tool: None,
             save_revision: 0,
             document_visual_revision: 0,
+            last_change: VisualChange::Full,
             layers_stack_revision: 0,
             composite_cache_premul: Vec::new(),
             composite_cache_at_revision: u64::MAX,
             brush_stamp_cache: BrushStampCache::new(),
+            fill_scratch: FillScratch::default(),
             brush_stroke_in_progress: false,
             stroke_next_dab_distance: 0.0,
             stroke_smooth_prev_doc: None,
@@ -317,9 +341,10 @@ impl AppState {
 
         if !any_visible_below {
             self.below_cache_has_content = false;
+            prepare_render_buffer(&mut self.below_cache_buf, 0);
         } else {
             let len = (w * h * 4) as usize;
-            self.below_cache_buf.resize(len, 0);
+            prepare_render_buffer(&mut self.below_cache_buf, len);
             composite_layers_prefix_into(&mut self.below_cache_buf, w, h, &self.doc.layers, active);
             self.below_cache_has_content = true;
         }
@@ -342,6 +367,7 @@ impl AppState {
 
     /// Invalidate composite cache (call after any change that affects flattened pixels).
     pub fn bump_document_revision(&mut self) {
+        self.last_change = VisualChange::Full;
         self.document_visual_revision = self.document_visual_revision.wrapping_add(1);
         self.bump_save_revision();
     }
@@ -349,29 +375,42 @@ impl AppState {
     /// Invalidate both composite cache AND the cached "layers below active" composite
     /// (call on layer stack edits, visibility/opacity/blend changes, undo/redo, resize, open/new).
     pub fn bump_stack_revision(&mut self) {
-        self.document_visual_revision = self.document_visual_revision.wrapping_add(1);
+        self.bump_document_revision();
         self.layers_stack_revision = self.layers_stack_revision.wrapping_add(1);
-        self.bump_save_revision();
+    }
+
+    pub fn bump_layer_properties(&mut self, layer: usize) {
+        self.bump_document_revision();
+        self.advance_layer_revision(layer);
+        self.last_change = VisualChange::LayerProperties;
+    }
+
+    fn advance_layer_revision(&mut self, layer: usize) {
+        // Never promote a stale prefix or one containing the edited layer.
+        let reuse_prefix = self.below_cache_revision == self.layers_stack_revision
+            && layer >= self.below_cache_active_layer;
+        self.layers_stack_revision = self.layers_stack_revision.wrapping_add(1);
+        if reuse_prefix {
+            self.below_cache_revision = self.layers_stack_revision;
+        }
+    }
+
+    pub fn change_since(&self, revision: u64) -> VisualChange {
+        if revision.wrapping_add(1) == self.document_visual_revision {
+            self.last_change
+        } else {
+            VisualChange::Full
+        }
     }
 
     pub fn add_stroke_dirty_rect(&mut self, rect: Option<(i32, i32, i32, i32)>) {
-        let Some((x, y, w, h)) = rect else {
+        let Some((_, _, w, h)) = rect else {
             return;
         };
         if w <= 0 || h <= 0 {
             return;
         }
-        let incoming = (x, y, w, h);
-        self.stroke_dirty_rect = Some(match self.stroke_dirty_rect {
-            None => incoming,
-            Some((ax, ay, aw, ah)) => {
-                let x0 = ax.min(x);
-                let y0 = ay.min(y);
-                let x1 = (ax + aw).max(x + w);
-                let y1 = (ay + ah).max(y + h);
-                (x0, y0, x1 - x0, y1 - y0)
-            }
-        });
+        self.stroke_dirty_rect = union_dirty(self.stroke_dirty_rect, rect);
     }
 
     pub fn take_stroke_dirty_rect(&mut self) -> Option<(i32, i32, i32, i32)> {
@@ -381,6 +420,7 @@ impl AppState {
     /// Drop GPU-adjacent composite caches on application shutdown so heap blocks are freed before exit.
     #[cfg(test)]
     pub fn release_drawing_caches(&mut self) {
+        self.fill_scratch = FillScratch::default();
         self.below_cache_buf.clear();
         self.below_cache_buf.shrink_to_fit();
         self.below_cache_has_content = false;
@@ -416,7 +456,7 @@ impl AppState {
         }
     }
 
-    /// Snapshot only untouched 64×64 tiles overlapping `rect` (O(newly-touched tiles), zero reallocation).
+    /// Snapshot only untouched 64×64 tiles overlapping `rect`.
     pub fn capture_undo_rect(&mut self, rect: Option<(i32, i32, i32, i32)>) {
         let Some(rect) = rect else {
             return;
@@ -424,44 +464,16 @@ impl AppState {
         let Some(snapshot) = self.undo_snapshot.as_mut() else {
             return;
         };
-        if snapshot.full_pixels.is_some() || snapshot.layer_index != self.doc.active_layer {
+        if snapshot.layer_index != self.doc.active_layer {
             return;
         }
         let Some(layer) = self.doc.layers.get(snapshot.layer_index) else {
             return;
         };
-        let Some((rx0, ry0, rw, rh)) = clip_rect_to_layer(layer.width, layer.height, rect) else {
-            return;
-        };
-        let tx0 = (rx0 / UNDO_TILE_SIZE) as u32;
-        let ty0 = (ry0 / UNDO_TILE_SIZE) as u32;
-        let tx1 = ((rx0 + rw - 1) / UNDO_TILE_SIZE) as u32;
-        let ty1 = ((ry0 + rh - 1) / UNDO_TILE_SIZE) as u32;
-        let lw = layer.width as i32;
-        let lh = layer.height as i32;
-
-        for ty in ty0..=ty1 {
-            let y = ty as i32 * UNDO_TILE_SIZE;
-            let th = (lh - y).min(UNDO_TILE_SIZE);
-            for tx in tx0..=tx1 {
-                snapshot.tiles.entry((tx, ty)).or_insert_with(|| {
-                    let x = tx as i32 * UNDO_TILE_SIZE;
-                    let tw = (lw - x).min(UNDO_TILE_SIZE);
-                    let pixels = copy_layer_rect(layer, (x, y, tw, th));
-                    UndoTile {
-                        x,
-                        y,
-                        w: tw,
-                        h: th,
-                        pixels,
-                    }
-                });
-            }
-        }
+        snapshot.capture_rect(layer, rect);
     }
 
-    /// Commit pending undo snapshot. When `bump_revision` is `false`, caller is responsible for keeping
-    /// the composite cache synchronized (used on brush stroke end after incremental dirty-rect updates).
+    /// When `bump_revision` is false, the caller owns visual cache synchronization.
     pub fn commit_stroke_undo_with_revision(&mut self, bump_revision: bool) -> bool {
         let Some(snapshot) = self.undo_snapshot.take() else {
             return false;
@@ -469,38 +481,43 @@ impl AppState {
         let Some(layer) = self.doc.layers.get(snapshot.layer_index) else {
             return false;
         };
-        if let Some(before) = snapshot.full_pixels {
-            if layer.pixels != before {
-                self.history.commit_change(snapshot.layer_index, before);
-            self.modified = true;
-            self.note_layer_pixel_commit(bump_revision);
-            return true;
-        }
-        return false;
-    }
-    let changed_tiles: Vec<UndoTile> = snapshot
-        .tiles
-        .into_values()
-        .filter(|t| layer_rect_differs(layer, (t.x, t.y, t.w, t.h), &t.pixels))
-        .collect();
-    if !changed_tiles.is_empty() {
-        self.history
-            .commit_tiles_change(snapshot.layer_index, changed_tiles);
+        let bounds = if let Some(before) = snapshot.full_pixels {
+            if layer.pixels == before {
+                return false;
+            }
+            self.history.commit_change(snapshot.layer_index, before);
+            (0, 0, layer.width as i32, layer.height as i32)
+        } else {
+            let changed_tiles: Vec<_> = snapshot
+                .tiles
+                .into_values()
+                .filter(|t| layer_rect_differs(layer, (t.x, t.y, t.w, t.h), &t.pixels))
+                .collect();
+            let bounds = changed_tiles.iter().fold(None, |acc, t| {
+                union_dirty(acc, Some((t.x, t.y, t.w, t.h)))
+            });
+            let Some(bounds) = bounds else {
+                return false;
+            };
+            self.history.commit_tiles_change(snapshot.layer_index, changed_tiles);
+            bounds
+        };
         self.modified = true;
-        self.note_layer_pixel_commit(bump_revision);
-        return true;
-    }
-        false
-    }
-
-    /// Record a successful layer-pixel commit: always bump `save_revision` and
-    /// `layers_stack_revision` so async saves and `below_cache` cannot go stale.
-    fn note_layer_pixel_commit(&mut self, bump_revision: bool) {
-        self.layers_stack_revision = self.layers_stack_revision.wrapping_add(1);
-        self.bump_save_revision();
+        self.advance_layer_revision(snapshot.layer_index);
         if bump_revision {
-            self.document_visual_revision = self.document_visual_revision.wrapping_add(1);
+            self.bump_document_revision();
+            self.last_change = VisualChange::Pixels {
+                layer: snapshot.layer_index,
+                bounds,
+            };
+            // Brushes already queue each sample. Only the tail still needs uploading.
+            if !self.brush_stroke_in_progress {
+                self.add_stroke_dirty_rect(Some(bounds));
+            }
+        } else {
+            self.bump_save_revision();
         }
+        true
     }
 
     pub fn commit_stroke_undo(&mut self) -> bool {
@@ -838,6 +855,7 @@ impl AppState {
     }
 
     fn clear_transient_interaction_and_caches(&mut self) {
+        self.last_change = VisualChange::Full;
         self.undo_snapshot = None;
         self.last_doc_pos = None;
         self.drag_start_doc = None;
@@ -1044,6 +1062,35 @@ impl AppState {
         let w = (max_x - min_x).max(1);
         let h = (max_y - min_y).max(1);
         (min_x, min_y, w, h)
+    }
+}
+
+impl PendingUndoSnapshot {
+    pub fn capture_rect(&mut self, layer: &crate::document::Layer, rect: DirtyRect) {
+        if self.full_pixels.is_some() {
+            return;
+        }
+        let Some((x, y, w, h)) = clip_rect_to_layer(layer.width, layer.height, rect) else {
+            return;
+        };
+        let size = UNDO_TILE_SIZE;
+        for ty in y / size..=(y + h - 1) / size {
+            for tx in x / size..=(x + w - 1) / size {
+                self.tiles.entry((tx as u32, ty as u32)).or_insert_with(|| {
+                    let x = tx * size;
+                    let y = ty * size;
+                    let w = (layer.width as i32 - x).min(size);
+                    let h = (layer.height as i32 - y).min(size);
+                    UndoTile {
+                        x,
+                        y,
+                        w,
+                        h,
+                        pixels: copy_layer_rect(layer, (x, y, w, h)),
+                    }
+                });
+            }
+        }
     }
 }
 

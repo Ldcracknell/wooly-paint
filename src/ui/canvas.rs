@@ -1,17 +1,17 @@
 //! GPU-backed canvas viewport: composite upload, overlays, and all 12 tools.
 
 use crate::assets_embed::IconAtlas;
-use crate::document::{composite_layers_from_below_region_into, composite_layers_into};
+use crate::document::{composite_layers_from_below_into, composite_layers_from_below_region_into};
 use crate::floating::{
     self, apply_floating_resize_corner, apply_floating_resize_edge, float_press_at,
     floating_image_to_doc_matrix, floating_quad_and_uvs, floating_rotate_handle_doc,
     floating_transform_center, rasterize_floating_to_premul_clipped, FloatPress, FLOAT_HANDLE_PX,
 };
 use crate::selection::{region_mask_outline_segments, Selection};
-use crate::state::{AppState, ColorSlot, FloatingDrag, FloatingSelection};
+use crate::state::{AppState, ColorSlot, FloatingDrag, FloatingSelection, VisualChange};
 use crate::tools::{
     clear_rect, clear_region_selection, copy_rect, copy_region_selection, draw_ellipse,
-    draw_line_capsule, draw_rect_outline, flood_fill, flood_select_mask, paste_rect,
+    draw_line_capsule, draw_rect_outline, flood_fill_with_scratch, flood_select_mask, paste_rect,
     sample_composite_premul, stamp_circle_cached, stamp_square, stroke_line_spaced_cached,
     stroke_line_square, stroke_quadratic_spaced_cached, ToolKind,
 };
@@ -52,6 +52,7 @@ pub struct CanvasViewState {
     pub pan_drag_origin_screen: Option<Pos2>,
     pub pan_drag_origin_pan: (f64, f64),
     uploaded_filter: TextureFilter,
+    checkerboard: Option<(bool, egui::TextureHandle)>,
 }
 
 impl Default for CanvasViewState {
@@ -76,6 +77,7 @@ impl CanvasViewState {
             pan_drag_origin_screen: None,
             pan_drag_origin_pan: (0.0, 0.0),
             uploaded_filter: TextureFilter::Linear,
+            checkerboard: None,
         }
     }
 
@@ -302,9 +304,7 @@ impl CanvasViewState {
             Self::zoom_to_fit(state, viewport);
         }
 
-        self.sync_gpu_textures(ui.ctx(), state);
-        self.paint_viewport(ui, state, theme, viewport);
-
+        let revision_before_input = state.document_visual_revision;
         let pointer = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
         let pointer_in = pointer.filter(|p| viewport.contains(*p));
         self.cursor_doc_pos = pointer_in.map(|p| screen_to_doc(state, viewport, p));
@@ -323,6 +323,10 @@ impl CanvasViewState {
         } else {
             self.reset_pan();
         }
+
+        // Include the current pointer sample (especially the release) in this frame.
+        self.sync_gpu_textures(ui.ctx(), state);
+        self.paint_viewport(ui, state, theme, viewport);
 
         let canvas_hovered = response.hovered();
         let panning = self.mmb_panning
@@ -348,7 +352,8 @@ impl CanvasViewState {
             }
         }
 
-        if state.brush_stroke_in_progress
+        if revision_before_input != state.document_visual_revision
+            || state.brush_stroke_in_progress
             || state.active_drag_tool.is_some()
             || self.mmb_panning
             || self.space_panning
@@ -373,7 +378,6 @@ impl CanvasViewState {
         let options = texture_options(filter);
         let expected = (w * h * 4) as usize;
         if state.composite_cache_premul.len() != expected {
-            state.composite_cache_premul.resize(expected, 0);
             state.composite_cache_at_revision = u64::MAX;
         }
 
@@ -382,65 +386,47 @@ impl CanvasViewState {
         let filter_changed = self.uploaded_filter != filter;
         let dims_or_tab = tab_changed || size_changed || self.canvas_texture.is_none();
 
-        let dirty = if state.brush_stroke_in_progress {
-            state.take_stroke_dirty_rect()
-        } else {
-            None
-        };
+        let dirty = state
+            .take_stroke_dirty_rect()
+            .and_then(|r| clip_rect_to_doc(w, h, r));
+        let revision = state.document_visual_revision;
+        // Live samples retain the revision until commit. A single pixel-only commit
+        // can also advance both caches, even when its last sample was already uploaded.
+        let can_patch = !dims_or_tab
+            && !filter_changed
+            && state.composite_cache_at_revision == self.uploaded_revision
+            && (self.uploaded_revision == revision
+                || matches!(
+                    state.change_since(self.uploaded_revision),
+                    VisualChange::Pixels { .. }
+                ));
 
-        let cache_ready = state.composite_cache_premul.len() == expected
-            && state.composite_cache_at_revision != u64::MAX;
-
-        if let Some(rect) = dirty {
-            if cache_ready && state.below_cache_valid() && !dims_or_tab && !filter_changed {
-                state.ensure_stroke_composite_below();
-                let below = if state.below_cache_has_content {
-                    Some(state.below_cache_buf.as_slice())
-                } else {
-                    None
-                };
+        if can_patch {
+            if let Some(rect @ (x, y, rw, rh)) = dirty {
+                // One-shot edits needn't build a full prefix just to patch a small area.
+                let cached = state.below_cache_valid();
+                let active = if cached { state.doc.active_layer } else { 0 };
+                let below = (cached && state.below_cache_has_content)
+                    .then_some(state.below_cache_buf.as_slice());
                 composite_layers_from_below_region_into(
                     &mut state.composite_cache_premul,
                     w,
                     h,
                     &state.doc.layers,
-                    state.doc.active_layer,
+                    active,
                     below,
                     rect,
                 );
-                if let Some((rx, ry, rw, rh)) = clip_rect_to_doc(w, h, rect) {
-                    let sub = extract_premul_rect(&state.composite_cache_premul, w, rx, ry, rw, rh);
-                    let sub_img = ColorImage::from_rgba_premultiplied(
-                        [rw as usize, rh as usize],
-                        &sub,
-                    );
-                    if let Some(tex) = self.canvas_texture.as_mut() {
-                        tex.set_partial([rx as usize, ry as usize], sub_img, options);
-                    }
-                    self.uploaded_filter = filter;
-                    return;
+                let patch = extract_premul_rect(&state.composite_cache_premul, w, x, y, rw, rh);
+                if let Some(tex) = self.canvas_texture.as_mut() {
+                    tex.set_partial([x as usize, y as usize], patch, options);
                 }
-            } else {
-                // Put the dirty rect back so a later full upload still sees a consistent cache.
-                state.add_stroke_dirty_rect(Some(rect));
             }
-        }
-
-        let needs_full = dims_or_tab
-            || filter_changed
-            || self.uploaded_revision != state.document_visual_revision
-            || state.composite_cache_at_revision != state.document_visual_revision
-            || dirty.is_some();
-
-        if needs_full {
-            composite_layers_into(
-                &mut state.composite_cache_premul,
-                w,
-                h,
-                &state.doc.layers,
-            );
-            state.composite_cache_at_revision = state.document_visual_revision;
-            let _ = state.take_stroke_dirty_rect();
+        } else {
+            if dirty.is_some() {
+                state.composite_cache_at_revision = u64::MAX;
+            }
+            ensure_composite_cache(state);
             let image = ColorImage::from_rgba_premultiplied(
                 [w as usize, h as usize],
                 &state.composite_cache_premul,
@@ -454,12 +440,13 @@ impl CanvasViewState {
                         Some(ctx.load_texture("wooly_canvas", image, options));
                 }
             }
-            self.uploaded_revision = state.document_visual_revision;
             self.uploaded_doc_wh = (w, h);
             self.uploaded_tab_id = state.active_tab_id;
             self.uploaded_filter = filter;
         }
 
+        self.uploaded_revision = revision;
+        state.composite_cache_at_revision = revision;
         self.sync_floating_texture(ctx, state, filter);
     }
 
@@ -499,7 +486,7 @@ impl CanvasViewState {
     }
 
     fn paint_viewport(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         state: &AppState,
         theme: &ThemeColors,
@@ -509,7 +496,22 @@ impl CanvasViewState {
         painter.rect_filled(viewport, 0.0, theme.canvas_well);
 
         let doc_rect = snap_screen_rect(doc_screen_rect(state, viewport));
-        paint_checkerboard(&painter, doc_rect.intersect(viewport), theme);
+        let visible = doc_rect.intersect(viewport);
+        if visible.is_positive() {
+            let (dark, texture) = self.checkerboard.get_or_insert_with(|| {
+                (theme.dark, ui.ctx().load_texture(
+                    "canvas_checkerboard",
+                    checkerboard_tile(theme.dark),
+                    TextureOptions::NEAREST_REPEAT,
+                ))
+            });
+            if *dark != theme.dark {
+                texture.set(checkerboard_tile(theme.dark), TextureOptions::NEAREST_REPEAT);
+                *dark = theme.dark;
+            }
+            let uv = Rect::from_min_size(Pos2::ZERO, visible.size() / (2.0 * CHECKER_PX));
+            painter.image(texture.id(), visible, uv, Color32::WHITE);
+        }
 
         if let Some(tex) = self.canvas_texture.as_ref() {
             painter.image(
@@ -791,46 +793,26 @@ fn clip_rect_to_doc(w: u32, h: u32, rect: (i32, i32, i32, i32)) -> Option<(i32, 
     }
 }
 
-fn extract_premul_rect(buf: &[u8], doc_w: u32, x: i32, y: i32, rw: i32, rh: i32) -> Vec<u8> {
-    let mut out = vec![0u8; (rw * rh * 4) as usize];
+fn extract_premul_rect(buf: &[u8], doc_w: u32, x: i32, y: i32, rw: i32, rh: i32) -> ColorImage {
+    let mut pixels = Vec::with_capacity(rw as usize * rh as usize);
     let stride = doc_w as usize * 4;
     let row_bytes = (rw * 4) as usize;
     for row in 0..rh {
         let src = (y + row) as usize * stride + x as usize * 4;
-        let dst = row as usize * row_bytes;
-        if src + row_bytes <= buf.len() {
-            out[dst..dst + row_bytes].copy_from_slice(&buf[src..src + row_bytes]);
-        }
+        pixels.extend(buf[src..src + row_bytes].chunks_exact(4).map(|p| {
+            Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3])
+        }));
     }
-    out
+    ColorImage::new([rw as usize, rh as usize], pixels)
 }
 
-fn paint_checkerboard(painter: &egui::Painter, rect: Rect, theme: &ThemeColors) {
-    if !rect.is_positive() {
-        return;
-    }
-    let (c0, c1) = if theme.dark {
+fn checkerboard_tile(dark: bool) -> ColorImage {
+    let (c0, c1) = if dark {
         (Color32::from_gray(0x2c), Color32::from_gray(0x3a))
     } else {
         (Color32::from_gray(0xc8), Color32::from_gray(0xf4))
     };
-    painter.rect_filled(rect, 0.0, c0);
-    let x0 = rect.min.x;
-    let y0 = rect.min.y;
-    let cols = (rect.width() / CHECKER_PX).ceil() as i32 + 1;
-    let rows = (rect.height() / CHECKER_PX).ceil() as i32 + 1;
-    for row in 0..rows {
-        for col in 0..cols {
-            if (row + col) & 1 == 0 {
-                continue;
-            }
-            let min = Pos2::new(x0 + col as f32 * CHECKER_PX, y0 + row as f32 * CHECKER_PX);
-            let tile = Rect::from_min_size(min, Vec2::splat(CHECKER_PX)).intersect(rect);
-            if tile.is_positive() {
-                painter.rect_filled(tile, 0.0, c1);
-            }
-        }
-    }
+    ColorImage::new([2, 2], vec![c0, c1, c1, c0])
 }
 
 fn paint_floating_mesh(
@@ -980,7 +962,7 @@ fn paint_selection_marquee(
             outline_segments, ..
         } => {
             let vis = viewport.expand(4.0);
-            for &(x0, y0, x1, y1) in outline_segments {
+            for &(x0, y0, x1, y1) in outline_segments.iter() {
                 let a = doc_to_screen(state, viewport, x0 as f64, y0 as f64);
                 let b = doc_to_screen(state, viewport, x1 as f64, y1 as f64);
                 let seg = Rect::from_two_pos(a, b).expand(2.0);
@@ -1113,32 +1095,7 @@ fn finish_brush_stroke(state: &mut AppState) {
     if !state.brush_stroke_in_progress {
         return;
     }
-    if let Some(rect) = state.stroke_dirty_rect {
-        let w = state.doc.width;
-        let h = state.doc.height;
-        let expected = (w * h * 4) as usize;
-        if state.composite_cache_premul.len() == expected {
-            state.ensure_stroke_composite_below();
-            if state.below_cache_valid() {
-                let below = if state.below_cache_has_content {
-                    Some(state.below_cache_buf.as_slice())
-                } else {
-                    None
-                };
-                composite_layers_from_below_region_into(
-                    &mut state.composite_cache_premul,
-                    w,
-                    h,
-                    &state.doc.layers,
-                    state.doc.active_layer,
-                    below,
-                    rect,
-                );
-                state.composite_cache_at_revision = state.document_visual_revision;
-            }
-        }
-    }
-    let _ = state.take_stroke_dirty_rect();
+    // Leave the final sample queued for sync_gpu_textures, just like a drag sample.
     state.commit_stroke_undo();
     state.brush_stroke_in_progress = false;
     state.stroke_next_dab_distance = 0.0;
@@ -1184,13 +1141,13 @@ fn conservative_bounds(points: &[(f64, f64)], pad: f64) -> Option<(i32, i32, i32
 fn stamp_brush_point(state: &mut AppState, tool: ToolKind, x: f64, y: f64) -> Option<(i32, i32, i32, i32)> {
     let color = paint_color_for_tool(state, tool);
     let eraser = tool == ToolKind::Eraser;
-    let clip = state.stroke_paint_clip.clone();
     let size = state.brush_size;
     let hardness = state.brush_hardness;
     let radius = brush_radius(state);
     let pad = if tool == ToolKind::Pixel { size } else { radius + 2.0 };
     state.capture_undo_rect(conservative_bounds(&[(x, y)], pad));
     let dirty = {
+        let clip = &state.stroke_paint_clip;
         let layer = state.doc.active_layer_mut()?;
         match tool {
             ToolKind::Pixel => stamp_square(layer, x, y, size, color, false, clip.as_ref()),
@@ -1233,13 +1190,13 @@ fn stroke_brush_line(
     y1: f64,
 ) {
     let color = paint_color_for_tool(state, tool);
-    let clip = state.stroke_paint_clip.clone();
     let size = state.brush_size;
     let hardness = state.brush_hardness;
     let radius = brush_radius(state);
     let pad = if tool == ToolKind::Pixel { size } else { radius + 2.0 };
     state.capture_undo_rect(conservative_bounds(&[(x0, y0), (x1, y1)], pad));
     let dirty = {
+        let clip = &state.stroke_paint_clip;
         let layer = match state.doc.active_layer_mut() {
             Some(l) => l,
             None => return,
@@ -1432,7 +1389,6 @@ fn drag_brush(state: &mut AppState, tool: ToolKind, doc: (f64, f64)) {
         return;
     }
     let color = paint_color_for_tool(state, tool);
-    let clip = state.stroke_paint_clip.clone();
     let hardness = state.brush_hardness;
     let radius = brush_radius(state);
     let eraser = tool == ToolKind::Eraser;
@@ -1455,7 +1411,7 @@ fn drag_brush(state: &mut AppState, tool: ToolKind, doc: (f64, f64)) {
                 hardness,
                 color,
                 eraser,
-                clip.as_ref(),
+                state.stroke_paint_clip.as_ref(),
                 &mut state.stroke_next_dab_distance,
                 &mut state.brush_stamp_cache,
             )
@@ -1492,7 +1448,7 @@ fn drag_brush(state: &mut AppState, tool: ToolKind, doc: (f64, f64)) {
             hardness,
             color,
             eraser,
-            clip.as_ref(),
+            state.stroke_paint_clip.as_ref(),
             &mut state.stroke_next_dab_distance,
             &mut state.brush_stamp_cache,
         )
@@ -1540,12 +1496,16 @@ fn ensure_composite_cache(state: &mut AppState) {
     if state.composite_cache_premul.len() != expected
         || state.composite_cache_at_revision != state.document_visual_revision
     {
-        state.composite_cache_premul.resize(expected, 0);
-        composite_layers_into(
+        crate::state::prepare_render_buffer(&mut state.composite_cache_premul, expected);
+        // Keep the prefix from this full render for the first brush press.
+        state.ensure_stroke_composite_below();
+        composite_layers_from_below_into(
             &mut state.composite_cache_premul,
             w,
             h,
             &state.doc.layers,
+            state.doc.active_layer,
+            state.below_cache_has_content.then_some(state.below_cache_buf.as_slice()),
         );
         state.composite_cache_at_revision = state.document_visual_revision;
     }
@@ -1568,48 +1528,23 @@ fn apply_fill(state: &mut AppState, doc: (f64, f64), outcome: &mut CanvasOutcome
     let color = state.active_paint_color();
     let premul = straight_rgba_to_premul(color);
     let tol = state.fill_tolerance;
-    let clip = state.selection.clone();
 
-    // Validate first; snapshot only after we know the click can fill.
     state.begin_stroke_undo();
-    // Capture the clip bbox (or full canvas) so undo stays sparse without a pre-fill full clone.
-    if let Some(sel) = clip.as_ref() {
-        match sel {
-            Selection::Rect(sx, sy, sw, sh) => {
-                state.capture_undo_rect(Some((*sx, *sy, *sw, *sh)));
-            }
-            Selection::Region { tight_bbox, width, height, mask, .. } => {
-                let bbox = tight_bbox.or_else(|| crate::tools::region_tight_bbox(mask, *width, *height));
-                if let Some(b) = bbox {
-                    state.capture_undo_rect(Some(b));
-                } else {
-                    state.capture_undo_rect(Some((0, 0, state.doc.width as i32, state.doc.height as i32)));
-                }
-            }
-        }
-    } else {
-        state.capture_undo_rect(Some((
-            0,
-            0,
-            state.doc.width as i32,
-            state.doc.height as i32,
-        )));
-    }
-
-    let dirty = {
-        let Some(layer) = state.doc.active_layer_mut() else {
-            state.undo_snapshot = None;
-            return;
-        };
-        flood_fill(layer, x, y, premul, tol, clip.as_ref())
+    let (Some(layer), Some(snapshot)) = (state.doc.active_layer_mut(), state.undo_snapshot.as_mut())
+    else {
+        return;
     };
-    if dirty.is_some() {
-        if state.commit_stroke_undo() {
-            state.add_stroke_dirty_rect(dirty);
-            push_recent_color(state, color, outcome);
-        }
-    } else {
-        state.undo_snapshot = None;
+    flood_fill_with_scratch(
+        layer,
+        (x, y),
+        premul,
+        tol,
+        state.selection.as_ref(),
+        &mut state.fill_scratch,
+        |layer, span| snapshot.capture_rect(layer, span),
+    );
+    if state.commit_stroke_undo() {
+        push_recent_color(state, color, outcome);
     }
 }
 
@@ -1632,9 +1567,9 @@ fn apply_magic_select(state: &mut AppState, doc: (f64, f64)) {
     state.selection = Some(Selection::Region {
         width: state.doc.width,
         height: state.doc.height,
-        mask,
+        mask: mask.into(),
         tight_bbox: bbox,
-        outline_segments: outline,
+        outline_segments: outline.into(),
         seed_color,
     });
 }
@@ -1687,10 +1622,10 @@ fn commit_shape(
     let radius = brush_radius(state);
     let hardness = state.brush_hardness;
     let filled = state.shape_filled;
-    let clip = state.selection.clone();
     state.begin_stroke_undo();
     state.capture_undo_rect(conservative_bounds(&[(x0, y0), (x1, y1)], radius + 2.0));
     let dirty = {
+        let clip = &state.selection;
         let Some(layer) = state.doc.active_layer_mut() else {
             state.undo_snapshot = None;
             return;
@@ -1978,6 +1913,112 @@ mod tests {
         assert_eq!(view.uploaded_revision, u64::MAX);
         assert_eq!(view.uploaded_doc_wh, (0, 0));
         let _ = CanvasViewState::default();
+    }
+
+    #[test]
+    fn stroke_release_uploads_only_the_tail_and_retains_the_prefix() {
+        let ctx = egui::Context::default();
+        let mut view = CanvasViewState::new();
+        let mut state = AppState::new();
+        state.doc = Document::new(320, 160);
+        state.doc.add_layer();
+        state.doc.add_layer();
+        state.doc.layers[2].pixels.fill(80);
+        state.doc.active_layer = 1;
+        view.sync_gpu_textures(&ctx, &mut state);
+        assert!(state.below_cache_valid());
+        assert_eq!(state.composite_cache_premul, state.doc.composite());
+        let id = view.canvas_texture.as_ref().unwrap().id();
+        let mut outcome = CanvasOutcome::default();
+        dispatch_press(&mut state, ToolKind::Brush, (20., 40.), false, &mut outcome);
+        view.sync_gpu_textures(&ctx, &mut state);
+        dispatch_drag(&mut state, ToolKind::Brush, (140., 40.), false, &mut outcome);
+        view.sync_gpu_textures(&ctx, &mut state);
+        ctx.tex_manager().write().take_delta().clear();
+
+        dispatch_release(&mut state, ToolKind::Brush, (150., 40.), false, &mut outcome);
+        let (x, y, w, h) = state.stroke_dirty_rect.unwrap();
+        assert!(x > 20 && w < 100 && h < 32);
+        view.sync_gpu_textures(&ctx, &mut state);
+        let mut delta = ctx.tex_manager().write().take_delta();
+        let changes = &delta.set[&id];
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].pos, Some([x as usize, y as usize]));
+        assert_eq!(changes[0].image.resolution(), [w as usize, h as usize]);
+        delta.clear();
+        assert_eq!(state.composite_cache_premul, state.doc.composite());
+        assert!(state.below_cache_valid());
+        assert_eq!(state.save_revision, 1);
+        assert_eq!(view.uploaded_revision, state.document_visual_revision);
+        view.sync_gpu_textures(&ctx, &mut state);
+        assert!(ctx.tex_manager().write().take_delta().is_empty());
+    }
+
+    #[test]
+    fn missed_stack_change_forces_full_refresh_even_with_pending_pixels() {
+        let ctx = egui::Context::default();
+        let mut view = CanvasViewState::new();
+        let mut state = AppState::new();
+        state.doc = Document::new(160, 100);
+        view.sync_gpu_textures(&ctx, &mut state);
+        let id = view.canvas_texture.as_ref().unwrap().id();
+        ctx.tex_manager().write().take_delta().clear();
+        state.doc.layers[0].opacity = 0.5;
+        state.bump_layer_properties(0);
+        state.selection = Some(Selection::Rect(1, 1, 4, 4));
+        assert!(CanvasViewState::delete_selection_or_floating(&mut state));
+        view.sync_gpu_textures(&ctx, &mut state);
+        let mut delta = ctx.tex_manager().write().take_delta();
+        assert_eq!(delta.set[&id][0].pos, None);
+        delta.clear();
+        assert_eq!(state.composite_cache_premul, state.doc.composite());
+        assert!(state.stroke_dirty_rect.is_none());
+    }
+
+    #[test]
+    fn sparse_fill_undo_includes_fringe_across_tile_boundary() {
+        let mut state = AppState::new();
+        state.doc = Document::new(512, 512);
+        let layer = &mut state.doc.layers[0];
+        // An enclosed transparent seed, with the second AA ring in a different tile.
+        let seed = layer.idx(62, 12);
+        layer.pixels[seed..seed + 12].copy_from_slice(&[
+            0, 0, 0, 0, 80, 0, 0, 100, 180, 0, 0, 210,
+        ]);
+        state.fg = [20, 80, 200, 255];
+        let original = layer.pixels.clone();
+        let mut outcome = CanvasOutcome::default();
+        apply_fill(&mut state, (62., 12.), &mut outcome);
+        let filled = state.doc.layers[0].pixels.clone();
+        assert_ne!(filled[seed + 11], original[seed + 11]);
+        assert!(state.history.retained_bytes() < 3 * 64 * 64 * 4);
+        assert_eq!(state.stroke_dirty_rect, Some((0, 0, 128, 64)));
+        assert!(state.undo());
+        assert_eq!(state.doc.layers[0].pixels, original);
+        assert!(state.redo());
+        assert_eq!(state.doc.layers[0].pixels, filled);
+
+        let revision = state.save_revision;
+        let snapshot = state.doc.layers[0].pixels.clone();
+        apply_fill(&mut state, (62., 12.), &mut outcome);
+        assert_eq!(state.save_revision, revision);
+        assert!(state.undo_snapshot.is_none());
+        assert_eq!(state.doc.layers[0].pixels.as_ptr(), snapshot.as_ptr());
+    }
+
+    #[test]
+    fn brush_clip_shares_magic_selection_and_survives_deselect() {
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        apply_magic_select(&mut state, (8., 8.));
+        begin_paint_stroke(&mut state, &mut CanvasOutcome::default());
+        let Some(Selection::Region { mask, outline_segments, .. }) = state.selection.as_ref() else {
+            panic!("expected magic selection");
+        };
+        assert_eq!(std::sync::Arc::strong_count(mask), 2);
+        assert_eq!(std::sync::Arc::strong_count(outline_segments), 2);
+        state.selection = None;
+        assert!(state.stroke_paint_clip.as_ref().unwrap().contains_point(8., 8.));
     }
 
     #[test]

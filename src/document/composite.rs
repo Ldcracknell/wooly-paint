@@ -18,23 +18,7 @@ pub fn composite_layers(width: u32, height: u32, layers: &[Layer]) -> Vec<u8> {
 
 /// Composite into `out` (length must be `width * height * 4`). Reuses allocation.
 pub fn composite_layers_into(out: &mut [u8], width: u32, height: u32, layers: &[Layer]) {
-    let len = (width * height * 4) as usize;
-    assert_eq!(out.len(), len);
-    out.fill(0);
-
-    for layer in layers {
-        if !layer.visible || layer.opacity <= 0.0 {
-            continue;
-        }
-        debug_assert_eq!(layer.width, width);
-        debug_assert_eq!(layer.height, height);
-        blend_layer_premul(
-            out,
-            &layer.pixels,
-            layer.opacity.clamp(0.0, 1.0),
-            layer.blend,
-        );
-    }
+    composite_layers_from_below_into(out, width, height, layers, 0, None);
 }
 
 /// Composite only layers with indices `0..prefix_len` (i.e. strictly below `active_layer` when
@@ -46,28 +30,12 @@ pub fn composite_layers_prefix_into(
     layers: &[Layer],
     prefix_len: usize,
 ) {
-    let len = (width * height * 4) as usize;
-    assert_eq!(out.len(), len);
-    out.fill(0);
     let end = prefix_len.min(layers.len());
-    for layer in layers.iter().take(end) {
-        if !layer.visible || layer.opacity <= 0.0 {
-            continue;
-        }
-        debug_assert_eq!(layer.width, width);
-        debug_assert_eq!(layer.height, height);
-        blend_layer_premul(
-            out,
-            &layer.pixels,
-            layer.opacity.clamp(0.0, 1.0),
-            layer.blend,
-        );
-    }
+    composite_layers_into(out, width, height, &layers[..end]);
 }
 
 /// `below` must equal `composite_layers_prefix(..., active)` (or `None` when no visible layers exist
 /// below `active`). Copies/zeros it into `out`, then blends `layers[active]` and every layer above.
-#[cfg(test)]
 pub fn composite_layers_from_below_into(
     out: &mut [u8],
     width: u32,
@@ -483,43 +451,46 @@ pub fn premul_to_straight_rgba(premul: &[u8]) -> Vec<u8> {
 /// Write straight RGBA into `dst` (same length as `premul`). Reuses `dst` allocation.
 pub fn premul_to_straight_rgba_into(dst: &mut [u8], premul: &[u8]) {
     assert_eq!(dst.len(), premul.len());
-    for (d, s) in dst.chunks_exact_mut(4).zip(premul.chunks_exact(4)) {
-        let a = s[3];
-        if a == 0 {
-            d[0] = 0;
-            d[1] = 0;
-            d[2] = 0;
-            d[3] = 0;
-        } else if a == 255 {
-            d.copy_from_slice(s);
-        } else {
-            let a32 = a as u32;
-            let half = a32 / 2;
-            d[0] = ((s[0] as u32 * 255 + half) / a32).min(255) as u8;
-            d[1] = ((s[1] as u32 * 255 + half) / a32).min(255) as u8;
-            d[2] = ((s[2] as u32 * 255 + half) / a32).min(255) as u8;
-            d[3] = a;
+    let (dst, _) = dst.as_chunks_mut::<4>();
+    for (d, s) in dst.iter_mut().zip(premul.as_chunks::<4>().0) {
+        *d = *s;
+        unpremultiply_pixel(d);
+    }
+}
+
+fn unpremultiply_pixel(px: &mut [u8; 4]) {
+    let a = px[3] as u32;
+    if a == 0 {
+        px.fill(0);
+    } else if a != 255 {
+        for c in &mut px[..3] {
+            *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
         }
+    }
+}
+
+pub fn unpremultiply_in_place(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        unpremultiply_pixel(px);
     }
 }
 
 /// Convert straight RGBA → premultiplied (for loading PNG into a layer).
 pub fn straight_to_premul(straight: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; straight.len()];
-    for (d, s) in out.chunks_exact_mut(4).zip(straight.chunks_exact(4)) {
-        let a = s[3] as u32;
-        if a == 255 {
-            d.copy_from_slice(s);
-        } else if a == 0 {
-            d.fill(0);
-        } else {
-            d[0] = div255(s[0] as u32 * a) as u8;
-            d[1] = div255(s[1] as u32 * a) as u8;
-            d[2] = div255(s[2] as u32 * a) as u8;
-            d[3] = s[3];
+    let mut out = straight.to_vec();
+    premultiply_in_place(&mut out);
+    out
+}
+
+pub fn premultiply_in_place(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        if a != 255 {
+            for c in &mut px[..3] {
+                *c = div255(*c as u32 * a) as u8;
+            }
         }
     }
-    out
 }
 
 #[cfg(test)]

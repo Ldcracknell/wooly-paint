@@ -213,7 +213,6 @@ impl WoolyApp {
                         LayersAction::None => {}
                         LayersAction::CommitFloatingFirst => {
                             canvas::CanvasViewState::commit_floating(&mut self.state);
-                            self.canvas.invalidate_textures();
                         }
                         LayersAction::RequestDeleteLayer {
                             tab_id,
@@ -785,13 +784,11 @@ impl WoolyApp {
         if consume(egui::Key::Enter, egui::Modifiers::NONE) {
             if self.state.floating.is_some() {
                 canvas::CanvasViewState::commit_floating(&mut self.state);
-                self.canvas.invalidate_textures();
             }
         }
         if consume(egui::Key::Escape, egui::Modifiers::NONE) {
             if self.state.floating.is_some() {
                 canvas::CanvasViewState::commit_floating(&mut self.state);
-                self.canvas.invalidate_textures();
             } else {
                 canvas::CanvasViewState::deselect(&mut self.state);
             }
@@ -920,9 +917,7 @@ impl WoolyApp {
             TopBarAction::SelectAll => canvas::CanvasViewState::select_all(&mut self.state),
             TopBarAction::Deselect => canvas::CanvasViewState::deselect(&mut self.state),
             TopBarAction::Delete => {
-                if canvas::CanvasViewState::delete_selection_or_floating(&mut self.state) {
-                    self.canvas.invalidate_textures();
-                }
+                canvas::CanvasViewState::delete_selection_or_floating(&mut self.state);
             }
             TopBarAction::ResizeCanvas => self.open_resize_dialog(),
             TopBarAction::FlipHorizontal => self.transform_canvas(|doc| doc.flip_x()),
@@ -1076,16 +1071,14 @@ impl WoolyApp {
 
     fn copy(&mut self) {
         if let Some((w, h, data)) = self.copy_source_premul() {
-            copy_premul_to_clipboard(w, h, &data, &mut self.state.clipboard);
+            copy_premul_to_clipboard(w, h, data, &mut self.state.clipboard);
             self.show_toast("Copied");
         }
     }
 
     fn cut(&mut self) {
         self.copy();
-        if canvas::CanvasViewState::delete_selection_or_floating(&mut self.state) {
-            self.canvas.invalidate_textures();
-        }
+        canvas::CanvasViewState::delete_selection_or_floating(&mut self.state);
     }
 
     fn copy_source_premul(&self) -> Option<(i32, i32, Vec<u8>)> {

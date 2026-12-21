@@ -3,17 +3,17 @@ mod history;
 pub mod layer;
 
 pub use composite::{
-    blend_layer_premul, composite_layers, composite_layers_from_below_region_into,
-    composite_layers_into, composite_layers_prefix_into, premul_to_straight_rgba,
-    straight_to_premul,
+    blend_layer_premul, composite_layers, composite_layers_from_below_into,
+    composite_layers_from_below_region_into, composite_layers_prefix_into,
+    premul_to_straight_rgba, straight_to_premul,
 };
 pub use history::{History, UndoTile, UNDO_TILE_SIZE};
 pub use layer::{BlendMode, Layer};
 
 use anyhow::{bail, Context, Result};
-use image::{ImageBuffer, ImageFormat, RgbImage, RgbaImage};
+use image::{ImageBuffer, ImageEncoder, ImageFormat, RgbImage, RgbaImage};
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -58,11 +58,11 @@ impl Document {
     pub fn load_raster_image(path: &Path) -> Result<Self> {
         let img = image::open(path)
             .with_context(|| format!("open {}", path.display()))?
-            .to_rgba8();
+            .into_rgba8();
         let (width, height) = img.dimensions();
-        let premul = straight_to_premul(img.as_raw());
-        let mut layer = Layer::new(width, height, "Background");
-        layer.pixels = premul;
+        let mut premul = img.into_raw();
+        composite::premultiply_in_place(&mut premul);
+        let layer = Layer::from_premul(width, height, "Background", premul);
         Ok(Self {
             width,
             height,
@@ -75,30 +75,28 @@ impl Document {
     /// Save flattened composite to PNG, JPEG (flattened onto white RGB), WebP, BMP, or GIF.
     pub fn save_raster_image(&self, path: &Path) -> Result<()> {
         let format = raster_format_from_path(path)?;
-        let comp = self.composite();
+        let mut comp = self.composite();
         atomic_write_with(path, |tmp| {
             let file = File::create(tmp).with_context(|| format!("create {}", tmp.display()))?;
             let mut writer = std::io::BufWriter::new(file);
             if format == ImageFormat::Jpeg {
                 // JPEG has no alpha channel; composite premultiplied RGBA over opaque white.
-                let rgb_len = (self.width as usize)
-                    .checked_mul(self.height as usize)
-                    .and_then(|n| n.checked_mul(3))
-                    .context("JPEG buffer size overflow")?;
-                let mut rgb = Vec::with_capacity(rgb_len);
-                for px in comp.chunks_exact(4) {
-                    let inv_a = 255u32 - px[3] as u32;
-                    rgb.push((px[0] as u32 + inv_a).min(255) as u8);
-                    rgb.push((px[1] as u32 + inv_a).min(255) as u8);
-                    rgb.push((px[2] as u32 + inv_a).min(255) as u8);
+                // Pack forwards: the RGB destination never overtakes the RGBA source.
+                let count = comp.len() / 4;
+                for i in 0..count {
+                    let white = 255 - comp[4 * i + 3];
+                    for c in 0..3 {
+                        comp[3 * i + c] = comp[4 * i + c].saturating_add(white);
+                    }
                 }
-                let buf: RgbImage = ImageBuffer::from_raw(self.width, self.height, rgb)
+                comp.truncate(count * 3);
+                let buf: RgbImage = ImageBuffer::from_raw(self.width, self.height, comp)
                     .context("buffer size mismatch")?;
                 buf.write_to(&mut writer, ImageFormat::Jpeg)
                     .with_context(|| format!("encode JPEG {}", path.display()))?;
             } else {
-                let straight = premul_to_straight_rgba(&comp);
-                let buf: RgbaImage = ImageBuffer::from_raw(self.width, self.height, straight)
+                composite::unpremultiply_in_place(&mut comp);
+                let buf: RgbaImage = ImageBuffer::from_raw(self.width, self.height, comp)
                     .context("buffer size mismatch")?;
                 buf.write_to(&mut writer, format).with_context(|| {
                     format!("encode {} {}", format_label(format), path.display())
@@ -135,20 +133,21 @@ impl Document {
         let entries = parse_layer_entries(&stack_xml);
 
         let mut layers = Vec::new();
+        let mut png_data = Vec::new();
         for entry in entries.iter().rev() {
-            let mut png_data = Vec::new();
+            png_data.clear();
             zip.by_name(&entry.src)
                 .with_context(|| format!("missing {}", entry.src))?
                 .read_to_end(&mut png_data)?;
             let img = image::load_from_memory(&png_data)
                 .context("decode layer png")?
-                .to_rgba8();
+                .into_rgba8();
             let (lw, lh) = img.dimensions();
-            let premul = straight_to_premul(img.as_raw());
+            let mut premul = img.into_raw();
+            composite::premultiply_in_place(&mut premul);
 
             if lw == width && lh == height && entry.x == 0 && entry.y == 0 {
-                let mut layer = Layer::new(width, height, &entry.name);
-                layer.pixels = premul;
+                let mut layer = Layer::from_premul(width, height, &entry.name, premul);
                 layer.opacity = entry.opacity;
                 layer.visible = entry.visible;
                 layer.blend = entry.blend;
@@ -158,6 +157,7 @@ impl Document {
                 layer.opacity = entry.opacity;
                 layer.visible = entry.visible;
                 layer.blend = entry.blend;
+                let pixels = &mut layer.pixels[..];
                 for y in 0..lh {
                     let dst_y = entry.y as i64 + y as i64;
                     if dst_y < 0 || dst_y >= height as i64 {
@@ -170,7 +170,7 @@ impl Document {
                         }
                         let si = ((y * lw + x) * 4) as usize;
                         let di = ((dst_y as u32 * width + dst_x as u32) * 4) as usize;
-                        layer.pixels[di..di + 4].copy_from_slice(&premul[si..si + 4]);
+                        pixels[di..di + 4].copy_from_slice(&premul[si..si + 4]);
                     }
                 }
                 layers.push(layer);
@@ -247,7 +247,7 @@ impl Document {
                 new_pixels[new_start..new_start + len]
                     .copy_from_slice(&layer.pixels[old_start..old_start + len]);
             }
-            layer.pixels = new_pixels;
+            layer.pixels = new_pixels.into();
             layer.width = new_w;
             layer.height = new_h;
         }
@@ -260,13 +260,14 @@ impl Document {
         let w = self.width as usize;
         let h = self.height as usize;
         for layer in &mut self.layers {
+            let pixels = &mut layer.pixels[..];
             for y in 0..h {
                 let row = y * w * 4;
                 for x in 0..w / 2 {
                     let i = row + x * 4;
                     let j = row + (w - 1 - x) * 4;
                     for k in 0..4 {
-                        layer.pixels.swap(i + k, j + k);
+                        pixels.swap(i + k, j + k);
                     }
                 }
             }
@@ -278,14 +279,13 @@ impl Document {
         let w = self.width as usize;
         let h = self.height as usize;
         let row_stride = w * 4;
-        let mut tmp = vec![0u8; row_stride];
         for layer in &mut self.layers {
+            let pixels = &mut layer.pixels[..];
             for y in 0..h / 2 {
                 let r1 = y * row_stride;
                 let r2 = (h - 1 - y) * row_stride;
-                tmp.copy_from_slice(&layer.pixels[r1..r1 + row_stride]);
-                layer.pixels.copy_within(r2..r2 + row_stride, r1);
-                layer.pixels[r2..r2 + row_stride].copy_from_slice(&tmp);
+                let (top, bottom) = pixels.split_at_mut(r2);
+                top[r1..r1 + row_stride].swap_with_slice(&mut bottom[..row_stride]);
             }
         }
     }
@@ -297,7 +297,7 @@ impl Document {
         let new_w = h as u32;
         let new_h = w as u32;
         for layer in &mut self.layers {
-            let old = std::mem::take(&mut layer.pixels);
+            let old = &layer.pixels;
             let mut out = vec![0u8; w * h * 4];
             for y_old in 0..h {
                 for x_old in 0..w {
@@ -308,7 +308,7 @@ impl Document {
                     out[di..di + 4].copy_from_slice(&old[si..si + 4]);
                 }
             }
-            layer.pixels = out;
+            layer.pixels = out.into();
             layer.width = new_w;
             layer.height = new_h;
         }
@@ -448,14 +448,14 @@ fn write_ora_archive(doc: &Document, path: &Path) -> Result<()> {
     zip.start_file("mimetype", stored)?;
     zip.write_all(b"image/openraster")?;
 
+    // Stream PNGs directly into the archive, reusing one RGBA buffer for
+    // every layer and then the merged image.
+    let mut rgba = vec![0; doc.width as usize * doc.height as usize * 4];
     for (i, layer) in doc.layers.iter().enumerate() {
-        let straight = premul_to_straight_rgba(&layer.pixels);
-        let img: RgbaImage = ImageBuffer::from_raw(layer.width, layer.height, straight)
-            .context("layer buffer mismatch")?;
-        let mut buf = Cursor::new(Vec::new());
-        img.write_to(&mut buf, ImageFormat::Png)?;
+        anyhow::ensure!(layer.pixels.len() == rgba.len(), "layer buffer mismatch");
+        composite::premul_to_straight_rgba_into(&mut rgba, &layer.pixels);
         zip.start_file(format!("data/layer{i}.png"), deflated)?;
-        zip.write_all(&buf.into_inner())?;
+        write_png(&mut zip, doc.width, doc.height, &rgba)?;
     }
 
     let mut xml = format!(
@@ -480,24 +480,26 @@ fn write_ora_archive(doc: &Document, path: &Path) -> Result<()> {
     zip.start_file("stack.xml", deflated)?;
     zip.write_all(xml.as_bytes())?;
 
-    let comp = doc.composite();
-    let straight = premul_to_straight_rgba(&comp);
-    let merged: RgbaImage =
-        ImageBuffer::from_raw(doc.width, doc.height, straight).context("merged buffer mismatch")?;
-    let mut buf = Cursor::new(Vec::new());
-    merged.write_to(&mut buf, ImageFormat::Png)?;
+    composite::composite_layers_into(&mut rgba, doc.width, doc.height, &doc.layers);
+    composite::unpremultiply_in_place(&mut rgba);
     zip.start_file("mergedimage.png", deflated)?;
-    zip.write_all(&buf.into_inner())?;
+    write_png(&mut zip, doc.width, doc.height, &rgba)?;
 
+    let merged: RgbaImage =
+        ImageBuffer::from_raw(doc.width, doc.height, rgba).context("merged buffer mismatch")?;
     let thumb = make_thumbnail(&merged, 256);
-    let mut buf = Cursor::new(Vec::new());
-    thumb.write_to(&mut buf, ImageFormat::Png)?;
     zip.start_file("Thumbnails/thumbnail.png", deflated)?;
-    zip.write_all(&buf.into_inner())?;
+    write_png(&mut zip, thumb.width(), thumb.height(), thumb.as_raw())?;
 
     let mut file = zip.finish().context("finish ORA zip")?;
     file.flush().context("flush ORA zip")?;
     file.sync_all().context("sync ORA zip")?;
+    Ok(())
+}
+
+fn write_png(writer: impl Write, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+    image::codecs::png::PngEncoder::new(writer)
+        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)?;
     Ok(())
 }
 
@@ -753,6 +755,7 @@ fn parse_layer_entries(xml: &str) -> Vec<OraLayerEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn merge_down_respects_hidden_layer() {
@@ -940,12 +943,12 @@ mod tests {
         doc.layers[1].opacity = 0.5;
         doc.layers[1].visible = false;
         doc.layers[1].blend = BlendMode::Multiply;
-        doc.layers[1].pixels = [200, 100, 50, 255].repeat(12);
+        doc.layers[1].pixels = [200, 100, 50, 255].repeat(12).into();
 
         doc.add_layer();
         doc.layers[2].name = "Additive".to_string();
         doc.layers[2].blend = BlendMode::Add;
-        doc.layers[2].pixels = [10, 20, 30, 255].repeat(12);
+        doc.layers[2].pixels = [10, 20, 30, 255].repeat(12).into();
 
         doc.save_ora(&path).expect("save ora");
         let loaded = Document::load_ora(&path).expect("load ora");

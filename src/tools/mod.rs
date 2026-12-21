@@ -74,7 +74,7 @@ fn straight_to_premul_rgba(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
 
 pub type DirtyRect = (i32, i32, i32, i32);
 
-fn union_dirty(a: Option<DirtyRect>, b: Option<DirtyRect>) -> Option<DirtyRect> {
+pub(crate) fn union_dirty(a: Option<DirtyRect>, b: Option<DirtyRect>) -> Option<DirtyRect> {
     match (a, b) {
         (None, r) | (r, None) => r,
         (Some((ax, ay, aw, ah)), Some((bx, by, bw, bh))) => {
@@ -446,6 +446,7 @@ fn stamp_circle_with_falloff(
     let bounds = clip_loop_bounds(w, h, x0, y0, x1, y1, clip)?;
     let layer_stride = layer.width as usize * 4;
     let mask_w = mask.width as usize;
+    let pixels = &mut layer.pixels[..];
 
     if let Some((clip_mask, clip_w)) = bounds.mask {
         for iy in bounds.y0..bounds.y1 {
@@ -458,7 +459,7 @@ fn stamp_circle_with_falloff(
                     continue;
                 }
                 let i = pix_row + ix as usize * 4;
-                apply_brush_pixel(&mut layer.pixels[i..i + 4], color, aq, eraser);
+                apply_brush_pixel(&mut pixels[i..i + 4], color, aq, eraser);
             }
         }
     } else {
@@ -471,7 +472,7 @@ fn stamp_circle_with_falloff(
                     continue;
                 }
                 let i = pix_row + ix as usize * 4;
-                apply_brush_pixel(&mut layer.pixels[i..i + 4], color, aq, eraser);
+                apply_brush_pixel(&mut pixels[i..i + 4], color, aq, eraser);
             }
         }
     }
@@ -564,6 +565,7 @@ pub fn draw_line_capsule(
     };
     let layer_stride = layer.width as usize * 4;
     let falloff = &cache.falloff;
+    let pixels = &mut layer.pixels[..];
 
     for iy in bounds.y0..bounds.y1 {
         let py = iy as f64 + 0.5;
@@ -594,7 +596,7 @@ pub fn draw_line_capsule(
                 continue;
             }
             let i = pix_row + ix as usize * 4;
-            apply_brush_pixel(&mut layer.pixels[i..i + 4], color, aq, eraser);
+            apply_brush_pixel(&mut pixels[i..i + 4], color, aq, eraser);
         }
     }
 
@@ -754,6 +756,7 @@ pub fn stamp_square(
     let src = straight_to_premul_rgba(color[0], color[1], color[2], color[3]);
     let inv = 255u32 - color[3] as u32;
     let layer_stride = layer.width as usize * 4;
+    let pixels = &mut layer.pixels[..];
 
     if let Some((clip_mask, clip_w)) = bounds.mask {
         for iy in bounds.y0..bounds.y1 {
@@ -766,14 +769,14 @@ pub fn stamp_square(
                 let i = pix_row + ix as usize * 4;
                 if eraser {
                     if inv == 0 {
-                        layer.pixels[i..i + 4].fill(0);
+                        pixels[i..i + 4].fill(0);
                     } else {
                         for c in 0..4 {
-                            layer.pixels[i + c] = div255(layer.pixels[i + c] as u32 * inv) as u8;
+                            pixels[i + c] = div255(pixels[i + c] as u32 * inv) as u8;
                         }
                     }
                 } else {
-                    blend_premul_pixel_int(&mut layer.pixels[i..i + 4], src);
+                    blend_premul_pixel_int(&mut pixels[i..i + 4], src);
                 }
             }
         }
@@ -784,14 +787,14 @@ pub fn stamp_square(
                 let i = pix_row + ix as usize * 4;
                 if eraser {
                     if inv == 0 {
-                        layer.pixels[i..i + 4].fill(0);
+                        pixels[i..i + 4].fill(0);
                     } else {
                         for c in 0..4 {
-                            layer.pixels[i + c] = div255(layer.pixels[i + c] as u32 * inv) as u8;
+                            pixels[i + c] = div255(pixels[i + c] as u32 * inv) as u8;
                         }
                     }
                 } else {
-                    blend_premul_pixel_int(&mut layer.pixels[i..i + 4], src);
+                    blend_premul_pixel_int(&mut pixels[i..i + 4], src);
                 }
             }
         }
@@ -853,32 +856,33 @@ fn colors_match_straight(a: [u8; 4], b: [u8; 4], tol: i32) -> bool {
 }
 
 fn paint_square_cell(
-    layer: &mut Layer,
+    pixels: &mut [u8],
+    (width, height): (i32, i32),
     ix: i32,
     iy: i32,
     color: [u8; 4],
     eraser: bool,
     clip: Option<&Selection>,
 ) -> bool {
-    if ix < 0 || iy < 0 || ix >= layer.width as i32 || iy >= layer.height as i32 {
+    if ix < 0 || iy < 0 || ix >= width || iy >= height {
         return false;
     }
     if !clip_allows_point(clip, ix, iy) {
         return false;
     }
-    let i = layer.idx(ix as u32, iy as u32);
+    let i = (iy as usize * width as usize + ix as usize) * 4;
     let src = straight_to_premul_rgba(color[0], color[1], color[2], color[3]);
     let inv = 255u32 - color[3] as u32;
     if eraser {
         if inv == 0 {
-            layer.pixels[i..i + 4].fill(0);
+            pixels[i..i + 4].fill(0);
         } else {
             for c in 0..4 {
-                layer.pixels[i + c] = div255(layer.pixels[i + c] as u32 * inv) as u8;
+                pixels[i + c] = div255(pixels[i + c] as u32 * inv) as u8;
             }
         }
     } else {
-        blend_premul_pixel_int(&mut layer.pixels[i..i + 4], src);
+        blend_premul_pixel_int(&mut pixels[i..i + 4], src);
     }
     true
 }
@@ -905,6 +909,8 @@ pub fn stroke_line_square(
     let skip_first = p0x != p1x || p0y != p1y;
     let mut first = true;
     let mut seen: HashSet<(i32, i32)> = HashSet::new();
+    let size = (layer.width as i32, layer.height as i32);
+    let pixels = &mut layer.pixels[..];
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_x = i32::MIN;
@@ -925,7 +931,7 @@ pub fn stroke_line_square(
                 if !seen.insert((ix, iy)) {
                     continue;
                 }
-                if paint_square_cell(layer, ix, iy, color, eraser, clip) {
+                if paint_square_cell(pixels, size, ix, iy, color, eraser, clip) {
                     min_x = min_x.min(ix);
                     min_y = min_y.min(iy);
                     max_x = max_x.max(ix);
@@ -1285,13 +1291,14 @@ pub fn clear_region_masked_rect(
     let y0 = by.max(0) as usize;
     let x1 = (bx + bw).min(layer.width as i32).max(0) as usize;
     let y1 = (by + bh).min(layer.height as i32).max(0) as usize;
+    let pixels = &mut layer.pixels[..];
     for y in y0..y1 {
         let row = y * w;
         for x in x0..x1 {
             let mi = row + x;
             if mask[mi] != 0 {
                 let i = mi * 4;
-                layer.pixels[i..i + 4].fill(0);
+                pixels[i..i + 4].fill(0);
             }
         }
     }
@@ -1456,29 +1463,31 @@ pub fn clear_region_selection(
             }
         }
 
+        let pixels = &mut layer.pixels[..];
         for y in y0..y1 {
             let row = y * w;
             for x in x0..x1 {
                 let mi = row + x;
                 if mask[mi] == 1 {
                     let i = mi * 4;
-                    layer.pixels[i..i + 4].fill(0);
+                    pixels[i..i + 4].fill(0);
                 }
             }
         }
         for (idx, new_px) in fringe_updates {
             let i = idx * 4;
-            layer.pixels[i..i + 4].copy_from_slice(&new_px);
+            pixels[i..i + 4].copy_from_slice(&new_px);
         }
     } else if start[3] == 0 {
+        let pixels = &mut layer.pixels[..];
         for y in y0..y1 {
             let row = y * w;
             for x in x0..x1 {
                 let mi = row + x;
                 let mv = mask[mi];
                 let i = mi * 4;
-                if mv == 1 || (mv == 2 && layer.pixels[i + 3] == 255) {
-                    layer.pixels[i..i + 4].fill(0);
+                if mv == 1 || (mv == 2 && pixels[i + 3] == 255) {
+                    pixels[i..i + 4].fill(0);
                 }
             }
         }
@@ -1605,15 +1614,73 @@ fn dehalo_opaque_boundary_pixel(
     Some(([nr, ng, nb, 255], t))
 }
 
-/// Fast scanline flood fill respecting optional selection clip, with smooth antialiased
-/// boundary fringe blending when `tolerance > 0` to prevent halo gaps along soft strokes.
-pub fn flood_fill(
+/// One workspace for successive fills. Large one-off fills must not pin their peak
+/// allocations for the rest of the session.
+#[derive(Default)]
+pub struct FillScratch {
+    visited: Vec<u8>,
+    stack: Vec<(usize, usize)>,
+    ring1: Vec<(usize, usize)>,
+    ring2: Vec<(usize, usize)>,
+    fringe_updates: Vec<(usize, [u8; 4])>,
+}
+
+impl FillScratch {
+    fn reset(&mut self, width: usize, height: usize, bounds: (usize, usize, usize, usize)) {
+        // Both fringe rings can contain visited pixels that did not need repainting.
+        let (x0, y0, x1, y1) = bounds;
+        if self.visited.capacity() > 16 * 1024 * 1024 {
+            self.visited = Vec::new();
+        } else {
+            let left = x0.saturating_sub(2);
+            let right = (x1 + 3).min(width);
+            for y in y0.saturating_sub(2)..(y1 + 3).min(height) {
+                self.visited[y * width + left..y * width + right].fill(0);
+            }
+        }
+        fn recycle<T>(items: &mut Vec<T>) {
+            if items.capacity() * size_of::<T>() > 1024 * 1024 {
+                *items = Vec::new();
+            } else {
+                items.clear();
+            }
+        }
+        recycle(&mut self.stack);
+        recycle(&mut self.ring1);
+        recycle(&mut self.ring2);
+        recycle(&mut self.fringe_updates);
+    }
+}
+
+#[cfg(test)]
+fn flood_fill(
     layer: &mut Layer,
     x: u32,
     y: u32,
     fill_premul: [u8; 4],
     tolerance: u8,
     clip: Option<&Selection>,
+) -> Option<DirtyRect> {
+    flood_fill_with_scratch(
+        layer,
+        (x, y),
+        fill_premul,
+        tolerance,
+        clip,
+        &mut FillScratch::default(),
+        |_, _| {},
+    )
+}
+
+/// Report scanline spans and antialiased fringe pixels before mutating the layer.
+pub fn flood_fill_with_scratch(
+    layer: &mut Layer,
+    (x, y): (u32, u32),
+    fill_premul: [u8; 4],
+    tolerance: u8,
+    clip: Option<&Selection>,
+    scratch: &mut FillScratch,
+    mut capture: impl FnMut(&Layer, DirtyRect),
 ) -> Option<DirtyRect> {
     let w = layer.width as usize;
     let h = layer.height as usize;
@@ -1631,8 +1698,11 @@ pub fn flood_fill(
     if fill_premul[3] == 0 {
         return None;
     }
-    let mut visited = vec![0u8; w * h];
-    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(256);
+    if scratch.visited.len() < w * h {
+        scratch.visited = vec![0; w * h];
+    }
+    let visited = &mut scratch.visited[..w * h];
+    let stack = &mut scratch.stack;
     stack.push((x as usize, y as usize));
 
     let mut min_x = w as i32;
@@ -1654,19 +1724,20 @@ pub fn flood_fill(
     };
 
     while let Some((sx, sy)) = stack.pop() {
-        if !can_fill(&layer.pixels, &visited, sx, sy) {
+        if !can_fill(&layer.pixels, visited, sx, sy) {
             continue;
         }
         let mut lx = sx;
-        while lx > 0 && can_fill(&layer.pixels, &visited, lx - 1, sy) {
+        while lx > 0 && can_fill(&layer.pixels, visited, lx - 1, sy) {
             lx -= 1;
         }
         let mut rx = sx;
-        while rx + 1 < w && can_fill(&layer.pixels, &visited, rx + 1, sy) {
+        while rx + 1 < w && can_fill(&layer.pixels, visited, rx + 1, sy) {
             rx += 1;
         }
         let row = sy * w;
         visited[row + lx..=row + rx].fill(1);
+        capture(layer, (lx as i32, sy as i32, (rx - lx + 1) as i32, 1));
         min_x = min_x.min(lx as i32);
         max_x = max_x.max(rx as i32);
         min_y = min_y.min(sy as i32);
@@ -1678,7 +1749,7 @@ pub fn flood_fill(
         {
             let mut in_span = false;
             for cx in lx..=rx {
-                let ok = can_fill(&layer.pixels, &visited, cx, ny);
+                let ok = can_fill(&layer.pixels, visited, cx, ny);
                 if ok && !in_span {
                     stack.push((cx, ny));
                     in_span = true;
@@ -1698,7 +1769,7 @@ pub fn flood_fill(
     let scan_x1 = max_x as usize;
     let scan_y1 = max_y as usize;
 
-    let mut fringe_updates: Vec<(usize, [u8; 4])> = Vec::new();
+    let fringe_updates = &mut scratch.fringe_updates;
     let fill_bg_rgb = if fill_premul[3] == 255 {
         [fill_premul[0], fill_premul[1], fill_premul[2]]
     } else {
@@ -1708,7 +1779,7 @@ pub fn flood_fill(
     };
 
     if tolerance > 0 && (start[3] == 255 || start[3] == 0) {
-        let mut ring1: Vec<(usize, usize)> = Vec::new();
+        let ring1 = &mut scratch.ring1;
         for sy in scan_y0..=scan_y1 {
             let row = sy * w;
             for sx in scan_x0..=scan_x1 {
@@ -1731,9 +1802,9 @@ pub fn flood_fill(
             }
         }
 
-        let mut ring2: Vec<(usize, usize)> = Vec::new();
+        let ring2 = &mut scratch.ring2;
         if start[3] == 0 {
-            for &(fx, fy) in &ring1 {
+            for &(fx, fy) in ring1.iter() {
                 let idx = fy * w + fx;
                 let pi = idx * 4;
                 let orig = [
@@ -1766,7 +1837,7 @@ pub fn flood_fill(
                     }
                 }
             }
-            for &(fx, fy) in &ring2 {
+            for &(fx, fy) in ring2.iter() {
                 let idx = fy * w + fx;
                 let pi = idx * 4;
                 let orig = [
@@ -1785,10 +1856,10 @@ pub fn flood_fill(
                 }
             }
         } else {
-            for &(fx, fy) in &ring1 {
+            for &(fx, fy) in ring1.iter() {
                 if let Some((new_px, t)) = dehalo_opaque_boundary_pixel(
                     &layer.pixels,
-                    &visited,
+                    visited,
                     w,
                     h,
                     fx,
@@ -1819,10 +1890,10 @@ pub fn flood_fill(
                     }
                 }
             }
-            for &(fx, fy) in &ring2 {
+            for &(fx, fy) in ring2.iter() {
                 if let Some((new_px, _)) = dehalo_opaque_boundary_pixel(
                     &layer.pixels,
-                    &visited,
+                    visited,
                     w,
                     h,
                     fx,
@@ -1854,7 +1925,7 @@ pub fn flood_fill(
                 if layer.pixels[pi..pi + 4] != start {
                     if let Some((new_px, _)) = dehalo_opaque_boundary_pixel(
                         &layer.pixels,
-                        &visited,
+                        visited,
                         w,
                         h,
                         sx,
@@ -1870,6 +1941,11 @@ pub fn flood_fill(
         }
     }
 
+    // The fringe can cross into tiles outside every interior span.
+    for &(idx, _) in fringe_updates.iter() {
+        capture(layer, ((idx % w) as i32, (idx / w) as i32, 1, 1));
+    }
+    let pixels = &mut layer.pixels[..];
     // Write interior filled pixels.
     for sy in scan_y0..=scan_y1 {
         let row = sy * w;
@@ -1879,29 +1955,24 @@ pub fn flood_fill(
                 continue;
             }
             let pi = idx * 4;
-            if start[3] == 0 && tolerance > 0 && layer.pixels[pi + 3] > 0 && layer.pixels[pi + 3] < 255
-            {
-                let orig = [
-                    layer.pixels[pi],
-                    layer.pixels[pi + 1],
-                    layer.pixels[pi + 2],
-                    layer.pixels[pi + 3],
-                ];
+            if start[3] == 0 && tolerance > 0 && pixels[pi + 3] > 0 && pixels[pi + 3] < 255 {
+                let orig = [pixels[pi], pixels[pi + 1], pixels[pi + 2], pixels[pi + 3]];
                 let out = blend_dst_over_premul(orig, fill_premul);
-                layer.pixels[pi..pi + 4].copy_from_slice(&out);
+                pixels[pi..pi + 4].copy_from_slice(&out);
             } else if fill_premul[3] == 255 {
-                layer.pixels[pi..pi + 4].copy_from_slice(&fill_premul);
+                pixels[pi..pi + 4].copy_from_slice(&fill_premul);
             } else {
-                blend_premul_pixel_int(&mut layer.pixels[pi..pi + 4], fill_premul);
+                blend_premul_pixel_int(&mut pixels[pi..pi + 4], fill_premul);
             }
         }
     }
 
     // Apply antialiased fringe updates.
-    for (idx, px) in fringe_updates {
+    for &(idx, px) in fringe_updates.iter() {
         let pi = idx * 4;
-        layer.pixels[pi..pi + 4].copy_from_slice(&px);
+        pixels[pi..pi + 4].copy_from_slice(&px);
     }
+    scratch.reset(w, h, (scan_x0, scan_y0, scan_x1, scan_y1));
 
     Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
 }
@@ -1934,9 +2005,10 @@ pub fn clear_rect(layer: &mut Layer, x: i32, y: i32, rw: i32, rh: i32) {
         return;
     };
     let span_bytes = (cw * 4) as usize;
+    let pixels = &mut layer.pixels[..];
     for row in y0..y0 + ch {
-        let li = layer.idx(x0 as u32, row as u32);
-        layer.pixels[li..li + span_bytes].fill(0);
+        let li = (row as usize * layer.width as usize + x0 as usize) * 4;
+        pixels[li..li + span_bytes].fill(0);
     }
 }
 
@@ -1953,6 +2025,7 @@ pub fn paste_rect(layer: &mut Layer, x: i32, y: i32, rw: i32, rh: i32, data: &[u
     if col_end <= col_start || row_end <= row_start {
         return;
     }
+    let pixels = &mut layer.pixels[..];
     for row in row_start..row_end {
         let sy = (y + row) as u32;
         for col in col_start..col_end {
@@ -1964,8 +2037,8 @@ pub fn paste_rect(layer: &mut Layer, x: i32, y: i32, rw: i32, rh: i32, data: &[u
             if src[3] == 0 {
                 continue;
             }
-            let li = layer.idx((x + col) as u32, sy);
-            blend_premul_pixel_int(&mut layer.pixels[li..li + 4], src);
+            let li = (sy as usize * lw as usize + (x + col) as usize) * 4;
+            blend_premul_pixel_int(&mut pixels[li..li + 4], src);
         }
     }
 }
@@ -2026,6 +2099,7 @@ pub fn draw_rect_outline(
 
     let layer_stride = layer.width as usize * 4;
     let falloff = &cache.falloff;
+    let pixels = &mut layer.pixels[..];
 
     for iy in bounds.y0..bounds.y1 {
         let py = iy as f64 + 0.5;
@@ -2062,7 +2136,7 @@ pub fn draw_rect_outline(
                 continue;
             }
             let i = pix_row + ix as usize * 4;
-            apply_brush_pixel(&mut layer.pixels[i..i + 4], color, aq, eraser);
+            apply_brush_pixel(&mut pixels[i..i + 4], color, aq, eraser);
         }
     }
 
@@ -2196,6 +2270,7 @@ pub fn draw_ellipse(
 
     let layer_stride = layer.width as usize * 4;
     let falloff = &cache.falloff;
+    let pixels = &mut layer.pixels[..];
 
     for iy in bounds.y0..bounds.y1 {
         let ey = iy as f64 + 0.5 - cy;
@@ -2221,7 +2296,7 @@ pub fn draw_ellipse(
                 continue;
             }
             let i = pix_row + ix as usize * 4;
-            apply_brush_pixel(&mut layer.pixels[i..i + 4], color, aq, eraser);
+            apply_brush_pixel(&mut pixels[i..i + 4], color, aq, eraser);
         }
     }
 
@@ -2267,6 +2342,44 @@ pub fn sample_composite_premul(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_reports_sparse_spans_before_writing_and_reuses_clean_scratch() {
+        let mut scratch = FillScratch::default();
+        let mut layer = Layer::new(256, 192, "test");
+        layer.pixels.fill(255);
+        // An L with a large bounding box and only six touched 64x64 tiles
+        // (four across, three down, one shared).
+        clear_rect(&mut layer, 0, 0, 256, 1);
+        clear_rect(&mut layer, 0, 0, 1, 192);
+        let mut visited_ptr = None;
+        for _ in 0..2 {
+            let mut tiles = HashSet::new();
+            let mut target = layer.clone();
+            let dirty = flood_fill_with_scratch(
+                &mut target,
+                (0, 0),
+                [100, 50, 10, 255],
+                32,
+                None,
+                &mut scratch,
+                |source, (x, y, w, h)| {
+                    assert_eq!(source.pixels.as_ptr(), layer.pixels.as_ptr());
+                    assert_eq!(h, 1);
+                    for tx in x / 64..=(x + w - 1) / 64 {
+                        tiles.insert((tx, y / 64));
+                    }
+                },
+            );
+            assert_eq!(dirty, Some((0, 0, 256, 192)));
+            assert_eq!(tiles.len(), 6);
+            assert!(scratch.visited.iter().all(|&v| v == 0));
+            assert_eq!(
+                *visited_ptr.get_or_insert(scratch.visited.as_ptr()),
+                scratch.visited.as_ptr()
+            );
+        }
+    }
 
     #[test]
     fn stamp_square_does_not_double_apply_alpha() {
@@ -2599,7 +2712,7 @@ mod tests {
     #[test]
     fn t22_copy_and_clear_region_masked() {
         let mut layer = Layer::new(4, 4, "mask");
-        layer.pixels = [200, 100, 50, 255].repeat(16);
+        layer.pixels = [200, 100, 50, 255].repeat(16).into();
         let mut mask = vec![0u8; 16];
         mask[5] = 1; // (1, 1)
 
