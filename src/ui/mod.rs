@@ -2280,11 +2280,11 @@ mod visual_tests {
             );
             assert!(base_used.is_positive(), "last used rect missing at {size:?}");
             assert!(
-                base_sv.top() < base_sv.bottom()
-                    && base_sv.bottom() < base_hex.top()
-                    && base_hex.top() < base_header.top()
+                base_hex.top() < base_hex.bottom()
+                    && base_hex.bottom() < base_sv.top()
+                    && base_sv.bottom() < base_header.top()
                     && base_header.top() < base_used.top(),
-                "unexpected vertical order at {size:?}: sv={base_sv:?} hex={base_hex:?} header={base_header:?} used={base_used:?}"
+                "unexpected vertical order at {size:?}: hex={base_hex:?} sv={base_sv:?} header={base_header:?} used={base_used:?}"
             );
             assert!(
                 base_used.bottom() <= base_sidebar.bottom(),

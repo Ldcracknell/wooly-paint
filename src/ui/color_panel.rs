@@ -257,13 +257,13 @@ impl ColorPanelState {
         ui.set_max_width(content_w);
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
-        // 1. 2D SV Square at the very top (panel's 8px margin + 2px = 10px > 6.75px crosshair radius).
-        ui.add_space(2.0);
-        self.sv_square(ui, state, theme, content_w);
-
-        // 2. FG/BG swatches + Swap + Hex compact row.
+        // 1. FG/BG swatches + Swap + Hex compact row at the top.
         ui.add_space(2.0);
         self.fg_bg_and_hex_row(ui, state, atlas, theme, content_w);
+
+        // 2. 2D SV Square (6px item spacing + 4px = 10px > 6.75px crosshair radius at V = 100).
+        ui.add_space(4.0);
+        self.sv_square(ui, state, theme, content_w);
 
         // 3. Full-width HSV | RGB segmented pill.
         ui.add_space(2.0);
