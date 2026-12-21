@@ -1944,21 +1944,25 @@ mod visual_tests {
         for tool in tools {
             harness.state_mut().state.tool = tool;
             let icon = hover_and_cursor(&mut harness, canvas_pos);
-            assert_ne!(
+            // Over the canvas, the custom white-haloed Lucide tool cursor is painted on the
+            // foreground layer while the OS cursor is hidden to prevent double cursors.
+            assert_eq!(
                 icon,
                 egui::CursorIcon::None,
-                "cursor hidden over canvas with {tool:?}"
+                "expected custom tool cursor (OS hidden) over canvas for {tool:?}, got {icon:?}"
             );
-            match tool {
-                ToolKind::Hand => assert_eq!(icon, egui::CursorIcon::Grab),
-                ToolKind::Move => assert_eq!(icon, egui::CursorIcon::Move),
-                _ => assert_eq!(
-                    icon,
-                    egui::CursorIcon::Crosshair,
-                    "expected Crosshair for {tool:?}, got {icon:?}"
-                ),
+            if tool == ToolKind::Brush {
+                let img = harness.render().expect("render brush cursor");
+                save_png(&img, "wooly_cursor_brush.png");
             }
         }
+        // Moving back off the canvas must immediately restore the normal OS cursor.
+        let back_sidebar = hover_and_cursor(&mut harness, egui::pos2(90.0, 220.0));
+        assert_ne!(
+            back_sidebar,
+            egui::CursorIcon::None,
+            "OS cursor must return immediately when leaving canvas"
+        );
     }
 
     #[test]

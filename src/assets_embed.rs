@@ -221,12 +221,14 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<ColorImage> {
 #[derive(Default)]
 pub struct IconAtlas {
     textures: HashMap<UiIcon, TextureHandle>,
+    cursor_textures: HashMap<u32, TextureHandle>,
 }
 
 impl IconAtlas {
     pub fn new() -> Self {
         Self {
             textures: HashMap::new(),
+            cursor_textures: HashMap::new(),
         }
     }
 
@@ -240,6 +242,24 @@ impl IconAtlas {
         let handle = ctx.load_texture(icon.texture_name(), image, TextureOptions::LINEAR);
         self.textures.insert(icon, handle.clone());
         handle
+    }
+
+    pub fn cursor_texture(&mut self, ctx: &Context, tool: ToolKind) -> (TextureHandle, (i32, i32)) {
+        let idx = tool.dropdown_index();
+        let (bytes, hotspot) = tool_cursor_image(tool);
+        if let Some(handle) = self.cursor_textures.get(&idx) {
+            return (handle.clone(), hotspot);
+        }
+        let image = decode_png_rgba(bytes).unwrap_or_else(|| {
+            ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0])
+        });
+        let handle = ctx.load_texture(
+            format!("tool-cursor-{idx}"),
+            image,
+            TextureOptions::NEAREST,
+        );
+        self.cursor_textures.insert(idx, handle.clone());
+        (handle, hotspot)
     }
 
     pub fn image(
@@ -257,7 +277,6 @@ impl IconAtlas {
 }
 
 /// Canvas cursor PNG (white-halo 24×24) and hotspot for `tool`.
-#[allow(dead_code)]
 pub fn tool_cursor_image(tool: ToolKind) -> (&'static [u8], (i32, i32)) {
     match tool {
         ToolKind::Brush => (

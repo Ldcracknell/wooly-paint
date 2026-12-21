@@ -281,7 +281,6 @@ impl CanvasViewState {
         modal_open: bool,
         space_held: bool,
     ) -> CanvasOutcome {
-        let _ = atlas;
         let mut outcome = CanvasOutcome::default();
         let available = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(available, Sense::click_and_drag());
@@ -315,23 +314,35 @@ impl CanvasViewState {
         }
 
         let canvas_hovered = response.hovered();
+        let panning = self.mmb_panning
+            || self.space_panning
+            || state.active_drag_tool == Some(ToolKind::Hand);
+        let active_cursor_pos = if canvas_hovered {
+            pointer_in
+        } else if state.active_drag_tool.is_some() {
+            pointer
+        } else {
+            None
+        };
+        let show_canvas_cursor =
+            !modal_open && (canvas_hovered || panning || state.active_drag_tool.is_some());
+
         self.paint_brush_cursor(
             ui,
             state,
             viewport,
-            pointer_in,
-            !modal_open && canvas_hovered,
+            active_cursor_pos,
+            !modal_open && !panning && (canvas_hovered || state.active_drag_tool.is_some()),
         );
-        let panning = self.mmb_panning
-            || self.space_panning
-            || state.active_drag_tool == Some(ToolKind::Hand);
-        if !modal_open && (canvas_hovered || panning || state.active_drag_tool.is_some()) {
-            apply_tool_cursor(
-                ui,
-                state,
-                panning,
-                self.cursor_doc_pos,
-            );
+
+        if show_canvas_cursor {
+            if let Some(os_cursor) = hardware_override_cursor(state, panning, self.cursor_doc_pos) {
+                ui.ctx().set_cursor_icon(os_cursor);
+            } else if let Some(pos) = active_cursor_pos {
+                let tool = state.active_drag_tool.unwrap_or(state.tool);
+                paint_tool_cursor_icon(ui.ctx(), atlas, tool, pos);
+                ui.ctx().set_cursor_icon(CursorIcon::None);
+            }
         }
 
         if state.brush_stroke_in_progress
@@ -1073,58 +1084,57 @@ fn rgba_to_color32(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
 
-fn apply_tool_cursor(
-    ui: &egui::Ui,
+fn paint_tool_cursor_icon(
+    ctx: &egui::Context,
+    atlas: &mut IconAtlas,
+    tool: ToolKind,
+    pos: Pos2,
+) {
+    let (tex, (hx, hy)) = atlas.cursor_texture(ctx, tool);
+    let size = tex.resolution_vec2();
+    let min = Pos2::new((pos.x - hx as f32).round(), (pos.y - hy as f32).round());
+    let rect = Rect::from_min_size(min, size);
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("wooly_tool_cursor"),
+    ));
+    painter.image(
+        tex.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+/// Hardware OS cursor overrides for grabbing/panning or floating transform resize/rotate handles.
+/// Returns `None` when the custom white-haloed Lucide tool cursor should be drawn instead.
+fn hardware_override_cursor(
     state: &AppState,
     panning: bool,
     pointer_doc: Option<(f64, f64)>,
-) {
-    let icon = if panning {
-        CursorIcon::Grabbing
-    } else {
-        match state.tool {
-            ToolKind::Hand => CursorIcon::Grab,
-            ToolKind::Move => move_tool_cursor(state, pointer_doc),
-            ToolKind::Brush
-            | ToolKind::Pixel
-            | ToolKind::Eraser
-            | ToolKind::Eyedropper
-            | ToolKind::Fill
-            | ToolKind::Line
-            | ToolKind::Rect
-            | ToolKind::Ellipse
-            | ToolKind::SelectRect
-            | ToolKind::MagicSelect => CursorIcon::Crosshair,
-        }
-    };
-    ui.ctx().set_cursor_icon(icon);
-}
-
-fn move_tool_cursor(state: &AppState, pointer_doc: Option<(f64, f64)>) -> CursorIcon {
-    let Some((x, y)) = pointer_doc else {
-        return CursorIcon::Move;
-    };
-    let Some(f) = state.floating.as_ref() else {
-        return CursorIcon::Move;
-    };
-    match float_press_at(x, y, state.zoom, f) {
-        FloatPress::Rotate => CursorIcon::Grab,
-        FloatPress::Corner(i) => {
-            if i % 2 == 0 {
+) -> Option<CursorIcon> {
+    if panning {
+        return Some(CursorIcon::Grabbing);
+    }
+    if state.tool == ToolKind::Move {
+        let (x, y) = pointer_doc?;
+        let f = state.floating.as_ref()?;
+        return match float_press_at(x, y, state.zoom, f) {
+            FloatPress::Rotate => Some(CursorIcon::Grab),
+            FloatPress::Corner(i) => Some(if i % 2 == 0 {
                 CursorIcon::ResizeNwSe
             } else {
                 CursorIcon::ResizeNeSw
-            }
-        }
-        FloatPress::Edge(e) => {
-            if e % 2 == 0 {
+            }),
+            FloatPress::Edge(e) => Some(if e % 2 == 0 {
                 CursorIcon::ResizeVertical
             } else {
                 CursorIcon::ResizeHorizontal
-            }
-        }
-        FloatPress::Body | FloatPress::Outside => CursorIcon::Move,
+            }),
+            FloatPress::Body | FloatPress::Outside => None,
+        };
     }
+    None
 }
 
 fn push_recent_color(state: &mut AppState, color: [u8; 4], outcome: &mut CanvasOutcome) {
