@@ -1121,7 +1121,109 @@ pub fn clear_region_masked_rect(
     }
 }
 
-/// Fast scanline flood fill respecting optional selection clip.
+fn blend_dst_over_premul(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
+    let inv_da = 255u32 - dst[3] as u32;
+    if inv_da == 0 {
+        return dst;
+    }
+    [
+        (dst[0] as u32 + div255(src[0] as u32 * inv_da)).min(255) as u8,
+        (dst[1] as u32 + div255(src[1] as u32 * inv_da)).min(255) as u8,
+        (dst[2] as u32 + div255(src[2] as u32 * inv_da)).min(255) as u8,
+        (dst[3] as u32 + div255(src[3] as u32 * inv_da)).min(255) as u8,
+    ]
+}
+
+/// Estimate whether an opaque boundary pixel `orig` is an antialiased transition between the
+/// filled background color `start` and a nearby opaque stroke core `L`, and if so replace the
+/// `start` share with `fill_bg_rgb` while keeping the stroke's exact coverage `t`.
+fn dehalo_opaque_boundary_pixel(
+    pixels: &[u8],
+    visited: &[u8],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    start: [u8; 4],
+    fill_bg_rgb: [u8; 3],
+) -> Option<([u8; 4], f32)> {
+    let pi = (y * w + x) * 4;
+    let orig = [pixels[pi], pixels[pi + 1], pixels[pi + 2], pixels[pi + 3]];
+    if orig[3] != 255 {
+        return None;
+    }
+
+    let x0 = x.saturating_sub(2);
+    let y0 = y.saturating_sub(2);
+    let x1 = (x + 2).min(w - 1);
+    let y1 = (y + 2).min(h - 1);
+    let mut best_l = orig;
+    let mut best_dist2: i32 = -1;
+    for ny in y0..=y1 {
+        let nrow = ny * w;
+        for nx in x0..=x1 {
+            let nidx = nrow + nx;
+            if visited[nidx] == 1 {
+                continue;
+            }
+            let np = nidx * 4;
+            if pixels[np + 3] != 255 {
+                continue;
+            }
+            let dr = pixels[np] as i32 - start[0] as i32;
+            let dg = pixels[np + 1] as i32 - start[1] as i32;
+            let db = pixels[np + 2] as i32 - start[2] as i32;
+            let d2 = dr * dr + dg * dg + db * db;
+            if d2 > best_dist2 {
+                best_dist2 = d2;
+                best_l = [pixels[np], pixels[np + 1], pixels[np + 2], 255];
+            }
+        }
+    }
+    if best_dist2 < 16 * 16 {
+        return None;
+    }
+
+    let dr = best_l[0] as f32 - start[0] as f32;
+    let dg = best_l[1] as f32 - start[1] as f32;
+    let db = best_l[2] as f32 - start[2] as f32;
+    let vr = orig[0] as f32 - start[0] as f32;
+    let vg = orig[1] as f32 - start[1] as f32;
+    let vb = orig[2] as f32 - start[2] as f32;
+    let denom = dr * dr + dg * dg + db * db;
+    if denom < 1.0 {
+        return None;
+    }
+    let t = ((vr * dr + vg * dg + vb * db) / denom).clamp(0.0, 1.0);
+    if t >= 0.98 {
+        return None;
+    }
+    let pr = start[0] as f32 + t * dr;
+    let pg = start[1] as f32 + t * dg;
+    let pb = start[2] as f32 + t * db;
+    let residual = (orig[0] as f32 - pr)
+        .abs()
+        .max((orig[1] as f32 - pg).abs())
+        .max((orig[2] as f32 - pb).abs());
+    if residual > 24.0 {
+        return None;
+    }
+
+    let inv = 1.0 - t;
+    let nr = (t * best_l[0] as f32 + inv * fill_bg_rgb[0] as f32)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let ng = (t * best_l[1] as f32 + inv * fill_bg_rgb[1] as f32)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let nb = (t * best_l[2] as f32 + inv * fill_bg_rgb[2] as f32)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    Some(([nr, ng, nb, 255], t))
+}
+
+/// Fast scanline flood fill respecting optional selection clip, with smooth antialiased
+/// boundary fringe blending when `tolerance > 0` to prevent halo gaps along soft strokes.
 pub fn flood_fill(
     layer: &mut Layer,
     x: u32,
@@ -1182,14 +1284,6 @@ pub fn flood_fill(
         }
         let row = sy * w;
         visited[row + lx..=row + rx].fill(1);
-        for cx in lx..=rx {
-            let pi = (row + cx) * 4;
-            if fill_premul[3] == 255 {
-                layer.pixels[pi..pi + 4].copy_from_slice(&fill_premul);
-            } else {
-                blend_premul_pixel_int(&mut layer.pixels[pi..pi + 4], fill_premul);
-            }
-        }
         min_x = min_x.min(lx as i32);
         max_x = max_x.max(rx as i32);
         min_y = min_y.min(sy as i32);
@@ -1213,10 +1307,220 @@ pub fn flood_fill(
     }
 
     if max_x < min_x {
-        None
-    } else {
-        Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+        return None;
     }
+
+    let scan_x0 = min_x as usize;
+    let scan_y0 = min_y as usize;
+    let scan_x1 = max_x as usize;
+    let scan_y1 = max_y as usize;
+
+    let mut fringe_updates: Vec<(usize, [u8; 4])> = Vec::new();
+    let fill_bg_rgb = if fill_premul[3] == 255 {
+        [fill_premul[0], fill_premul[1], fill_premul[2]]
+    } else {
+        let mut tmp = start;
+        blend_premul_pixel_int(&mut tmp, fill_premul);
+        [tmp[0], tmp[1], tmp[2]]
+    };
+
+    if tolerance > 0 && (start[3] == 255 || start[3] == 0) {
+        let mut ring1: Vec<(usize, usize)> = Vec::new();
+        for sy in scan_y0..=scan_y1 {
+            let row = sy * w;
+            for sx in scan_x0..=scan_x1 {
+                if visited[row + sx] != 1 {
+                    continue;
+                }
+                let neighbors = [
+                    sx.checked_sub(1).map(|nx| (nx, sy)),
+                    (sx + 1 < w).then_some((sx + 1, sy)),
+                    sy.checked_sub(1).map(|ny| (sx, ny)),
+                    (sy + 1 < h).then_some((sx, sy + 1)),
+                ];
+                for (nx, ny) in neighbors.into_iter().flatten() {
+                    let nidx = ny * w + nx;
+                    if visited[nidx] == 0 && clip_allows_point(clip, nx as i32, ny as i32) {
+                        visited[nidx] = 2;
+                        ring1.push((nx, ny));
+                    }
+                }
+            }
+        }
+
+        let mut ring2: Vec<(usize, usize)> = Vec::new();
+        if start[3] == 0 {
+            for &(fx, fy) in &ring1 {
+                let idx = fy * w + fx;
+                let pi = idx * 4;
+                let orig = [
+                    layer.pixels[pi],
+                    layer.pixels[pi + 1],
+                    layer.pixels[pi + 2],
+                    layer.pixels[pi + 3],
+                ];
+                if orig[3] > 0 && orig[3] < 255 {
+                    let new_px = blend_dst_over_premul(orig, fill_premul);
+                    fringe_updates.push((idx, new_px));
+                    min_x = min_x.min(fx as i32);
+                    max_x = max_x.max(fx as i32);
+                    min_y = min_y.min(fy as i32);
+                    max_y = max_y.max(fy as i32);
+                    if orig[3] < 180 {
+                        let neighbors = [
+                            fx.checked_sub(1).map(|nx| (nx, fy)),
+                            (fx + 1 < w).then_some((fx + 1, fy)),
+                            fy.checked_sub(1).map(|ny| (fx, ny)),
+                            (fy + 1 < h).then_some((fx, fy + 1)),
+                        ];
+                        for (nx, ny) in neighbors.into_iter().flatten() {
+                            let nidx = ny * w + nx;
+                            if visited[nidx] == 0 && clip_allows_point(clip, nx as i32, ny as i32) {
+                                visited[nidx] = 3;
+                                ring2.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+            }
+            for &(fx, fy) in &ring2 {
+                let idx = fy * w + fx;
+                let pi = idx * 4;
+                let orig = [
+                    layer.pixels[pi],
+                    layer.pixels[pi + 1],
+                    layer.pixels[pi + 2],
+                    layer.pixels[pi + 3],
+                ];
+                if orig[3] > 0 && orig[3] < 255 {
+                    let new_px = blend_dst_over_premul(orig, fill_premul);
+                    fringe_updates.push((idx, new_px));
+                    min_x = min_x.min(fx as i32);
+                    max_x = max_x.max(fx as i32);
+                    min_y = min_y.min(fy as i32);
+                    max_y = max_y.max(fy as i32);
+                }
+            }
+        } else {
+            for &(fx, fy) in &ring1 {
+                if let Some((new_px, t)) = dehalo_opaque_boundary_pixel(
+                    &layer.pixels,
+                    &visited,
+                    w,
+                    h,
+                    fx,
+                    fy,
+                    start,
+                    fill_bg_rgb,
+                ) {
+                    let idx = fy * w + fx;
+                    fringe_updates.push((idx, new_px));
+                    min_x = min_x.min(fx as i32);
+                    max_x = max_x.max(fx as i32);
+                    min_y = min_y.min(fy as i32);
+                    max_y = max_y.max(fy as i32);
+                    if t < 0.60 {
+                        let neighbors = [
+                            fx.checked_sub(1).map(|nx| (nx, fy)),
+                            (fx + 1 < w).then_some((fx + 1, fy)),
+                            fy.checked_sub(1).map(|ny| (fx, ny)),
+                            (fy + 1 < h).then_some((fx, fy + 1)),
+                        ];
+                        for (nx, ny) in neighbors.into_iter().flatten() {
+                            let nidx = ny * w + nx;
+                            if visited[nidx] == 0 && clip_allows_point(clip, nx as i32, ny as i32) {
+                                visited[nidx] = 3;
+                                ring2.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+            }
+            for &(fx, fy) in &ring2 {
+                if let Some((new_px, _)) = dehalo_opaque_boundary_pixel(
+                    &layer.pixels,
+                    &visited,
+                    w,
+                    h,
+                    fx,
+                    fy,
+                    start,
+                    fill_bg_rgb,
+                ) {
+                    let idx = fy * w + fx;
+                    fringe_updates.push((idx, new_px));
+                    min_x = min_x.min(fx as i32);
+                    max_x = max_x.max(fx as i32);
+                    min_y = min_y.min(fy as i32);
+                    max_y = max_y.max(fy as i32);
+                }
+            }
+        }
+    }
+
+    // Also smoothly preserve faint antialiased pixels that fell inside `tolerance` (`visited == 1`).
+    if tolerance > 0 && start[3] == 255 {
+        for sy in scan_y0..=scan_y1 {
+            let row = sy * w;
+            for sx in scan_x0..=scan_x1 {
+                let idx = row + sx;
+                if visited[idx] != 1 {
+                    continue;
+                }
+                let pi = idx * 4;
+                if layer.pixels[pi..pi + 4] != start {
+                    if let Some((new_px, _)) = dehalo_opaque_boundary_pixel(
+                        &layer.pixels,
+                        &visited,
+                        w,
+                        h,
+                        sx,
+                        sy,
+                        start,
+                        fill_bg_rgb,
+                    ) {
+                        fringe_updates.push((idx, new_px));
+                        visited[idx] = 4;
+                    }
+                }
+            }
+        }
+    }
+
+    // Write interior filled pixels.
+    for sy in scan_y0..=scan_y1 {
+        let row = sy * w;
+        for sx in scan_x0..=scan_x1 {
+            let idx = row + sx;
+            if visited[idx] != 1 {
+                continue;
+            }
+            let pi = idx * 4;
+            if start[3] == 0 && tolerance > 0 && layer.pixels[pi + 3] > 0 && layer.pixels[pi + 3] < 255
+            {
+                let orig = [
+                    layer.pixels[pi],
+                    layer.pixels[pi + 1],
+                    layer.pixels[pi + 2],
+                    layer.pixels[pi + 3],
+                ];
+                let out = blend_dst_over_premul(orig, fill_premul);
+                layer.pixels[pi..pi + 4].copy_from_slice(&out);
+            } else if fill_premul[3] == 255 {
+                layer.pixels[pi..pi + 4].copy_from_slice(&fill_premul);
+            } else {
+                blend_premul_pixel_int(&mut layer.pixels[pi..pi + 4], fill_premul);
+            }
+        }
+    }
+
+    // Apply antialiased fringe updates.
+    for (idx, px) in fringe_updates {
+        let pi = idx * 4;
+        layer.pixels[pi..pi + 4].copy_from_slice(&px);
+    }
+
+    Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
 }
 
 pub fn copy_rect(layer: &Layer, x: i32, y: i32, rw: i32, rh: i32) -> Vec<u8> {
@@ -2115,5 +2419,126 @@ mod tests {
             assert_eq!(px[3], expected[3], "double-blend at ({x},8): {px:?}");
             assert_eq!(px, expected, "at ({x},8)");
         }
+    }
+
+    #[test]
+    fn t24_flood_fill_eliminates_antialiased_gaps_and_preserves_crisp_lines() {
+        // 1. Tilted antialiased black box on opaque white (mirrors brush/line-art fill).
+        let mut layer = Layer::new(100, 80, "aa_opaque");
+        layer.pixels.fill(255);
+        let mut cache = BrushStampCache::new();
+        let corners = [
+            (18.0, 12.0),
+            (84.0, 13.5),
+            (81.0, 68.0),
+            (15.0, 62.0),
+        ];
+        for i in 0..4 {
+            let (x0, y0) = corners[i];
+            let (x1, y1) = corners[(i + 1) % 4];
+            draw_line_capsule(
+                &mut layer,
+                x0,
+                y0,
+                x1,
+                y1,
+                3.0,
+                0.85,
+                [0, 0, 0, 255],
+                false,
+                None,
+                &mut cache,
+            );
+        }
+
+        let orange = [245, 115, 20, 255];
+        let dirty = flood_fill(&mut layer, 50, 40, orange, 32, None);
+        assert!(dirty.is_some());
+
+        // Save zoomed preview for visual inspection.
+        let scale = 6u32;
+        let mut img = image::RgbaImage::new(layer.width * scale, layer.height * scale);
+        for y in 0..layer.height {
+            for x in 0..layer.width {
+                let p = layer.pixel_premul(x, y);
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        img.put_pixel(x * scale + dx, y * scale + dy, image::Rgba(p));
+                    }
+                }
+            }
+        }
+        let dir = std::path::Path::new("target/test-screenshots");
+        let _ = std::fs::create_dir_all(dir);
+        let _ = img.save(dir.join("fill_antialiased_check.png"));
+
+        // Inside the box: zero bright neutral-gray/white halo gaps!
+        for y in 17..60 {
+            for x in 22..78 {
+                let p = layer.pixel_premul(x, y);
+                let is_bright_neutral_gap =
+                    p[0] > 90 && (p[0] as i32 - p[2] as i32).abs() < 25;
+                assert!(
+                    !is_bright_neutral_gap,
+                    "left bright gray gap pixel at ({x},{y}): {p:?}"
+                );
+            }
+        }
+        // Exterior must remain pure white (zero bleed through black outline).
+        assert_eq!(layer.pixel_premul(2, 2), [255, 255, 255, 255]);
+        assert_eq!(layer.pixel_premul(95, 75), [255, 255, 255, 255]);
+
+        // Re-filling orange -> blue should also leave zero orange halo.
+        let blue = [30, 120, 240, 255];
+        assert!(flood_fill(&mut layer, 50, 40, blue, 32, None).is_some());
+        for y in 17..60 {
+            for x in 22..78 {
+                let p = layer.pixel_premul(x, y);
+                let is_orange_halo = p[0] > 120 && p[2] < 60;
+                assert!(
+                    !is_orange_halo,
+                    "left orange halo after re-fill at ({x},{y}): {p:?}"
+                );
+            }
+        }
+
+        // 2. Crisp 1px pixel-art outline must stay untouched with zero bleed.
+        let mut crisp = Layer::new(12, 12, "crisp");
+        crisp.pixels.fill(255);
+        for i in 3..=8 {
+            for (x, y) in [(i, 3), (i, 8), (3, i), (8, i)] {
+                let idx = crisp.idx(x, y);
+                crisp.pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        assert!(flood_fill(&mut crisp, 5, 5, orange, 32, None).is_some());
+        assert_eq!(crisp.pixel_premul(5, 5), orange);
+        assert_eq!(crisp.pixel_premul(3, 5), [0, 0, 0, 255]);
+        assert_eq!(crisp.pixel_premul(2, 5), [255, 255, 255, 255]);
+
+        // 3. Transparent layer with antialiased black border: zero faint transparent gap.
+        let mut trans = Layer::new(60, 60, "aa_trans");
+        draw_rect_outline(
+            &mut trans,
+            10.0,
+            10.0,
+            50.0,
+            50.0,
+            2.5,
+            0.7,
+            [0, 0, 0, 255],
+            false,
+            false,
+            None,
+            &mut cache,
+        );
+        assert!(flood_fill(&mut trans, 30, 30, orange, 32, None).is_some());
+        for y in 14..47 {
+            for x in 14..47 {
+                let p = trans.pixel_premul(x, y);
+                assert_eq!(p[3], 255, "transparent gap left at ({x},{y}): {p:?}");
+            }
+        }
+        assert_eq!(trans.pixel_premul(2, 2), [0, 0, 0, 0]);
     }
 }
