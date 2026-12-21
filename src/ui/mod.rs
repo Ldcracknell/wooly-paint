@@ -2374,4 +2374,74 @@ mod visual_tests {
             );
         }
     }
+
+    fn save_zoomed_crop(image: &image::RgbaImage, rect: egui::Rect, scale: u32, name: &str) {
+        let max_x = image.width() as f32;
+        let max_y = image.height() as f32;
+        let x0 = rect.left().floor().clamp(0.0, max_x - 1.0) as u32;
+        let y0 = rect.top().floor().clamp(0.0, max_y - 1.0) as u32;
+        let x1 = rect.right().ceil().clamp((x0 + 1) as f32, max_x) as u32;
+        let y1 = rect.bottom().ceil().clamp((y0 + 1) as f32, max_y) as u32;
+        let cw = x1 - x0;
+        let ch = y1 - y0;
+        let mut out = image::RgbaImage::new(cw * scale, ch * scale);
+        for y in 0..ch {
+            for x in 0..cw {
+                let px = *image.get_pixel(x0 + x, y0 + y);
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        out.put_pixel(x * scale + dx, y * scale + dy, px);
+                    }
+                }
+            }
+        }
+        save_png(&out, name);
+    }
+
+    #[test]
+    fn qa_fg_bg_swatch_overlap_and_selection() {
+        use crate::state::ColorSlot;
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        state.fg = [255, 65, 65, 255];
+        state.bg = [229, 165, 110, 255];
+        state.picker_target = ColorSlot::Left;
+
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+
+        let fg_rect = harness.state().color_panel.last_fg_rect();
+        let bg_rect = harness.state().color_panel.last_bg_rect();
+        assert!(fg_rect.is_positive() && bg_rect.is_positive());
+
+        // Click exposed bottom-right of BG swatch.
+        let bg_only = egui::pos2(bg_rect.right() - 4.0, bg_rect.bottom() - 4.0);
+        assert!(!fg_rect.contains(bg_only));
+        pointer_click(&mut harness, bg_only);
+        assert_eq!(
+            harness.state().state.picker_target,
+            ColorSlot::Right,
+            "clicking exposed BG area must select BG"
+        );
+        let bg_active_img = harness.render().expect("render fg/bg with bg active");
+        let crop_rect = fg_rect.union(bg_rect).expand(8.0);
+        save_zoomed_crop(&bg_active_img, crop_rect, 4, "wooly_fg_bg_bg_active.png");
+
+        // Click overlapped corner: front FG swatch must win.
+        let overlap = fg_rect.intersect(bg_rect);
+        assert!(overlap.is_positive(), "FG and BG should overlap slightly");
+        pointer_click(&mut harness, overlap.center());
+        assert_eq!(
+            harness.state().state.picker_target,
+            ColorSlot::Left,
+            "front FG swatch must win overlap click priority"
+        );
+
+        // Semi-transparent swatches: verify rounded checkerboard renders without corner bleed.
+        harness.state_mut().state.fg[3] = 140;
+        harness.state_mut().state.bg[3] = 140;
+        harness.run_steps(3);
+        let alpha_img = harness.render().expect("render fg/bg with alpha");
+        save_zoomed_crop(&alpha_img, crop_rect, 4, "wooly_fg_bg_alpha.png");
+    }
 }

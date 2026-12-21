@@ -9,8 +9,10 @@ use egui::{
     Color32, ColorImage, CornerRadius, PointerButton, Sense, Stroke, StrokeKind, TextureOptions, Vec2,
 };
 
-const FG_BG_BOX: f32 = 36.0;
-const SWATCH_SLOT: f32 = 22.0;
+const FG_BG_BOX_W: f32 = 42.0;
+const FG_BG_BOX_H: f32 = 38.0;
+const SWATCH_SLOT: f32 = 21.0;
+const SWATCH_PAD: f32 = 3.0;
 const PALETTE_SWATCH: f32 = 18.0;
 const PALETTE_GAP: f32 = 4.0;
 const SLIDER_H: f32 = 20.0;
@@ -53,6 +55,11 @@ pub struct ColorPanelState {
     sv_texture: Option<egui::TextureHandle>,
     sv_hue: f64,
     bar_textures: [Option<egui::TextureHandle>; 4],
+    checker_texture: Option<egui::TextureHandle>,
+    #[cfg(test)]
+    last_fg_rect: egui::Rect,
+    #[cfg(test)]
+    last_bg_rect: egui::Rect,
     #[cfg(test)]
     last_sv_rect: egui::Rect,
     #[cfg(test)]
@@ -84,6 +91,11 @@ impl ColorPanelState {
             sv_texture: None,
             sv_hue: f64::NAN,
             bar_textures: [None, None, None, None],
+            checker_texture: None,
+            #[cfg(test)]
+            last_fg_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_bg_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             last_sv_rect: egui::Rect::NOTHING,
             #[cfg(test)]
@@ -93,6 +105,16 @@ impl ColorPanelState {
             #[cfg(test)]
             last_used_rect: egui::Rect::NOTHING,
         }
+    }
+
+    #[cfg(test)]
+    pub fn last_fg_rect(&self) -> egui::Rect {
+        self.last_fg_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_bg_rect(&self) -> egui::Rect {
+        self.last_bg_rect
     }
 
     #[cfg(test)]
@@ -251,6 +273,7 @@ impl ColorPanelState {
         theme: &ThemeColors,
     ) -> ColorPanelAction {
         self.sync_from_state(state);
+        self.ensure_checker_texture(ui.ctx());
         let mut action = ColorPanelAction::None;
 
         let content_w = ui.available_width().floor().max(120.0);
@@ -349,72 +372,77 @@ impl ColorPanelState {
         theme: &ThemeColors,
         content_w: f32,
     ) {
+        let checker = self.checker_texture.clone();
         ui.allocate_ui_with_layout(
-            Vec2::new(content_w, FG_BG_BOX + 4.0),
+            Vec2::new(content_w, 40.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = ROW_GAP;
-                ui.add_space(2.0);
                 let (box_rect, box_resp) =
-                    ui.allocate_exact_size(Vec2::splat(FG_BG_BOX), Sense::hover());
-                let fg_rect = egui::Rect::from_min_size(box_rect.min, Vec2::splat(SWATCH_SLOT));
+                    ui.allocate_exact_size(Vec2::new(FG_BG_BOX_W, FG_BG_BOX_H), Sense::hover());
+                let inner = box_rect.shrink(SWATCH_PAD);
+                let fg_rect = egui::Rect::from_min_size(inner.min, Vec2::splat(SWATCH_SLOT));
                 let bg_rect = egui::Rect::from_min_size(
                     egui::pos2(
-                        box_rect.right() - SWATCH_SLOT,
-                        box_rect.bottom() - SWATCH_SLOT,
+                        inner.right() - SWATCH_SLOT,
+                        inner.bottom() - SWATCH_SLOT,
                     ),
                     Vec2::splat(SWATCH_SLOT),
                 );
-
-                paint_checkerboard(ui.painter(), fg_rect, 4.0);
-                paint_checkerboard(ui.painter(), bg_rect, 4.0);
-                ui.painter()
-                    .rect_filled(bg_rect, CornerRadius::same(4), rgba_color(state.bg));
-                ui.painter()
-                    .rect_filled(fg_rect, CornerRadius::same(4), rgba_color(state.fg));
-                ui.painter().rect_stroke(
-                    bg_rect,
-                    CornerRadius::same(4),
-                    Stroke::new(1.0, theme.border_strong),
-                    StrokeKind::Inside,
-                );
-                ui.painter().rect_stroke(
-                    fg_rect,
-                    CornerRadius::same(4),
-                    Stroke::new(1.0, theme.border_strong),
-                    StrokeKind::Inside,
-                );
-                let highlight = Stroke::new(1.5, theme.accent);
-                match state.picker_target {
-                    ColorSlot::Left => {
-                        ui.painter().rect_stroke(
-                            fg_rect,
-                            CornerRadius::same(4),
-                            highlight,
-                            StrokeKind::Outside,
-                        );
-                    }
-                    ColorSlot::Right => {
-                        ui.painter().rect_stroke(
-                            bg_rect,
-                            CornerRadius::same(4),
-                            highlight,
-                            StrokeKind::Outside,
-                        );
-                    }
+                #[cfg(test)]
+                {
+                    self.last_fg_rect = fg_rect;
+                    self.last_bg_rect = bg_rect;
                 }
 
-                let fg_id = box_resp.id.with("fg_slot");
+                // Register BG first and FG second so the front FG swatch wins the overlap.
                 let bg_id = box_resp.id.with("bg_slot");
-                let fg_click = ui.interact(fg_rect, fg_id, Sense::click());
+                let fg_id = box_resp.id.with("fg_slot");
                 let bg_click = ui.interact(bg_rect, bg_id, Sense::click());
+                let fg_click = ui.interact(fg_rect, fg_id, Sense::click());
+                let fg_hovered = fg_click.hovered();
+                let bg_hovered = bg_click.hovered() && !fg_hovered;
+
+                // 1. BG swatch (back layer), including its active ring so it tucks behind FG.
+                paint_slot_swatch(
+                    ui,
+                    bg_rect,
+                    state.bg,
+                    state.picker_target == ColorSlot::Right,
+                    bg_hovered,
+                    checker.as_ref(),
+                    theme,
+                );
+
+                // 2. Knockout halo behind FG so FG cleanly separates from BG and BG's ring.
+                let (halo_expand, halo_radius) = if state.picker_target == ColorSlot::Left {
+                    (3.0, 7)
+                } else {
+                    (2.0, 6)
+                };
+                ui.painter().rect_filled(
+                    fg_rect.expand(halo_expand),
+                    CornerRadius::same(halo_radius),
+                    theme.bg_base,
+                );
+
+                // 3. FG swatch (front layer).
+                paint_slot_swatch(
+                    ui,
+                    fg_rect,
+                    state.fg,
+                    state.picker_target == ColorSlot::Left,
+                    fg_hovered,
+                    checker.as_ref(),
+                    theme,
+                );
+
                 if fg_click.clicked() {
                     state.picker_target = ColorSlot::Left;
                     self.hex_editing = false;
                     self.hex_buf = format_hex(state.fg);
                     sync_picker_hue(state, self.fg_hsv.0);
-                }
-                if bg_click.clicked() {
+                } else if bg_click.clicked() {
                     state.picker_target = ColorSlot::Right;
                     self.hex_editing = false;
                     self.hex_buf = format_hex(state.bg);
@@ -551,6 +579,7 @@ impl ColorPanelState {
         content_w: f32,
     ) -> (ColorPanelAction, f32) {
         let mut action = ColorPanelAction::None;
+        let checker = self.checker_texture.clone();
         state.palette_book.clamp_active();
         let colors = state.palette_book.active_colors().to_vec();
         let (cols, swatch) = palette_grid_metrics(content_w);
@@ -578,7 +607,15 @@ impl ColorPanelState {
                     if idx < colors.len() {
                         let color = colors[idx];
                         let id = ui.scope_id().with(("pal_swatch", idx));
-                        let resp = paint_swatch_in_rect(ui, id, tile_rect, color, 3.0, theme);
+                        let resp = paint_swatch_in_rect(
+                            ui,
+                            id,
+                            tile_rect,
+                            color,
+                            3.0,
+                            checker.as_ref(),
+                            theme,
+                        );
                         if resp.clicked() {
                             state.picker_target = ColorSlot::Left;
                             self.apply_rgba_to_slot(state, ColorSlot::Left, color);
@@ -908,6 +945,28 @@ impl ColorPanelState {
         }
     }
 
+    fn ensure_checker_texture(&mut self, ctx: &egui::Context) {
+        if self.checker_texture.is_some() {
+            return;
+        }
+        const SIZE: usize = 32;
+        const CELL: usize = 4;
+        let mut pixels = Vec::with_capacity(SIZE * SIZE);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let c = if ((x / CELL) + (y / CELL)) & 1 == 0 {
+                    CHECKER_LIGHT
+                } else {
+                    CHECKER_DARK
+                };
+                pixels.push(c);
+            }
+        }
+        let image = ColorImage::new([SIZE, SIZE], pixels);
+        self.checker_texture =
+            Some(ctx.load_texture("wooly_swatch_checker", image, TextureOptions::NEAREST));
+    }
+
     fn ensure_sv_texture(&mut self, ctx: &egui::Context, hue: f64) {
         if self.sv_texture.is_some() && (self.sv_hue - hue).abs() < 1e-6 {
             return;
@@ -977,6 +1036,7 @@ impl ColorPanelState {
         let top_y = ui.next_widget_position().y;
         widgets::section_label(ui, theme, "LAST USED");
         let recents = state.recent_colors.clone();
+        let checker = self.checker_texture.clone();
         let cols = ((content_w + PALETTE_GAP) / (swatch + PALETTE_GAP))
             .floor()
             .max(1.0) as usize;
@@ -1003,7 +1063,15 @@ impl ColorPanelState {
                         egui::pos2(x1, row_rect.bottom()),
                     );
                     let id = ui.scope_id().with(("recent_swatch", idx));
-                    let resp = paint_swatch_in_rect(ui, id, tile_rect, color, 3.0, theme);
+                    let resp = paint_swatch_in_rect(
+                        ui,
+                        id,
+                        tile_rect,
+                        color,
+                        3.0,
+                        checker.as_ref(),
+                        theme,
+                    );
                     if resp.clicked() {
                         state.picker_target = ColorSlot::Left;
                         self.apply_rgba_to_slot(state, ColorSlot::Left, color);
@@ -1220,28 +1288,57 @@ fn hsv_from_external_rgb(rgba: [u8; 4], previous: (f64, f64, f64)) -> (f64, f64,
     (h, s, v)
 }
 
-fn paint_checkerboard(painter: &egui::Painter, rect: egui::Rect, cell: f32) {
-    painter.rect_filled(rect, CornerRadius::same(3), CHECKER_LIGHT);
-    let mut y = rect.top();
-    let mut row = 0i32;
-    while y < rect.bottom() {
-        let mut x = rect.left();
-        let mut col = 0i32;
-        let y2 = (y + cell).min(rect.bottom());
-        while x < rect.right() {
-            if (row + col) % 2 == 1 {
-                let x2 = (x + cell).min(rect.right());
-                painter.rect_filled(
-                    egui::Rect::from_min_max(egui::pos2(x, y), egui::pos2(x2, y2)),
-                    0.0,
-                    CHECKER_DARK,
-                );
-            }
-            x += cell;
-            col += 1;
-        }
-        y += cell;
-        row += 1;
+fn paint_rounded_checkerboard(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    radius: u8,
+    checker: Option<&egui::TextureHandle>,
+) {
+    let Some(tex) = checker else {
+        return;
+    };
+    let uv = egui::Rect::from_min_max(
+        egui::pos2(0.0, 0.0),
+        egui::pos2((rect.width() / 32.0).min(1.0), (rect.height() / 32.0).min(1.0)),
+    );
+    egui::Image::from_texture(tex)
+        .uv(uv)
+        .corner_radius(CornerRadius::same(radius))
+        .paint_at(ui, rect);
+}
+
+fn paint_slot_swatch(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    color: [u8; 4],
+    active: bool,
+    hovered: bool,
+    checker: Option<&egui::TextureHandle>,
+    theme: &ThemeColors,
+) {
+    if color[3] < 255 {
+        paint_rounded_checkerboard(ui, rect, 4, checker);
+    }
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(4), rgba_color(color));
+    let border = if hovered {
+        theme.text_secondary
+    } else {
+        theme.border_strong
+    };
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    if active {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(5),
+            Stroke::new(1.5, theme.accent),
+            StrokeKind::Outside,
+        );
     }
 }
 
@@ -1251,15 +1348,19 @@ fn paint_swatch_in_rect(
     rect: egui::Rect,
     color: [u8; 4],
     radius: f32,
+    checker: Option<&egui::TextureHandle>,
     theme: &ThemeColors,
 ) -> egui::Response {
     let resp = ui.interact(rect, id, Sense::click());
-    paint_checkerboard(ui.painter(), rect, 4.0);
+    let r = radius as u8;
+    if color[3] < 255 {
+        paint_rounded_checkerboard(ui, rect, r, checker);
+    }
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(radius as u8), rgba_color(color));
+        .rect_filled(rect, CornerRadius::same(r), rgba_color(color));
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(radius as u8),
+        CornerRadius::same(r),
         Stroke::new(1.0, theme.border_subtle),
         StrokeKind::Inside,
     );
