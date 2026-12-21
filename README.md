@@ -68,6 +68,12 @@ A small raster paint program for the desktop, built with [egui](https://github.c
 - **Settings**: custom keyboard shortcuts for tools (Keybinds)
 - **Updates**: official **Linux x86_64** and **Windows x86_64** release bundles can check GitHub Releases from **Settings → Check for Updates…** (including optional self-update where supported)
 
+## Rendering and memory
+
+The default compositor uses the CPU, with automatic AVX2 acceleration for Normal blending on supported x86 processors. To try GPU layer compositing, launch with `WOOLY_PAINT_GPU=1 cargo run --release` or set `WOOLY_PAINT_GPU=1` before starting the installed app. This is separate from wgpu window rendering. The optional compute path keeps a copy of the active layer stack in GPU memory and is limited to Normal-blend documents with 2–256 layers, a 512 MiB texture budget and the adapter's size limits. Other documents use the CPU. Saving always uses the CPU document.
+
+Layers use shared 64×64 tiles. Undo stores reversible, compressed pixel changes, with a 64-step and 256 MiB per-tab history budget. A 512 MiB combined history budget trims background tabs first. A single oversized newest edit remains undoable. These limits apply to history, not total RAM.
+
 ## Prebuilt binaries
 
 GitHub Actions builds installable bundles on every run of the **Release build** workflow:

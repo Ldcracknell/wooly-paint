@@ -301,7 +301,7 @@ pub fn resize_document_with_anchor(
 ) {
     let new_w = new_w.max(1);
     let new_h = new_h.max(1);
-    let Some(new_len) = (new_w as usize)
+    let Some(_) = (new_w as usize)
         .checked_mul(new_h as usize)
         .and_then(|n| n.checked_mul(4))
     else {
@@ -314,41 +314,7 @@ pub fn resize_document_with_anchor(
     let dy = anchor_offset(old_h, new_h, anchor.align_y());
     let fill_px = fill_premul(fill, bg_straight);
 
-    for (layer_idx, layer) in doc.layers.iter_mut().enumerate() {
-        let layer_fill = if layer_idx == 0 {
-            fill_px
-        } else {
-            [0, 0, 0, 0]
-        };
-        let mut next = vec![0u8; new_len];
-        if layer_fill != [0, 0, 0, 0] {
-            for px in next.chunks_exact_mut(4) {
-                px.copy_from_slice(&layer_fill);
-            }
-        }
-        for y in 0..new_h {
-            let src_y = y as i32 - dy;
-            if src_y < 0 || src_y >= old_h as i32 {
-                continue;
-            }
-            for x in 0..new_w {
-                let src_x = x as i32 - dx;
-                if src_x < 0 || src_x >= old_w as i32 {
-                    continue;
-                }
-                let si = layer.idx(src_x as u32, src_y as u32);
-                let di = ((y * new_w + x) * 4) as usize;
-                if si + 4 <= layer.pixels.len() && di + 4 <= next.len() {
-                    next[di..di + 4].copy_from_slice(&layer.pixels[si..si + 4]);
-                }
-            }
-        }
-        layer.pixels = next.into();
-        layer.width = new_w;
-        layer.height = new_h;
-    }
-    doc.width = new_w;
-    doc.height = new_h;
+    doc.resize_canvas_offset(new_w, new_h, dx, dy, fill_px);
 }
 
 /// Assign `key` to `tool` in a keybind draft. Rejects `[` / `]` and clears duplicates.

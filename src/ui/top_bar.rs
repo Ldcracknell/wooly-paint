@@ -656,7 +656,8 @@ pub fn show_status_hud(
                     .color(theme.text_muted),
             );
             if io.is_saving_tab(state.active_tab_id) {
-                ui.spinner();
+                // The I/O worker requests a repaint on completion.
+                ui.label(egui::RichText::new("Saving…").size(11.0).color(theme.text_secondary));
             }
             if let Some(msg) = toast {
                 ui.label(

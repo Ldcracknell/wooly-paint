@@ -1,7 +1,8 @@
 use crate::document::composite::div255;
+use crate::document::pixels::{LayerPixels, SIDE};
 use crate::document::Layer;
-use crate::selection::Selection;
-use std::collections::HashSet;
+use crate::selection::{RegionMask, Selection};
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolKind {
@@ -99,14 +100,71 @@ fn clip_dirty_to_layer(layer: &Layer, x: i32, y: i32, w: i32, h: i32) -> Option<
     }
 }
 
-/// Precomputed integer loop bounds + optional region mask pointer so `Selection::Rect` clipping
-/// costs zero branches per pixel and `Selection::Region` uses a direct slice index.
+/// Precompute rectangular clipping; skip gaps in sparse region clips by row.
 struct ClipLoopBounds<'a> {
     x0: i32,
     y0: i32,
     x1: i32,
     y1: i32,
-    mask: Option<(&'a [u8], usize)>,
+    mask: Option<&'a RegionMask>,
+}
+
+impl ClipLoopBounds<'_> {
+    fn spans(&self, y: i32, x0: i32, x1: i32) -> impl Iterator<Item = Range<i32>> + '_ {
+        let full = self.mask.is_none().then_some(x0..x1);
+        full.into_iter()
+            .chain(self.mask.into_iter().flat_map(move |mask| {
+                mask.spans(y as usize, x0 as usize, x1 as usize)
+                    .map(|(a, b, _)| a as i32..b as i32)
+            }))
+    }
+
+    fn paint_row(
+        &self,
+        layer: &mut Layer,
+        y: i32,
+        color: [u8; 4],
+        eraser: bool,
+        coverage: impl Fn(i32) -> u8,
+    ) {
+        let row = y as usize * layer.width as usize;
+        let mut alpha = [0; SIDE];
+        for span in self.spans(y, self.x0, self.x1) {
+            // Don't detach tiles in the empty interior of an outline or off a diagonal line.
+            for cols in tile_spans(span.start as usize..span.end as usize) {
+                if eraser && tile_is_clear(layer, cols.start, y as usize) {
+                    continue;
+                }
+                let mask = &mut alpha[..cols.len()];
+                for (a, x) in mask.iter_mut().zip(cols.clone()) {
+                    *a = coverage(x as i32);
+                }
+                if mask.iter().all(|&a| a == 0) {
+                    continue;
+                }
+                let range = (row + cols.start) * 4..(row + cols.end) * 4;
+                layer.pixels.edit(range, |_, dst| {
+                    for (px, &a) in dst.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter()) {
+                        apply_brush_pixel(px, color, a, eraser);
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Split a scanline before requesting mutable access so empty tiles can stay shared.
+fn tile_spans(mut cols: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+    std::iter::from_fn(move || {
+        let start = cols.next()?;
+        cols.start = cols.end.min(start + SIDE - start % SIDE);
+        Some(start..cols.start)
+    })
+}
+
+fn tile_is_clear(layer: &Layer, x: usize, y: usize) -> bool {
+    let tiles_per_row = (layer.width as usize).div_ceil(SIDE);
+    layer.pixels.is_clear(y / SIDE * tiles_per_row + x / SIDE)
 }
 
 fn clip_loop_bounds<'a>(
@@ -149,8 +207,8 @@ fn clip_loop_bounds<'a>(
                     bx1 = bx1.min(tx.saturating_add(tw));
                     by1 = by1.min(ty.saturating_add(th));
                 }
-                if m.len() == (*width as usize) * (*height as usize) {
-                    mask = Some((m.as_slice(), *width as usize));
+                if m.matches_size(*width as usize, *height as usize) {
+                    mask = Some(m.as_ref());
                 } else {
                     return None;
                 }
@@ -187,10 +245,7 @@ fn clip_allows_point(clip: Option<&Selection>, ix: i32, iy: i32) -> bool {
             if ix < 0 || iy < 0 || ix >= *width as i32 || iy >= *height as i32 {
                 return false;
             }
-            mask.get((iy as u32 * width + ix as u32) as usize)
-                .copied()
-                .unwrap_or(0)
-                != 0
+            mask.get(ix as usize, iy as usize) != 0
         }
     }
 }
@@ -444,37 +499,13 @@ fn stamp_circle_with_falloff(
     let y1 = y0 + mask.height;
 
     let bounds = clip_loop_bounds(w, h, x0, y0, x1, y1, clip)?;
-    let layer_stride = layer.width as usize * 4;
     let mask_w = mask.width as usize;
-    let pixels = &mut layer.pixels[..];
 
-    if let Some((clip_mask, clip_w)) = bounds.mask {
-        for iy in bounds.y0..bounds.y1 {
-            let mask_row = (iy - y0) as usize * mask_w;
-            let clip_row = iy as usize * clip_w;
-            let pix_row = iy as usize * layer_stride;
-            for ix in bounds.x0..bounds.x1 {
-                let aq = mask.alpha[mask_row + (ix - x0) as usize];
-                if aq == 0 || clip_mask[clip_row + ix as usize] == 0 {
-                    continue;
-                }
-                let i = pix_row + ix as usize * 4;
-                apply_brush_pixel(&mut pixels[i..i + 4], color, aq, eraser);
-            }
-        }
-    } else {
-        for iy in bounds.y0..bounds.y1 {
-            let mask_row = (iy - y0) as usize * mask_w;
-            let pix_row = iy as usize * layer_stride;
-            for ix in bounds.x0..bounds.x1 {
-                let aq = mask.alpha[mask_row + (ix - x0) as usize];
-                if aq == 0 {
-                    continue;
-                }
-                let i = pix_row + ix as usize * 4;
-                apply_brush_pixel(&mut pixels[i..i + 4], color, aq, eraser);
-            }
-        }
+    for iy in bounds.y0..bounds.y1 {
+        let mask_row = (iy - y0) as usize * mask_w;
+        bounds.paint_row(layer, iy, color, eraser, |ix| {
+            mask.alpha[mask_row + (ix - x0) as usize]
+        });
     }
     Some((
         bounds.x0,
@@ -563,20 +594,12 @@ pub fn draw_line_capsule(
     } else {
         0.0
     };
-    let layer_stride = layer.width as usize * 4;
     let falloff = &cache.falloff;
-    let pixels = &mut layer.pixels[..];
 
     for iy in bounds.y0..bounds.y1 {
         let py = iy as f64 + 0.5;
         let apy = py - y0;
-        let pix_row = iy as usize * layer_stride;
-        for ix in bounds.x0..bounds.x1 {
-            if let Some((clip_mask, clip_w)) = bounds.mask {
-                if clip_mask[iy as usize * clip_w + ix as usize] == 0 {
-                    continue;
-                }
-            }
+        bounds.paint_row(layer, iy, color, eraser, |ix| {
             let px = ix as f64 + 0.5;
             let apx = px - x0;
             let t = if inv_seg_len2 > 0.0 {
@@ -588,16 +611,11 @@ pub fn draw_line_capsule(
             let dy = apy - vy * t;
             let d2 = dx * dx + dy * dy;
             if d2 > r2 {
-                continue;
+                return 0;
             }
             let u = (1.0 - d2.sqrt() * inv_r).clamp(0.0, 1.0);
-            let aq = falloff.sample_u8(u);
-            if aq == 0 {
-                continue;
-            }
-            let i = pix_row + ix as usize * 4;
-            apply_brush_pixel(&mut pixels[i..i + 4], color, aq, eraser);
-        }
+            falloff.sample_u8(u)
+        });
     }
 
     Some((
@@ -754,49 +772,10 @@ pub fn stamp_square(
         clip,
     )?;
     let src = straight_to_premul_rgba(color[0], color[1], color[2], color[3]);
-    let inv = 255u32 - color[3] as u32;
-    let layer_stride = layer.width as usize * 4;
-    let pixels = &mut layer.pixels[..];
 
-    if let Some((clip_mask, clip_w)) = bounds.mask {
-        for iy in bounds.y0..bounds.y1 {
-            let clip_row = iy as usize * clip_w;
-            let pix_row = iy as usize * layer_stride;
-            for ix in bounds.x0..bounds.x1 {
-                if clip_mask[clip_row + ix as usize] == 0 {
-                    continue;
-                }
-                let i = pix_row + ix as usize * 4;
-                if eraser {
-                    if inv == 0 {
-                        pixels[i..i + 4].fill(0);
-                    } else {
-                        for c in 0..4 {
-                            pixels[i + c] = div255(pixels[i + c] as u32 * inv) as u8;
-                        }
-                    }
-                } else {
-                    blend_premul_pixel_int(&mut pixels[i..i + 4], src);
-                }
-            }
-        }
-    } else {
-        for iy in bounds.y0..bounds.y1 {
-            let pix_row = iy as usize * layer_stride;
-            for ix in bounds.x0..bounds.x1 {
-                let i = pix_row + ix as usize * 4;
-                if eraser {
-                    if inv == 0 {
-                        pixels[i..i + 4].fill(0);
-                    } else {
-                        for c in 0..4 {
-                            pixels[i + c] = div255(pixels[i + c] as u32 * inv) as u8;
-                        }
-                    }
-                } else {
-                    blend_premul_pixel_int(&mut pixels[i..i + 4], src);
-                }
-            }
+    for y in bounds.y0..bounds.y1 {
+        for span in bounds.spans(y, bounds.x0, bounds.x1) {
+            paint_square_span(layer, y, span, src, eraser);
         }
     }
     Some((
@@ -830,6 +809,12 @@ fn bresenham_visit(mut x0: i32, mut y0: i32, x1: i32, y1: i32, mut visit: impl F
     }
 }
 
+#[inline]
+fn read_pixel(pixels: &LayerPixels, idx: usize) -> [u8; 4] {
+    let at = idx * 4;
+    pixels[at..at + 4].try_into().unwrap()
+}
+
 fn unpremul_rgba(p: [u8; 4]) -> [u8; 4] {
     let a = p[3];
     if a == 0 {
@@ -855,36 +840,31 @@ fn colors_match_straight(a: [u8; 4], b: [u8; 4], tol: i32) -> bool {
         && (sa[3] as i32 - sb[3] as i32).abs() <= tol
 }
 
-fn paint_square_cell(
-    pixels: &mut [u8],
-    (width, height): (i32, i32),
-    ix: i32,
-    iy: i32,
-    color: [u8; 4],
-    eraser: bool,
-    clip: Option<&Selection>,
-) -> bool {
-    if ix < 0 || iy < 0 || ix >= width || iy >= height {
-        return false;
-    }
-    if !clip_allows_point(clip, ix, iy) {
-        return false;
-    }
-    let i = (iy as usize * width as usize + ix as usize) * 4;
-    let src = straight_to_premul_rgba(color[0], color[1], color[2], color[3]);
-    let inv = 255u32 - color[3] as u32;
+fn paint_square_span(layer: &mut Layer, y: i32, span: Range<i32>, src: [u8; 4], eraser: bool) {
+    let cols = span.start as usize..span.end as usize;
     if eraser {
-        if inv == 0 {
-            pixels[i..i + 4].fill(0);
-        } else {
-            for c in 0..4 {
-                pixels[i + c] = div255(pixels[i + c] as u32 * inv) as u8;
-            }
+        let inv = 255u32 - src[3] as u32;
+        if inv == 255 {
+            return;
         }
+        edit_nonclear(layer, y as usize, cols, |_, dst| {
+            if inv == 0 {
+                dst.fill(0);
+            } else {
+                for channel in dst {
+                    *channel = div255(*channel as u32 * inv) as u8;
+                }
+            }
+        });
     } else {
-        blend_premul_pixel_int(&mut pixels[i..i + 4], src);
+        let row = y as usize * layer.width as usize;
+        let range = (row + cols.start) * 4..(row + cols.end) * 4;
+        layer.pixels.edit(range, |_, dst| {
+            for px in dst.as_chunks_mut::<4>().0 {
+                blend_premul_pixel_int(px, src);
+            }
+        });
     }
-    true
 }
 
 pub fn stroke_line_square(
@@ -906,50 +886,154 @@ pub fn stroke_line_square(
     let p1x = x1.floor() as i32;
     let p1y = y1.floor() as i32;
     let s = (size.floor() as i32).max(1);
-    let skip_first = p0x != p1x || p0y != p1y;
-    let mut first = true;
-    let mut seen: HashSet<(i32, i32)> = HashSet::new();
-    let size = (layer.width as i32, layer.height as i32);
-    let pixels = &mut layer.pixels[..];
-    let mut min_x = i32::MAX;
-    let mut min_y = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_y = i32::MIN;
+    let before = (s - 1) / 2;
+    let after = s - before;
+    let bounds = clip_loop_bounds(
+        layer.width as i32,
+        layer.height as i32,
+        p0x.min(p1x).saturating_sub(before),
+        p0y.min(p1y).saturating_sub(before),
+        p0x.max(p1x).saturating_add(after),
+        p0y.max(p1y).saturating_add(after),
+        clip,
+    )?;
 
+    // Bresenham is monotone on both axes. Record only the horizontal extent
+    // of each center row that can reach the clip, excluding the first dab on drags.
+    let first_y = p0y.min(p1y).max(bounds.y0 - (after - 1));
+    let last_y = p0y.max(p1y).min((bounds.y1 - 1).saturating_add(before));
+    let mut centers = vec![(i32::MAX, i32::MIN); (last_y - first_y + 1) as usize];
+    let mut skip_first = p0x != p1x || p0y != p1y;
     bresenham_visit(p0x, p0y, p1x, p1y, |cx, cy| {
-        if first && skip_first {
-            first = false;
+        if skip_first {
+            skip_first = false;
             return;
         }
-        first = false;
-        let ax = cx;
-        let ay = cy;
-        let sx0 = ax - (s - 1) / 2;
-        let sy0 = ay - (s - 1) / 2;
-        for iy in sy0..sy0 + s {
-            for ix in sx0..sx0 + s {
-                if !seen.insert((ix, iy)) {
-                    continue;
-                }
-                if paint_square_cell(pixels, size, ix, iy, color, eraser, clip) {
-                    min_x = min_x.min(ix);
-                    min_y = min_y.min(iy);
-                    max_x = max_x.max(ix);
-                    max_y = max_y.max(iy);
-                }
-            }
+        if (first_y..=last_y).contains(&cy) {
+            let row = &mut centers[(cy - first_y) as usize];
+            row.0 = row.0.min(cx);
+            row.1 = row.1.max(cx);
         }
     });
 
-    if max_x < min_x {
-        None
-    } else {
-        Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    // Only the skipped endpoint can leave an empty center row. Every output
+    // row is a single interval: consecutive centers differ by at most one
+    // pixel, and the first and last contributing rows give its two extremes.
+    let first_y_used = first_y + i32::from(centers[0].0 > centers[0].1);
+    let last = centers[centers.len() - 1];
+    let last_y_used = last_y - i32::from(last.0 > last.1);
+    let src = straight_to_premul_rgba(color[0], color[1], color[2], color[3]);
+    let mut dirty = None;
+    for y in bounds.y0..bounds.y1 {
+        let top = first_y_used.max(y - (after - 1));
+        let bottom = last_y_used.min(y.saturating_add(before));
+        if top > bottom {
+            continue;
+        }
+        let a = centers[(top - first_y) as usize];
+        let b = centers[(bottom - first_y) as usize];
+        let left = bounds.x0.max(a.0.min(b.0).saturating_sub(before));
+        let right = bounds.x1.min(a.1.max(b.1).saturating_add(after));
+        if left >= right {
+            continue;
+        }
+        for span in bounds.spans(y, left, right) {
+            dirty = union_dirty(dirty, Some((span.start, y, span.end - span.start, 1)));
+            paint_square_span(layer, y, span, src, eraser);
+        }
+    }
+    dirty
+}
+
+/// Expand the AA frontier without a document- or bounding-box-sized visited mask.
+/// Only core pixels block expansion; selected fringe is re-evaluated on delete.
+struct Fringe {
+    seen: RegionMask,
+    pending: Vec<(usize, usize)>,
+    width: usize,
+    height: usize,
+}
+
+impl Fringe {
+    fn around_core(
+        mask: &RegionMask,
+        (width, height): (usize, usize),
+        (x0, y0, x1, y1): (usize, usize, usize, usize),
+    ) -> Self {
+        let mut fringe = Self {
+            seen: RegionMask::new(width, height),
+            pending: Vec::new(),
+            width,
+            height,
+        };
+        for y in y0..y1 {
+            for (a, b, value) in mask.spans(y, x0, x1) {
+                if value != 1 {
+                    continue;
+                }
+                if a > 0 {
+                    fringe.enqueue(mask, a - 1, y);
+                }
+                if b < width {
+                    fringe.enqueue(mask, b, y);
+                }
+                for ny in [y.wrapping_sub(1), y + 1] {
+                    if ny < height {
+                        mask.gaps(ny, a, b, true, |l, r| {
+                            for nx in l..r {
+                                fringe.enqueue(mask, nx, ny);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        fringe
+    }
+
+    fn enqueue(&mut self, mask: &RegionMask, x: usize, y: usize) {
+        if mask.get(x, y) != 1 && self.seen.get(x, y) == 0 {
+            self.seen.insert(y, x, x + 1, 1);
+            self.pending.push((x, y));
+        }
+    }
+
+    fn expand(&mut self, mask: &RegionMask, x: usize, y: usize) {
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx < self.width && ny < self.height {
+                self.enqueue(mask, nx, ny);
+            }
+        }
     }
 }
 
+/// Queue one seed per matching run, even when that run crosses a tile boundary.
+fn enqueue_matching_runs(
+    pixels: &LayerPixels,
+    y: usize,
+    cols: Range<usize>,
+    stack: &mut Vec<(usize, usize)>,
+    matches: impl Fn(usize, [u8; 4]) -> bool,
+) {
+    let mut in_span = false;
+    pixels.row(y, cols, false, |x, bytes| {
+        for (cx, &px) in (x..).zip(bytes.as_chunks::<4>().0) {
+            let ok = matches(cx, px);
+            if ok && !in_span {
+                stack.push((cx, y));
+            }
+            in_span = ok;
+        }
+    });
+}
+
 /// Connected pixels matching `layer[(x,y)]` within `tolerance` (straight RGBA).
-/// Does not modify the layer. Uses a fast scanline fill (O(H) stack instead of 4× per-pixel pushes).
+/// The selected scanlines double as the visited set; the layer stays immutable.
 /// When `tolerance > 0` on opaque or transparent seeds, extends a 2-ring antialiased fringe (`2`)
 /// up to the 50% coverage edge while keeping core pixels marked as `1`.
 pub fn flood_select_mask(
@@ -957,201 +1041,83 @@ pub fn flood_select_mask(
     x: u32,
     y: u32,
     tolerance: u8,
-) -> (Vec<u8>, Option<(i32, i32, i32, i32)>) {
+) -> (RegionMask, Option<DirtyRect>) {
     let w = layer.width as usize;
     let h = layer.height as usize;
-    let mut mask = vec![0u8; w * h];
+    let mut mask = RegionMask::new(w, h);
     if x >= layer.width || y >= layer.height {
         return (mask, None);
     }
     let start = layer.pixel_premul(x, y);
     let tol = tolerance as i32;
     let pixels = &layer.pixels;
-    let matches_at = |idx: usize| -> bool {
-        let p = idx * 4;
-        colors_match_straight(
-            [pixels[p], pixels[p + 1], pixels[p + 2], pixels[p + 3]],
-            start,
-            tol,
-        )
-    };
+    let matches_at = |idx| colors_match_straight(read_pixel(pixels, idx), start, tol);
 
-    let mut min_x = w as i32;
-    let mut min_y = h as i32;
-    let mut max_x = -1i32;
-    let mut max_y = -1i32;
-
-    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(256);
-    stack.push((x as usize, y as usize));
-
+    let mut stack = vec![(x as usize, y as usize)];
     while let Some((sx, sy)) = stack.pop() {
         let row = sy * w;
-        if mask[row + sx] != 0 || !matches_at(row + sx) {
+        if mask.get(sx, sy) != 0 {
             continue;
         }
+        // A previous visit would have claimed the entire matching run.
         let mut lx = sx;
-        while lx > 0 && mask[row + lx - 1] == 0 && matches_at(row + lx - 1) {
+        while lx > 0 && matches_at(row + lx - 1) {
             lx -= 1;
         }
         let mut rx = sx;
-        while rx + 1 < w && mask[row + rx + 1] == 0 && matches_at(row + rx + 1) {
+        while rx + 1 < w && matches_at(row + rx + 1) {
             rx += 1;
         }
-        mask[row + lx..=row + rx].fill(1);
-        min_x = min_x.min(lx as i32);
-        max_x = max_x.max(rx as i32);
-        min_y = min_y.min(sy as i32);
-        max_y = max_y.max(sy as i32);
+        mask.insert(sy, lx, rx + 1, 1);
 
         for ny in [sy.checked_sub(1), (sy + 1 < h).then_some(sy + 1)]
             .into_iter()
             .flatten()
         {
-            let nrow = ny * w;
-            let mut in_span = false;
-            for cx in lx..=rx {
-                let ok = mask[nrow + cx] == 0 && matches_at(nrow + cx);
-                if ok && !in_span {
-                    stack.push((cx, ny));
-                    in_span = true;
-                } else if !ok {
-                    in_span = false;
-                }
-            }
+            mask.gaps(ny, lx, rx + 1, false, |a, b| {
+                enqueue_matching_runs(pixels, ny, a..b, &mut stack, |_, px| {
+                    colors_match_straight(px, start, tol)
+                });
+            });
         }
-    }
-
-    if max_x < min_x {
-        return (mask, None);
     }
 
     if tolerance > 0 && (start[3] == 255 || start[3] == 0) {
-        let scan_x0 = min_x as usize;
-        let scan_y0 = min_y as usize;
-        let scan_x1 = max_x as usize;
-        let scan_y1 = max_y as usize;
-
-        let mut ring1: Vec<(usize, usize)> = Vec::new();
-        for sy in scan_y0..=scan_y1 {
-            let row = sy * w;
-            for sx in scan_x0..=scan_x1 {
-                if mask[row + sx] != 1 {
-                    continue;
-                }
-                let neighbors = [
-                    sx.checked_sub(1).map(|nx| (nx, sy)),
-                    (sx + 1 < w).then_some((sx + 1, sy)),
-                    sy.checked_sub(1).map(|ny| (sx, ny)),
-                    (sy + 1 < h).then_some((sx, sy + 1)),
-                ];
-                for (nx, ny) in neighbors.into_iter().flatten() {
-                    let nidx = ny * w + nx;
-                    if mask[nidx] == 0 {
-                        mask[nidx] = 3;
-                        ring1.push((nx, ny));
-                    }
-                }
-            }
-        }
-
-        let mut ring2: Vec<(usize, usize)> = Vec::new();
-        if start[3] == 255 {
-            for &(fx, fy) in &ring1 {
-                let idx = fy * w + fx;
-                let keep = matches!(
-                    estimate_opaque_boundary_coverage(&layer.pixels, &mask, w, h, fx, fy, start),
-                    Some((_, t)) if t < 0.50
-                );
+        let (x, y, bw, bh) = mask
+            .tight_bbox()
+            .expect("valid seed belongs to its own core");
+        let bounds = (x as usize, y as usize, (x + bw) as usize, (y + bh) as usize);
+        let mut fringe = Fringe::around_core(&mask, (w, h), bounds);
+        for ring in 1..=2 {
+            for (fx, fy) in std::mem::take(&mut fringe.pending) {
+                let keep = if start[3] == 255 {
+                    matches!(
+                        estimate_opaque_boundary_coverage(
+                            pixels, |nx, ny| mask.get(nx, ny) == 1, w, h, fx, fy, start,
+                        ),
+                        Some((_, t)) if t < 0.50
+                    )
+                } else {
+                    matches!(pixels[(fy * w + fx) * 4 + 3], 1..=127)
+                };
                 if keep {
-                    mask[idx] = 2;
-                    min_x = min_x.min(fx as i32);
-                    max_x = max_x.max(fx as i32);
-                    min_y = min_y.min(fy as i32);
-                    max_y = max_y.max(fy as i32);
-                    let neighbors = [
-                        fx.checked_sub(1).map(|nx| (nx, fy)),
-                        (fx + 1 < w).then_some((fx + 1, fy)),
-                        fy.checked_sub(1).map(|ny| (fx, ny)),
-                        (fy + 1 < h).then_some((fx, fy + 1)),
-                    ];
-                    for (nx, ny) in neighbors.into_iter().flatten() {
-                        let nidx = ny * w + nx;
-                        if mask[nidx] == 0 {
-                            mask[nidx] = 4;
-                            ring2.push((nx, ny));
-                        }
+                    mask.insert(fy, fx, fx + 1, 2);
+                    if ring == 1 {
+                        fringe.expand(&mask, fx, fy);
                     }
-                } else {
-                    mask[idx] = 0;
-                }
-            }
-            for &(fx, fy) in &ring2 {
-                let idx = fy * w + fx;
-                let keep = matches!(
-                    estimate_opaque_boundary_coverage(&layer.pixels, &mask, w, h, fx, fy, start),
-                    Some((_, t)) if t < 0.50
-                );
-                if keep {
-                    mask[idx] = 2;
-                    min_x = min_x.min(fx as i32);
-                    max_x = max_x.max(fx as i32);
-                    min_y = min_y.min(fy as i32);
-                    max_y = max_y.max(fy as i32);
-                } else {
-                    mask[idx] = 0;
-                }
-            }
-        } else {
-            for &(fx, fy) in &ring1 {
-                let idx = fy * w + fx;
-                let a = layer.pixels[idx * 4 + 3];
-                if a > 0 && a < 128 {
-                    mask[idx] = 2;
-                    min_x = min_x.min(fx as i32);
-                    max_x = max_x.max(fx as i32);
-                    min_y = min_y.min(fy as i32);
-                    max_y = max_y.max(fy as i32);
-                    let neighbors = [
-                        fx.checked_sub(1).map(|nx| (nx, fy)),
-                        (fx + 1 < w).then_some((fx + 1, fy)),
-                        fy.checked_sub(1).map(|ny| (fx, ny)),
-                        (fy + 1 < h).then_some((fx, fy + 1)),
-                    ];
-                    for (nx, ny) in neighbors.into_iter().flatten() {
-                        let nidx = ny * w + nx;
-                        if mask[nidx] == 0 {
-                            mask[nidx] = 4;
-                            ring2.push((nx, ny));
-                        }
-                    }
-                } else {
-                    mask[idx] = 0;
-                }
-            }
-            for &(fx, fy) in &ring2 {
-                let idx = fy * w + fx;
-                let a = layer.pixels[idx * 4 + 3];
-                if a > 0 && a < 128 {
-                    mask[idx] = 2;
-                    min_x = min_x.min(fx as i32);
-                    max_x = max_x.max(fx as i32);
-                    min_y = min_y.min(fy as i32);
-                    max_y = max_y.max(fy as i32);
-                } else {
-                    mask[idx] = 0;
                 }
             }
         }
     }
 
-    let bbox = Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1));
+    let bbox = mask.tight_bbox();
     (mask, bbox)
 }
 
 /// Uses `hint` when present (caller must guarantee it matches `mask`), else scans the mask.
 #[cfg(test)]
 pub fn region_tight_bbox_or_hint(
-    mask: &[u8],
+    mask: &RegionMask,
     width: u32,
     height: u32,
     hint: Option<(i32, i32, i32, i32)>,
@@ -1163,56 +1129,32 @@ pub fn region_tight_bbox_or_hint(
 }
 
 /// Tight integer bounds `(x, y, w, h)` of all non-zero mask cells.
-pub fn region_tight_bbox(mask: &[u8], width: u32, height: u32) -> Option<(i32, i32, i32, i32)> {
-    let w = width as i32;
-    let h = height as i32;
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = -1i32;
-    let mut max_y = -1i32;
-    for y in 0..height {
-        let row = (y * width) as usize;
-        for x in 0..width {
-            if mask[row + x as usize] != 0 {
-                let xi = x as i32;
-                let yi = y as i32;
-                min_x = min_x.min(xi);
-                min_y = min_y.min(yi);
-                max_x = max_x.max(xi);
-                max_y = max_y.max(yi);
-            }
-        }
-    }
-    if max_x < min_x {
+pub fn region_tight_bbox(mask: &RegionMask, width: u32, height: u32) -> Option<DirtyRect> {
+    if !mask.matches_size(width as usize, height as usize) {
         return None;
     }
-    Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    mask.tight_bbox()
 }
 
 /// Copy premultiplied RGBA from `layer` into a `bw`×`bh` buffer; only pixels where `mask` is non-zero at doc coords.
 pub fn copy_region_masked(
     layer: &Layer,
-    mask: &[u8],
+    mask: &RegionMask,
     bx: i32,
     by: i32,
     bw: i32,
     bh: i32,
 ) -> Vec<u8> {
-    let w = layer.width;
-    let h = layer.height;
-    let mut out = vec![0u8; (bw * bh * 4) as usize];
-    for row in 0..bh {
-        for col in 0..bw {
-            let sx = bx + col;
-            let sy = by + row;
-            let oi = ((row * bw + col) * 4) as usize;
-            if sx >= 0 && sy >= 0 && sx < w as i32 && sy < h as i32 {
-                let mi = (sy as u32 * w + sx as u32) as usize;
-                if mi < mask.len() && mask[mi] != 0 {
-                    let i = layer.idx(sx as u32, sy as u32);
-                    out[oi..oi + 4].copy_from_slice(&layer.pixels[i..i + 4]);
-                }
-            }
+    let mut out = vec![0; bw.max(0) as usize * bh.max(0) as usize * 4];
+    let Some((x, y, w, h)) = clip_dirty_to_layer(layer, bx, by, bw, bh) else {
+        return out;
+    };
+    for sy in y..y + h {
+        for (a, b, _) in mask.spans(sy as usize, x as usize, (x + w) as usize) {
+            let src = (sy as usize * layer.width as usize + a) * 4;
+            let dst = ((sy - by) as usize * bw as usize + (a as i32 - bx) as usize) * 4;
+            let len = (b - a) * 4;
+            layer.pixels.read_into(src, &mut out[dst..dst + len]);
         }
     }
     out
@@ -1220,52 +1162,39 @@ pub fn copy_region_masked(
 
 pub fn copy_region_selection(
     layer: &Layer,
-    mask: &[u8],
+    mask: &RegionMask,
     bx: i32,
     by: i32,
     bw: i32,
     bh: i32,
     seed_color: Option<[u8; 4]>,
 ) -> Vec<u8> {
-    let Some(start) = seed_color else {
-        return copy_region_masked(layer, mask, bx, by, bw, bh);
+    let mut out = copy_region_masked(layer, mask, bx, by, bw, bh);
+    let Some(start) = seed_color.filter(|s| s[3] == 255) else {
+        return out;
     };
-    if start[3] != 255 {
-        return copy_region_masked(layer, mask, bx, by, bw, bh);
-    }
-    let w = layer.width;
-    let h = layer.height;
-    let wu = w as usize;
-    let hu = h as usize;
-    let mut out = vec![0u8; (bw * bh * 4) as usize];
-    for row in 0..bh {
-        for col in 0..bw {
-            let sx = bx + col;
-            let sy = by + row;
-            let oi = ((row * bw + col) * 4) as usize;
-            if sx >= 0 && sy >= 0 && sx < w as i32 && sy < h as i32 {
-                let mi = (sy as u32 * w + sx as u32) as usize;
-                let mv = mask.get(mi).copied().unwrap_or(0);
-                if mv == 1 {
-                    let i = layer.idx(sx as u32, sy as u32);
-                    out[oi..oi + 4].copy_from_slice(&layer.pixels[i..i + 4]);
-                } else if mv == 2 {
-                    if let Some((_, t)) = estimate_opaque_boundary_coverage(
-                        &layer.pixels,
-                        mask,
-                        wu,
-                        hu,
-                        sx as usize,
-                        sy as usize,
-                        start,
-                    ) {
-                        let alpha = ((1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8;
-                        let px = straight_to_premul_rgba(start[0], start[1], start[2], alpha);
-                        out[oi..oi + 4].copy_from_slice(&px);
-                    } else {
-                        let i = layer.idx(sx as u32, sy as u32);
-                        out[oi..oi + 4].copy_from_slice(&layer.pixels[i..i + 4]);
-                    }
+    let Some((x, y, w, h)) = clip_dirty_to_layer(layer, bx, by, bw, bh) else {
+        return out;
+    };
+    for sy in y..y + h {
+        for (a, b, value) in mask.spans(sy as usize, x as usize, (x + w) as usize) {
+            if value != 2 {
+                continue;
+            }
+            for sx in a..b {
+                if let Some((_, t)) = estimate_opaque_boundary_coverage(
+                    &layer.pixels,
+                    |nx, ny| mask.get(nx, ny) == 1,
+                    layer.width as usize,
+                    layer.height as usize,
+                    sx,
+                    sy as usize,
+                    start,
+                ) {
+                    let alpha = ((1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let px = straight_to_premul_rgba(start[0], start[1], start[2], alpha);
+                    let oi = ((sy - by) as usize * bw as usize + (sx as i32 - bx) as usize) * 4;
+                    out[oi..oi + 4].copy_from_slice(&px);
                 }
             }
         }
@@ -1273,9 +1202,39 @@ pub fn copy_region_selection(
     out
 }
 
+/// Clearing an already transparent tile must not allocate a copy of it.
+fn edit_nonclear(
+    layer: &mut Layer,
+    y: usize,
+    cols: Range<usize>,
+    mut visit: impl FnMut(usize, &mut [u8]),
+) {
+    let width = layer.width as usize;
+    for part in tile_spans(cols) {
+        if !tile_is_clear(layer, part.start, y) {
+            let start = (y * width + part.start) * 4;
+            layer.pixels.edit(start..start + part.len() * 4, |_, dst| {
+                visit(part.start, dst);
+            });
+        }
+    }
+}
+
+fn apply_fringe_updates(pixels: &mut LayerPixels, updates: &[(usize, [u8; 4])]) {
+    for run in updates.chunk_by(|a, b| a.0 + 1 == b.0) {
+        let start = run[0].0 * 4;
+        pixels.edit(start..start + run.len() * 4, |at, dst| {
+            let src = &run[(at - start) / 4..];
+            for (px, &(_, color)) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                *px = color;
+            }
+        });
+    }
+}
+
 pub fn clear_region_masked_rect(
     layer: &mut Layer,
-    mask: &[u8],
+    mask: &RegionMask,
     bx: i32,
     by: i32,
     bw: i32,
@@ -1283,23 +1242,16 @@ pub fn clear_region_masked_rect(
 ) {
     let w = layer.width as usize;
     let h = layer.height as usize;
-    let expected = w * h;
-    if mask.len() != expected || bw <= 0 || bh <= 0 {
+    if !mask.matches_size(w, h) || bw <= 0 || bh <= 0 {
         return;
     }
     let x0 = bx.max(0) as usize;
     let y0 = by.max(0) as usize;
     let x1 = (bx + bw).min(layer.width as i32).max(0) as usize;
     let y1 = (by + bh).min(layer.height as i32).max(0) as usize;
-    let pixels = &mut layer.pixels[..];
     for y in y0..y1 {
-        let row = y * w;
-        for x in x0..x1 {
-            let mi = row + x;
-            if mask[mi] != 0 {
-                let i = mi * 4;
-                pixels[i..i + 4].fill(0);
-            }
+        for (a, b, _) in mask.spans(y, x0, x1) {
+            edit_nonclear(layer, y, a..b, |_, dst| dst.fill(0));
         }
     }
 }
@@ -1309,7 +1261,7 @@ pub fn clear_region_masked_rect(
 /// inside soft strokes leaves smooth semi-transparent edges instead of pale halo flecks.
 pub fn clear_region_selection(
     layer: &mut Layer,
-    mask: &[u8],
+    mask: &RegionMask,
     bx: i32,
     by: i32,
     bw: i32,
@@ -1322,7 +1274,7 @@ pub fn clear_region_selection(
     };
     let w = layer.width as usize;
     let h = layer.height as usize;
-    if mask.len() != w * h || bw <= 0 || bh <= 0 {
+    if !mask.matches_size(w, h) || bw <= 0 || bh <= 0 {
         return;
     }
     let x0 = bx.max(0) as usize;
@@ -1334,161 +1286,60 @@ pub fn clear_region_selection(
     }
 
     if start[3] == 255 {
-        let ex0 = x0.saturating_sub(3);
-        let ey0 = y0.saturating_sub(3);
-        let ex1 = (x1 + 3).min(w);
-        let ey1 = (y1 + 3).min(h);
-        let ew = ex1 - ex0;
-        let eh = ey1 - ey0;
-        let mut ring_state = vec![0u8; ew * eh];
-        let mut ring1: Vec<(usize, usize)> = Vec::new();
-
-        for sy in y0..y1 {
-            let row = sy * w;
-            for sx in x0..x1 {
-                if mask[row + sx] != 1 {
-                    continue;
-                }
-                let neighbors = [
-                    sx.checked_sub(1).map(|nx| (nx, sy)),
-                    (sx + 1 < w).then_some((sx + 1, sy)),
-                    sy.checked_sub(1).map(|ny| (sx, ny)),
-                    (sy + 1 < h).then_some((sx, sy + 1)),
-                ];
-                for (nx, ny) in neighbors.into_iter().flatten() {
-                    if nx < ex0 || nx >= ex1 || ny < ey0 || ny >= ey1 {
-                        continue;
-                    }
-                    let nidx = ny * w + nx;
-                    if mask[nidx] == 1 {
-                        continue;
-                    }
-                    let ridx = (ny - ey0) * ew + (nx - ex0);
-                    if ring_state[ridx] == 0 {
-                        ring_state[ridx] = 1;
-                        ring1.push((nx, ny));
-                    }
-                }
-            }
-        }
-
+        // Evaluate all three rings against the original layer before changing any pixels.
+        let mut fringe = Fringe::around_core(mask, (w, h), (x0, y0, x1, y1));
         let mut fringe_updates: Vec<(usize, [u8; 4])> = Vec::new();
-        let eval_fringe =
-            |pixels: &[u8], fx: usize, fy: usize, updates: &mut Vec<(usize, [u8; 4])>| {
+        for expand_below in [0.75, 0.55, 0.0] {
+            for (fx, fy) in std::mem::take(&mut fringe.pending) {
                 let idx = fy * w + fx;
-                if let Some((best_l, t)) =
-                    estimate_opaque_boundary_coverage(pixels, mask, w, h, fx, fy, start)
-                {
+                if let Some((best_l, t)) = estimate_opaque_boundary_coverage(
+                    &layer.pixels,
+                    |nx, ny| mask.get(nx, ny) == 1,
+                    w,
+                    h,
+                    fx,
+                    fy,
+                    start,
+                ) {
                     let alpha = (t * 255.0).round().clamp(0.0, 255.0) as u8;
                     let new_px = straight_to_premul_rgba(best_l[0], best_l[1], best_l[2], alpha);
-                    updates.push((idx, new_px));
-                    Some(t)
-                } else {
-                    if mask[idx] == 2 && pixels[idx * 4 + 3] == 255 {
-                        updates.push((idx, [0, 0, 0, 0]));
+                    fringe_updates.push((idx, new_px));
+                    if t < expand_below {
+                        fringe.expand(mask, fx, fy);
                     }
-                    None
-                }
-            };
-
-        let mut ring2: Vec<(usize, usize)> = Vec::new();
-        for &(fx, fy) in &ring1 {
-            if let Some(t) = eval_fringe(&layer.pixels, fx, fy, &mut fringe_updates) {
-                if t < 0.75 {
-                    let neighbors = [
-                        fx.checked_sub(1).map(|nx| (nx, fy)),
-                        (fx + 1 < w).then_some((fx + 1, fy)),
-                        fy.checked_sub(1).map(|ny| (fx, ny)),
-                        (fy + 1 < h).then_some((fx, fy + 1)),
-                    ];
-                    for (nx, ny) in neighbors.into_iter().flatten() {
-                        if nx < ex0 || nx >= ex1 || ny < ey0 || ny >= ey1 {
-                            continue;
-                        }
-                        if mask[ny * w + nx] == 1 {
-                            continue;
-                        }
-                        let ridx = (ny - ey0) * ew + (nx - ex0);
-                        if ring_state[ridx] == 0 {
-                            ring_state[ridx] = 2;
-                            ring2.push((nx, ny));
-                        }
-                    }
+                } else if mask.get(fx, fy) == 2 && layer.pixels[idx * 4 + 3] == 255 {
+                    fringe_updates.push((idx, [0; 4]));
                 }
             }
         }
 
-        let mut ring3: Vec<(usize, usize)> = Vec::new();
-        for &(fx, fy) in &ring2 {
-            if let Some(t) = eval_fringe(&layer.pixels, fx, fy, &mut fringe_updates) {
-                if t < 0.55 {
-                    let neighbors = [
-                        fx.checked_sub(1).map(|nx| (nx, fy)),
-                        (fx + 1 < w).then_some((fx + 1, fy)),
-                        fy.checked_sub(1).map(|ny| (fx, ny)),
-                        (fy + 1 < h).then_some((fx, fy + 1)),
-                    ];
-                    for (nx, ny) in neighbors.into_iter().flatten() {
-                        if nx < ex0 || nx >= ex1 || ny < ey0 || ny >= ey1 {
-                            continue;
-                        }
-                        if mask[ny * w + nx] == 1 {
-                            continue;
-                        }
-                        let ridx = (ny - ey0) * ew + (nx - ex0);
-                        if ring_state[ridx] == 0 {
-                            ring_state[ridx] = 3;
-                            ring3.push((nx, ny));
-                        }
-                    }
-                }
-            }
-        }
-
-        for &(fx, fy) in &ring3 {
-            let _ = eval_fringe(&layer.pixels, fx, fy, &mut fringe_updates);
-        }
-
-        // Safety fallback for any mask==2 pixel outside the reached rings (e.g. other layers).
-        for sy in y0..y1 {
-            let row = sy * w;
-            for sx in x0..x1 {
-                let idx = row + sx;
-                if mask[idx] == 2 {
-                    let ridx = (sy - ey0) * ew + (sx - ex0);
-                    if ring_state[ridx] == 0 && layer.pixels[idx * 4 + 3] == 255 {
-                        fringe_updates.push((idx, [0, 0, 0, 0]));
-                    }
-                }
-            }
-        }
-
-        let pixels = &mut layer.pixels[..];
         for y in y0..y1 {
-            let row = y * w;
-            for x in x0..x1 {
-                let mi = row + x;
-                if mask[mi] == 1 {
-                    let i = mi * 4;
-                    pixels[i..i + 4].fill(0);
-                }
+            for (a, b, value) in mask.spans(y, x0, x1) {
+                edit_nonclear(layer, y, a..b, |col, dst| {
+                    if value == 1 {
+                        dst.fill(0);
+                        return;
+                    }
+                    // Selected fringe outside the reached rings (e.g. on another layer).
+                    for (x, px) in (col..).zip(dst.as_chunks_mut::<4>().0) {
+                        if fringe.seen.get(x, y) == 0 && px[3] == 255 {
+                            px.fill(0);
+                        }
+                    }
+                });
             }
         }
-        for (idx, new_px) in fringe_updates {
-            let i = idx * 4;
-            pixels[i..i + 4].copy_from_slice(&new_px);
-        }
+        apply_fringe_updates(&mut layer.pixels, &fringe_updates);
     } else if start[3] == 0 {
-        let pixels = &mut layer.pixels[..];
         for y in y0..y1 {
-            let row = y * w;
-            for x in x0..x1 {
-                let mi = row + x;
-                let mv = mask[mi];
-                let i = mi * 4;
-                if mv == 1 || (mv == 2 && pixels[i + 3] == 255) {
-                    pixels[i..i + 4].fill(0);
-                }
+            for (a, b, value) in mask.spans(y, x0, x1) {
+                edit_nonclear(layer, y, a..b, |_, dst| {
+                    for px in dst.as_chunks_mut::<4>().0 {
+                        if value == 1 || px[3] == 255 {
+                            px.fill(0);
+                        }
+                    }
+                });
             }
         }
     } else {
@@ -1512,18 +1363,17 @@ fn blend_dst_over_premul(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
 /// Estimate whether an opaque boundary pixel `orig` is an antialiased transition between the
 /// seed background color `start` and a nearby non-core opaque stroke pixel `best_l`, returning
 /// `Some((best_l, t))` where `t` is the stroke coverage in `[0.0, 0.98)`.
-/// Only pixels where `core_mask[nidx] == 1` are skipped as core background.
+/// Only core pixels are skipped as background, not selected fringe.
 fn estimate_opaque_boundary_coverage(
-    pixels: &[u8],
-    core_mask: &[u8],
+    pixels: &LayerPixels,
+    is_core: impl Fn(usize, usize) -> bool,
     w: usize,
     h: usize,
     x: usize,
     y: usize,
     start: [u8; 4],
 ) -> Option<([u8; 4], f32)> {
-    let pi = (y * w + x) * 4;
-    let orig = [pixels[pi], pixels[pi + 1], pixels[pi + 2], pixels[pi + 3]];
+    let orig = read_pixel(pixels, y * w + x);
     if orig[3] != 255 {
         return None;
     }
@@ -1535,25 +1385,21 @@ fn estimate_opaque_boundary_coverage(
     let mut best_l = orig;
     let mut best_dist2: i32 = -1;
     for ny in y0..=y1 {
-        let nrow = ny * w;
-        for nx in x0..=x1 {
-            let nidx = nrow + nx;
-            if core_mask[nidx] == 1 {
-                continue;
+        pixels.row(ny, x0..x1 + 1, true, |col, bytes| {
+            for (nx, &px) in (col..).zip(bytes.as_chunks::<4>().0) {
+                if px[3] != 255 || is_core(nx, ny) {
+                    continue;
+                }
+                let dr = px[0] as i32 - start[0] as i32;
+                let dg = px[1] as i32 - start[1] as i32;
+                let db = px[2] as i32 - start[2] as i32;
+                let d2 = dr * dr + dg * dg + db * db;
+                if d2 > best_dist2 {
+                    best_dist2 = d2;
+                    best_l = px;
+                }
             }
-            let np = nidx * 4;
-            if pixels[np + 3] != 255 {
-                continue;
-            }
-            let dr = pixels[np] as i32 - start[0] as i32;
-            let dg = pixels[np + 1] as i32 - start[1] as i32;
-            let db = pixels[np + 2] as i32 - start[2] as i32;
-            let d2 = dr * dr + dg * dg + db * db;
-            if d2 > best_dist2 {
-                best_dist2 = d2;
-                best_l = [pixels[np], pixels[np + 1], pixels[np + 2], 255];
-            }
-        }
+        });
     }
     if best_dist2 < 16 * 16 {
         return None;
@@ -1591,7 +1437,7 @@ fn estimate_opaque_boundary_coverage(
 /// filled background color `start` and a nearby opaque stroke core `L`, and if so replace the
 /// `start` share with `fill_bg_rgb` while keeping the stroke's exact coverage `t`.
 fn dehalo_opaque_boundary_pixel(
-    pixels: &[u8],
+    pixels: &LayerPixels,
     visited: &[u8],
     w: usize,
     h: usize,
@@ -1600,7 +1446,15 @@ fn dehalo_opaque_boundary_pixel(
     start: [u8; 4],
     fill_bg_rgb: [u8; 3],
 ) -> Option<([u8; 4], f32)> {
-    let (best_l, t) = estimate_opaque_boundary_coverage(pixels, visited, w, h, x, y, start)?;
+    let (best_l, t) = estimate_opaque_boundary_coverage(
+        pixels,
+        |nx, ny| visited[ny * w + nx] == 1,
+        w,
+        h,
+        x,
+        y,
+        start,
+    )?;
     let inv = 1.0 - t;
     let nr = (t * best_l[0] as f32 + inv * fill_bg_rgb[0] as f32)
         .round()
@@ -1710,29 +1564,24 @@ pub fn flood_fill_with_scratch(
     let mut max_x = -1i32;
     let mut max_y = -1i32;
 
-    let can_fill = |pixels: &[u8], visited: &[u8], cx: usize, cy: usize| -> bool {
-        let idx = cy * w + cx;
-        if visited[idx] != 0 || !clip_allows_point(clip, cx as i32, cy as i32) {
-            return false;
-        }
-        let p = idx * 4;
-        colors_match_straight(
-            [pixels[p], pixels[p + 1], pixels[p + 2], pixels[p + 3]],
-            start,
-            tol,
-        )
+    let eligible = |visited: &[u8], cx: usize, cy: usize| {
+        visited[cy * w + cx] == 0 && clip_allows_point(clip, cx as i32, cy as i32)
+    };
+    let can_fill = |visited: &[u8], cx: usize, cy: usize| {
+        eligible(visited, cx, cy)
+            && colors_match_straight(read_pixel(&layer.pixels, cy * w + cx), start, tol)
     };
 
     while let Some((sx, sy)) = stack.pop() {
-        if !can_fill(&layer.pixels, visited, sx, sy) {
+        if !can_fill(visited, sx, sy) {
             continue;
         }
         let mut lx = sx;
-        while lx > 0 && can_fill(&layer.pixels, visited, lx - 1, sy) {
+        while lx > 0 && can_fill(visited, lx - 1, sy) {
             lx -= 1;
         }
         let mut rx = sx;
-        while rx + 1 < w && can_fill(&layer.pixels, visited, rx + 1, sy) {
+        while rx + 1 < w && can_fill(visited, rx + 1, sy) {
             rx += 1;
         }
         let row = sy * w;
@@ -1747,16 +1596,9 @@ pub fn flood_fill_with_scratch(
             .into_iter()
             .flatten()
         {
-            let mut in_span = false;
-            for cx in lx..=rx {
-                let ok = can_fill(&layer.pixels, visited, cx, ny);
-                if ok && !in_span {
-                    stack.push((cx, ny));
-                    in_span = true;
-                } else if !ok {
-                    in_span = false;
-                }
-            }
+            enqueue_matching_runs(&layer.pixels, ny, lx..rx + 1, stack, |cx, px| {
+                eligible(visited, cx, ny) && colors_match_straight(px, start, tol)
+            });
         }
     }
 
@@ -1806,13 +1648,7 @@ pub fn flood_fill_with_scratch(
         if start[3] == 0 {
             for &(fx, fy) in ring1.iter() {
                 let idx = fy * w + fx;
-                let pi = idx * 4;
-                let orig = [
-                    layer.pixels[pi],
-                    layer.pixels[pi + 1],
-                    layer.pixels[pi + 2],
-                    layer.pixels[pi + 3],
-                ];
+                let orig = read_pixel(&layer.pixels, idx);
                 if orig[3] > 0 && orig[3] < 255 {
                     let new_px = blend_dst_over_premul(orig, fill_premul);
                     fringe_updates.push((idx, new_px));
@@ -1839,13 +1675,7 @@ pub fn flood_fill_with_scratch(
             }
             for &(fx, fy) in ring2.iter() {
                 let idx = fy * w + fx;
-                let pi = idx * 4;
-                let orig = [
-                    layer.pixels[pi],
-                    layer.pixels[pi + 1],
-                    layer.pixels[pi + 2],
-                    layer.pixels[pi + 3],
-                ];
+                let orig = read_pixel(&layer.pixels, idx);
                 if orig[3] > 0 && orig[3] < 255 {
                     let new_px = blend_dst_over_premul(orig, fill_premul);
                     fringe_updates.push((idx, new_px));
@@ -1945,33 +1775,32 @@ pub fn flood_fill_with_scratch(
     for &(idx, _) in fringe_updates.iter() {
         capture(layer, ((idx % w) as i32, (idx / w) as i32, 1, 1));
     }
-    let pixels = &mut layer.pixels[..];
-    // Write interior filled pixels.
+    // Edit only interior runs: a sparse fill can leave whole tiles in its bbox untouched.
     for sy in scan_y0..=scan_y1 {
-        let row = sy * w;
-        for sx in scan_x0..=scan_x1 {
-            let idx = row + sx;
+        let mut idx = sy * w + scan_x0;
+        let end = sy * w + scan_x1 + 1;
+        while idx < end {
             if visited[idx] != 1 {
+                idx += 1;
                 continue;
             }
-            let pi = idx * 4;
-            if start[3] == 0 && tolerance > 0 && pixels[pi + 3] > 0 && pixels[pi + 3] < 255 {
-                let orig = [pixels[pi], pixels[pi + 1], pixels[pi + 2], pixels[pi + 3]];
-                let out = blend_dst_over_premul(orig, fill_premul);
-                pixels[pi..pi + 4].copy_from_slice(&out);
-            } else if fill_premul[3] == 255 {
-                pixels[pi..pi + 4].copy_from_slice(&fill_premul);
-            } else {
-                blend_premul_pixel_int(&mut pixels[pi..pi + 4], fill_premul);
+            let first = idx;
+            while idx < end && visited[idx] == 1 {
+                idx += 1;
             }
+            layer.pixels.edit(first * 4..idx * 4, |_, dst| {
+                for px in dst.as_chunks_mut::<4>().0 {
+                    if start[3] == 0 && tolerance > 0 && matches!(px[3], 1..=254) {
+                        *px = blend_dst_over_premul(*px, fill_premul);
+                    } else {
+                        blend_premul_pixel_int(px, fill_premul);
+                    }
+                }
+            });
         }
     }
 
-    // Apply antialiased fringe updates.
-    for &(idx, px) in fringe_updates.iter() {
-        let pi = idx * 4;
-        pixels[pi..pi + 4].copy_from_slice(&px);
-    }
+    apply_fringe_updates(&mut layer.pixels, fringe_updates);
     scratch.reset(w, h, (scan_x0, scan_y0, scan_x1, scan_y1));
 
     Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
@@ -1995,7 +1824,7 @@ pub fn copy_rect(layer: &Layer, x: i32, y: i32, rw: i32, rh: i32) -> Vec<u8> {
     for row in row_start..row_end {
         let li = layer.idx((x + col_start) as u32, (y + row) as u32);
         let oi = ((row * rw + col_start) * 4) as usize;
-        out[oi..oi + span_bytes].copy_from_slice(&layer.pixels[li..li + span_bytes]);
+        layer.pixels.read_into(li, &mut out[oi..oi + span_bytes]);
     }
     out
 }
@@ -2004,11 +1833,9 @@ pub fn clear_rect(layer: &mut Layer, x: i32, y: i32, rw: i32, rh: i32) {
     let Some((x0, y0, cw, ch)) = clip_dirty_to_layer(layer, x, y, rw, rh) else {
         return;
     };
-    let span_bytes = (cw * 4) as usize;
-    let pixels = &mut layer.pixels[..];
+    let cols = x0 as usize..(x0 + cw) as usize;
     for row in y0..y0 + ch {
-        let li = (row as usize * layer.width as usize + x0 as usize) * 4;
-        pixels[li..li + span_bytes].fill(0);
+        edit_nonclear(layer, row as usize, cols.clone(), |_, dst| dst.fill(0));
     }
 }
 
@@ -2025,20 +1852,28 @@ pub fn paste_rect(layer: &mut Layer, x: i32, y: i32, rw: i32, rh: i32, data: &[u
     if col_end <= col_start || row_end <= row_start {
         return;
     }
-    let pixels = &mut layer.pixels[..];
+    let src = data.as_chunks::<4>().0;
+    let left = (x + col_start) as usize;
+    let width = (col_end - col_start) as usize;
     for row in row_start..row_end {
-        let sy = (y + row) as u32;
-        for col in col_start..col_end {
-            let si = ((row * rw + col) * 4) as usize;
-            if si + 4 > data.len() {
+        let first = row as usize * rw as usize + col_start as usize;
+        let count = src.len().saturating_sub(first).min(width);
+        if count == 0 {
+            break;
+        }
+        let dest_row = (y + row) as usize * lw as usize;
+        for cols in tile_spans(left..left + count) {
+            let offset = first + (cols.start - left);
+            let source = &src[offset..offset + cols.len()];
+            if source.iter().all(|px| px[3] == 0) {
                 continue;
             }
-            let src = [data[si], data[si + 1], data[si + 2], data[si + 3]];
-            if src[3] == 0 {
-                continue;
-            }
-            let li = (sy as usize * lw as usize + (x + col) as usize) * 4;
-            blend_premul_pixel_int(&mut pixels[li..li + 4], src);
+            let start = (dest_row + cols.start) * 4;
+            layer.pixels.edit(start..start + cols.len() * 4, |_, dst| {
+                for (px, &color) in dst.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+                    blend_premul_pixel_int(px, color);
+                }
+            });
         }
     }
 }
@@ -2097,28 +1932,20 @@ pub fn draw_rect_outline(
         clip,
     )?;
 
-    let layer_stride = layer.width as usize * 4;
     let falloff = &cache.falloff;
-    let pixels = &mut layer.pixels[..];
 
     for iy in bounds.y0..bounds.y1 {
         let py = iy as f64 + 0.5;
         let dy_out = (min_y - py).max(0.0).max(py - max_y);
         let dy_in = (py - min_y).min(max_y - py);
-        let pix_row = iy as usize * layer_stride;
-        for ix in bounds.x0..bounds.x1 {
-            if let Some((clip_mask, clip_w)) = bounds.mask {
-                if clip_mask[iy as usize * clip_w + ix as usize] == 0 {
-                    continue;
-                }
-            }
+        bounds.paint_row(layer, iy, color, eraser, |ix| {
             let px = ix as f64 + 0.5;
             let dx_out = (min_x - px).max(0.0).max(px - max_x);
-            let aq = if filled {
+            if filled {
                 if px >= min_x && px <= max_x && py >= min_y && py <= max_y {
                     255u8
                 } else {
-                    continue;
+                    0
                 }
             } else {
                 let d = if dx_out > 0.0 || dy_out > 0.0 {
@@ -2128,16 +1955,11 @@ pub fn draw_rect_outline(
                     dx_in.min(dy_in).max(0.0)
                 };
                 if d >= r {
-                    continue;
+                    return 0;
                 }
                 falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
-            };
-            if aq == 0 {
-                continue;
             }
-            let i = pix_row + ix as usize * 4;
-            apply_brush_pixel(&mut pixels[i..i + 4], color, aq, eraser);
-        }
+        });
     }
 
     Some((
@@ -2268,36 +2090,23 @@ pub fn draw_ellipse(
         clip,
     )?;
 
-    let layer_stride = layer.width as usize * 4;
     let falloff = &cache.falloff;
-    let pixels = &mut layer.pixels[..];
 
     for iy in bounds.y0..bounds.y1 {
         let ey = iy as f64 + 0.5 - cy;
-        let pix_row = iy as usize * layer_stride;
-        for ix in bounds.x0..bounds.x1 {
-            if let Some((clip_mask, clip_w)) = bounds.mask {
-                if clip_mask[iy as usize * clip_w + ix as usize] == 0 {
-                    continue;
-                }
-            }
+        bounds.paint_row(layer, iy, color, eraser, |ix| {
             let ex = ix as f64 + 0.5 - cx;
             let signed_d = ellipse_signed_distance(ex, ey, rx, ry);
-            let aq = if filled {
+            if filled {
                 ellipse_fill_coverage(signed_d)
             } else {
                 let d = signed_d.abs();
                 if d >= r {
-                    continue;
+                    return 0;
                 }
                 falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
-            };
-            if aq == 0 {
-                continue;
             }
-            let i = pix_row + ix as usize * 4;
-            apply_brush_pixel(&mut pixels[i..i + 4], color, aq, eraser);
-        }
+        });
     }
 
     Some((
@@ -2342,6 +2151,7 @@ pub fn sample_composite_premul(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn fill_reports_sparse_spans_before_writing_and_reuses_clean_scratch() {
@@ -2373,12 +2183,129 @@ mod tests {
             );
             assert_eq!(dirty, Some((0, 0, 256, 192)));
             assert_eq!(tiles.len(), 6);
+            for i in 0..layer.pixels.tile_count() {
+                let (x, y, _, _) = layer.pixels.tile_bounds(i);
+                assert_eq!(
+                    target.pixels.same_tile(&layer.pixels, i),
+                    !tiles.contains(&(x / 64, y / 64))
+                );
+            }
             assert!(scratch.visited.iter().all(|&v| v == 0));
             assert_eq!(
                 *visited_ptr.get_or_insert(scratch.visited.as_ptr()),
                 scratch.visited.as_ptr()
             );
         }
+    }
+
+    #[test]
+    fn fill_captures_both_aa_rings_across_tile_edge_before_writing() {
+        let mut layer = Layer::new(67, 1, "fringe");
+        let edge = [0, 0, 0, 64, 0, 0, 0, 191, 0, 0, 0, 255];
+        paste_rect(&mut layer, 64, 0, 3, 1, &edge);
+        let before = layer.pixels.clone();
+        let mut captured = Vec::new();
+        let dirty = flood_fill_with_scratch(
+            &mut layer,
+            (63, 0),
+            [255, 0, 0, 255],
+            8,
+            None,
+            &mut FillScratch::default(),
+            |source, rect| {
+                assert_eq!(source.pixels.as_ptr(), before.as_ptr());
+                captured.push(rect);
+            },
+        );
+        assert_eq!(captured, [(0, 0, 64, 1), (64, 0, 1, 1), (65, 0, 1, 1)]);
+        assert_eq!(dirty, Some((0, 0, 66, 1)));
+        assert_eq!(layer.pixel_premul(63, 0), [255, 0, 0, 255]);
+        assert_eq!(layer.pixel_premul(64, 0), [191, 0, 0, 255]);
+        assert_eq!(layer.pixel_premul(65, 0), [64, 0, 0, 255]);
+        assert_eq!(layer.pixel_premul(66, 0), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn clipped_copy_paste_and_masked_clear_cross_four_tiles() {
+        let mut layer = Layer::new(66, 65, "partial tiles");
+        let mut data = Vec::new();
+        for y in 0..3 {
+            for x in 0..5 {
+                data.extend_from_slice(&[x, y, 13, 255]);
+            }
+        }
+        paste_rect(&mut layer, 62, 63, 5, 3, &data);
+        let snapshot = layer.clone();
+        let mut mask = RegionMask::new(66, 65);
+        mask.insert(63, 63, 66, 1);
+        mask.insert(64, 62, 65, 2);
+        let selected = copy_region_masked(&layer, &mask, 62, 63, 5, 3);
+        clear_region_masked_rect(&mut layer, &mask, 62, 63, 5, 3);
+        let rest = copy_rect(&layer, 62, 63, 5, 3);
+        for y in 0..3 {
+            for x in 0..5 {
+                let i = (y * 5 + x) * 4;
+                let px = if x < 4 && y < 2 {
+                    &data[i..i + 4]
+                } else {
+                    &[0; 4]
+                };
+                let inside = (y == 0 && x >= 1) || (y == 1 && x < 3);
+                assert_eq!(&selected[i..i + 4], if inside { px } else { &[0; 4] });
+                assert_eq!(&rest[i..i + 4], if inside { &[0; 4] } else { px });
+            }
+        }
+        paste_rect(&mut layer, 62, 63, 5, 3, &selected);
+        assert_eq!(snapshot.pixels, layer.pixels);
+        clear_rect(&mut layer, 62, 63, 5, 3);
+        assert_eq!(copy_rect(&layer, 62, 63, 5, 3), vec![0; data.len()]);
+    }
+
+    #[test]
+    fn clipped_brush_and_pixel_strokes_match_across_tile_corner() {
+        let mut cache = BrushStampCache::new();
+        let mut paint = |layer: &mut Layer, origin: usize| {
+            let mut mask = RegionMask::new(layer.width as usize, layer.height as usize);
+            for y in origin + 1..origin + 15 {
+                mask.insert(y, origin + 1, origin + 10, 1);
+                mask.insert(y, origin + 11, origin + 15, 2);
+            }
+            let clip = Selection::Region {
+                width: layer.width,
+                height: layer.height,
+                tight_bbox: mask.tight_bbox(),
+                mask: mask.into(),
+                outline_segments: Default::default(),
+                seed_color: None,
+            };
+            let c = origin as f64 + 8.0;
+            let color = [10, 40, 80, 192];
+            stamp_circle_cached(
+                layer,
+                c,
+                c,
+                7.0,
+                0.65,
+                color,
+                false,
+                Some(&clip),
+                &mut cache,
+            );
+            let erase = [0, 0, 0, 128];
+            stroke_line_square(layer, c - 7.0, c, c + 7.0, c, 3.0, erase, true, Some(&clip));
+        };
+        let mut single = Layer::new(16, 16, "reference");
+        let mut tiled = Layer::new(73, 75, "corner");
+        paint(&mut single, 0);
+        paint(&mut tiled, 56);
+        assert_eq!(
+            copy_rect(&single, 0, 0, 16, 16),
+            copy_rect(&tiled, 56, 56, 16, 16)
+        );
+        assert_eq!(tiled.pixel_premul(63, 63)[3], 96);
+        assert_eq!(tiled.pixel_premul(64, 64)[3], 96);
+        assert_eq!(tiled.pixel_premul(66, 64), [0; 4]);
+        assert!(tiled.pixel_premul(67, 64)[3] > 0);
     }
 
     #[test]
@@ -2537,7 +2464,11 @@ mod tests {
         }
         let (mask, bbox) = flood_select_mask(&layer, 4, 3, 0);
         assert_eq!(bbox, Some((3, 2, 5, 4)));
-        assert_eq!(mask.iter().filter(|&&v| v != 0).count(), 20);
+        let count: usize = (0..10)
+            .flat_map(|y| mask.spans(y, 0, 10))
+            .map(|(a, b, _)| b - a)
+            .sum();
+        assert_eq!(count, 20);
     }
 
     #[test]
@@ -2657,6 +2588,81 @@ mod tests {
     }
 
     #[test]
+    fn square_spans_match_per_cell_reference_in_all_directions() {
+        let mut base = Layer::new(11, 9, "pixel parity");
+        base.pixels.fill_color([65, 14, 127, 159]);
+        let rect = Selection::Rect(3, 1, 5, 6);
+        let mut mask = RegionMask::new(11, 9);
+        for y in [1, 2, 4, 7] {
+            mask.insert(y, 1, 3, 1);
+            mask.insert(y, 3, 4, 2);
+            mask.insert(y, 6, 10, 1);
+        }
+        let region = Selection::Region {
+            width: 11,
+            height: 9,
+            tight_bbox: mask.tight_bbox(),
+            mask: mask.into(),
+            outline_segments: Default::default(),
+            seed_color: None,
+        };
+        let points = [(5, 4), (1, 4), (5, -2), (10, 8), (-2, 1), (12, 2), (2, 10)];
+        for (x0, y0) in points {
+            for (x1, y1) in points {
+                for size in [0.5_f64, 2.9, 3.0, 6.0, 17.0] {
+                    // Reference: union the original square dabs, then blend each cell once.
+                    let s = (size.floor() as i32).max(1);
+                    let mut cells = HashSet::new();
+                    bresenham_visit(x0, y0, x1, y1, |cx, cy| {
+                        if (x0, y0) != (x1, y1) && (cx, cy) == (x0, y0) {
+                            return;
+                        }
+                        let left = cx - (s - 1) / 2;
+                        let top = cy - (s - 1) / 2;
+                        for y in top..top + s {
+                            for x in left..left + s {
+                                if (0..11).contains(&x) && (0..9).contains(&y) {
+                                    cells.insert((x, y));
+                                }
+                            }
+                        }
+                    });
+                    for clip in [None, Some(&rect), Some(&region)] {
+                        for (alpha, eraser) in [(113, false), (147, true), (255, true), (0, true)] {
+                            let color = [203, 50, 17, alpha];
+                            let mut expected = base.clone();
+                            let mut dirty = None;
+                            for &(x, y) in &cells {
+                                if clip.is_some_and(|c| !c.contains_point(x as f64, y as f64)) {
+                                    continue;
+                                }
+                                let i = expected.idx(x as u32, y as u32);
+                                apply_brush_pixel(&mut expected.pixels[i..i + 4], color, 255, eraser);
+                                dirty = union_dirty(dirty, Some((x, y, 1, 1)));
+                            }
+                            let mut actual = base.clone();
+                            let got = stroke_line_square(
+                                &mut actual,
+                                x0 as f64 + 0.9,
+                                y0 as f64 + 0.4,
+                                x1 as f64 + 0.1,
+                                y1 as f64 + 0.5,
+                                size,
+                                color,
+                                eraser,
+                                clip,
+                            );
+                            let case = (x0, y0, x1, y1, size, alpha, eraser);
+                            assert_eq!(got, dirty, "{case:?}");
+                            assert_eq!(actual.pixels, expected.pixels, "{case:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn t21_stroke_line_square_diagonal_clip_and_erase() {
         let mut layer = Layer::new(40, 40, "sq");
         let clip = Selection::Rect(0, 0, 30, 40);
@@ -2690,13 +2696,54 @@ mod tests {
     }
 
     #[test]
-    fn t22_region_tight_bbox_and_hint() {
-        assert_eq!(region_tight_bbox(&[0u8; 16], 4, 4), None);
+    fn magic_select_transparent_seed_stops_at_two_rings_or_half_alpha() {
+        let mut layer = Layer::new(12, 7, "transparent");
+        layer.pixels.fill(255);
+        for (x, alpha) in (2..).zip([128, 127, 0, 45, 117, 35]) {
+            let i = layer.idx(x, 3);
+            layer.pixels[i..i + 4].copy_from_slice(&[0, 0, 0, alpha]);
+        }
+        let (mask, bbox) = flood_select_mask(&layer, 4, 3, 8);
+        assert_eq!(bbox, Some((3, 3, 4, 1)));
+        assert_eq!(
+            mask.spans(3, 0, 12).collect::<Vec<_>>(),
+            [(3, 4, 2), (4, 5, 1), (5, 7, 2)]
+        );
+        let before = layer.pixels.clone();
+        clear_region_selection(&mut layer, &mask, 3, 3, 4, 1, Some([0; 4]));
+        assert_eq!(layer.pixels, before);
+        let (empty, bbox) = flood_select_mask(&layer, 12, 3, 8);
+        assert!(bbox.is_none() && empty.tight_bbox().is_none());
+    }
 
-        let mut mask = vec![0u8; 16];
-        mask[5] = 1; // (1, 1)
+    #[test]
+    fn magic_select_opaque_copy_keeps_two_rings_delete_reaches_three() {
+        let mut layer = Layer::new(12, 7, "opaque");
+        layer.pixels.fill_color([0, 0, 0, 255]);
+        for (x, v) in (5..).zip([255, 215, 155, 127, 64]) {
+            let i = layer.idx(x, 2);
+            layer.pixels[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+        let (mask, bbox) = flood_select_mask(&layer, 5, 2, 8);
+        assert_eq!(bbox, Some((5, 2, 3, 1)));
+        let seed = Some([255; 4]);
+        let copied = copy_region_selection(&layer, &mask, 4, 2, 5, 1, seed);
+        assert_eq!(copied, [[0; 4], [255; 4], [215; 4], [155; 4], [0; 4]].concat());
+        clear_region_selection(&mut layer, &mask, 5, 2, 3, 1, seed);
+        for (x, alpha) in (5..).zip([0, 40, 100, 128]) {
+            assert_eq!(layer.pixel_premul(x, 2), [0, 0, 0, alpha]);
+        }
+        assert_eq!(layer.pixel_premul(9, 2), [64, 64, 64, 255]);
+    }
+
+    #[test]
+    fn t22_region_tight_bbox_and_hint() {
+        let mut mask = RegionMask::new(4, 4);
+        assert_eq!(region_tight_bbox(&mask, 4, 4), None);
+
+        mask.insert(1, 1, 2, 1);
         assert_eq!(region_tight_bbox(&mask, 4, 4), Some((1, 1, 1, 1)));
-        mask[10] = 1; // (2, 2)
+        mask.insert(2, 2, 3, 1);
         assert_eq!(region_tight_bbox(&mask, 4, 4), Some((1, 1, 2, 2)));
 
         assert_eq!(
@@ -2712,9 +2759,9 @@ mod tests {
     #[test]
     fn t22_copy_and_clear_region_masked() {
         let mut layer = Layer::new(4, 4, "mask");
-        layer.pixels = [200, 100, 50, 255].repeat(16).into();
-        let mut mask = vec![0u8; 16];
-        mask[5] = 1; // (1, 1)
+        layer.pixels.fill_color([200, 100, 50, 255]);
+        let mut mask = RegionMask::new(4, 4);
+        mask.insert(1, 1, 2, 1);
 
         let copied = copy_region_masked(&layer, &mask, 1, 1, 2, 2);
         assert_eq!(copied.len(), 16);
@@ -2789,7 +2836,7 @@ mod tests {
 
         let (mask, bbox) = flood_select_mask(&layer, 0, 0, 32);
         assert_eq!(bbox, Some((0, 0, 1, 1)));
-        assert_eq!(mask.iter().filter(|&&v| v != 0).count(), 1);
+        assert_eq!(mask.spans(0, 0, 4).collect::<Vec<_>>(), [(0, 1, 1)]);
 
         let dirty = flood_fill(&mut layer, 2, 0, [0, 255, 0, 255], 32, None);
         assert_eq!(dirty, Some((2, 0, 2, 1)));
@@ -3064,7 +3111,7 @@ mod tests {
         let (mask, bbox) = flood_select_mask(&layer, 50, 40, 32);
         let (bx, by, bw, bh) = bbox.expect("tilted rect interior bbox");
         assert!(
-            mask.iter().all(|&v| v <= 2),
+            (0..80).all(|y| mask.spans(y, 0, 100).all(|(_, _, v)| v <= 2)),
             "temporary sentinel values leaked into flood_select_mask result"
         );
         let white = [255, 255, 255, 255];
@@ -3106,22 +3153,24 @@ mod tests {
         // Zero bright/gray halo pixels anywhere inside or along the inner AA edge;
         // smooth semi-transparent AA edge preserved.
         let mut saw_semi_alpha = false;
-        let check_no_gray_halo = |l: &Layer, m: &[u8], label: &str| {
+        let near_selection = |m: &RegionMask, x: usize, y: usize| {
+            m.get(x, y) != 0
+                || m.get(x.wrapping_sub(1), y) == 1
+                || m.get(x + 1, y) == 1
+                || m.get(x, y.wrapping_sub(1)) == 1
+                || m.get(x, y + 1) == 1
+        };
+        let check_no_gray_halo = |l: &Layer, m: &RegionMask, label: &str| {
             let lw = l.width as usize;
             let lh = l.height as usize;
             let mut semi = 0usize;
             for y in 0..lh {
                 for x in 0..lw {
-                    let idx = y * lw + x;
                     let p = l.pixel_premul(x as u32, y as u32);
                     if p[3] > 0 && p[3] < 255 {
                         semi += 1;
                     }
-                    let near_sel = m[idx] != 0
-                        || (x > 0 && m[idx - 1] == 1)
-                        || (x + 1 < lw && m[idx + 1] == 1)
-                        || (y > 0 && m[idx - lw] == 1)
-                        || (y + 1 < lh && m[idx + lw] == 1);
+                    let near_sel = near_selection(m, x, y);
                     if near_sel || p[3] < 255 {
                         assert!(
                             p[0] <= 20 && p[1] <= 20 && p[2] <= 20,
@@ -3174,17 +3223,11 @@ mod tests {
         let mut red_semi = 0usize;
         for y in 0..red_layer.height as usize {
             for x in 0..red_layer.width as usize {
-                let idx = y * red_layer.width as usize + x;
                 let p = red_layer.pixel_premul(x as u32, y as u32);
                 if p[3] > 0 && p[3] < 255 {
                     red_semi += 1;
                 }
-                let near_sel = rmask[idx] != 0
-                    || (x > 0 && rmask[idx - 1] == 1)
-                    || (x + 1 < red_layer.width as usize && rmask[idx + 1] == 1)
-                    || (y > 0 && rmask[idx - red_layer.width as usize] == 1)
-                    || (y + 1 < red_layer.height as usize
-                        && rmask[idx + red_layer.width as usize] == 1);
+                let near_sel = near_selection(&rmask, x, y);
                 if near_sel || p[3] < 255 {
                     assert!(
                         p[1] <= 12 && p[2] <= 12,
@@ -3219,9 +3262,7 @@ mod tests {
         // 5. Multi-layer delete: applying Layer 1's mask onto solid orange Layer 2 clears cleanly.
         let mut orange_layer = Layer::new(100, 80, "orange");
         let orange = [245, 115, 20, 255];
-        for px in orange_layer.pixels.chunks_exact_mut(4) {
-            px.copy_from_slice(&orange);
-        }
+        orange_layer.pixels.fill_color(orange);
         clear_region_selection(&mut orange_layer, &mask, bx, by, bw, bh, Some(white));
         assert_eq!(orange_layer.pixel_premul(50, 40), [0, 0, 0, 0]);
         for y in 0..orange_layer.height {

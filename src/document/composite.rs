@@ -1,6 +1,9 @@
 use super::layer::{BlendMode, Layer};
 use rayon::prelude::*;
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod simd;
+
 /// Exact `round(x / 255.0)` for all `x in 0..=65025` (`255 * 255`), avoiding integer division.
 #[inline(always)]
 pub(crate) fn div255(x: u32) -> u32 {
@@ -10,7 +13,7 @@ pub(crate) fn div255(x: u32) -> u32 {
 
 /// Composite visible layers bottom → top into premultiplied RGBA8 (same size as document).
 pub fn composite_layers(width: u32, height: u32, layers: &[Layer]) -> Vec<u8> {
-    let len = (width * height * 4) as usize;
+    let len = width as usize * height as usize * 4;
     let mut out = vec![0u8; len];
     composite_layers_into(&mut out, width, height, layers);
     out
@@ -44,28 +47,9 @@ pub fn composite_layers_from_below_into(
     active: usize,
     below: Option<&[u8]>,
 ) {
-    let len = (width * height * 4) as usize;
-    assert_eq!(out.len(), len);
-    if let Some(below) = below {
-        assert_eq!(below.len(), len);
-        out.copy_from_slice(below);
-    } else {
-        out.fill(0);
-    }
-
-    for layer in layers.iter().skip(active) {
-        if !layer.visible || layer.opacity <= 0.0 {
-            continue;
-        }
-        debug_assert_eq!(layer.width, width);
-        debug_assert_eq!(layer.height, height);
-        blend_layer_premul(
-            out,
-            &layer.pixels,
-            layer.opacity.clamp(0.0, 1.0),
-            layer.blend,
-        );
-    }
+    composite_layers_from_below_region_into(
+        out, width, height, layers, active, below, (0, 0, width as i32, height as i32),
+    );
 }
 
 fn clipped_region(
@@ -101,7 +85,7 @@ pub fn composite_layers_from_below_region_into(
     below: Option<&[u8]>,
     rect: (i32, i32, i32, i32),
 ) {
-    let len = (width * height * 4) as usize;
+    let len = width as usize * height as usize * 4;
     assert_eq!(out.len(), len);
     if let Some(b) = below {
         assert_eq!(b.len(), len);
@@ -112,32 +96,39 @@ pub fn composite_layers_from_below_region_into(
     let stride = width as usize * 4;
     let row_bytes = rw * 4;
 
-    if let Some(below) = below {
-        for row in y..y + rh {
+    // Finish all layers of a row while the destination is hot. Tile fragments
+    // index the full scanline, including when the dirty rect starts mid-tile.
+    let layers = &layers[active.min(layers.len())..];
+    let render = |(row, dst): (usize, &mut [u8])| {
+        let row = y + row;
+        let region = &mut dst[x * 4..x * 4 + row_bytes];
+        if let Some(below) = below {
             let start = row * stride + x * 4;
-            out[start..start + row_bytes].copy_from_slice(&below[start..start + row_bytes]);
+            region.copy_from_slice(&below[start..start + row_bytes]);
+        } else {
+            region.fill(0);
         }
+        for layer in layers {
+            if !layer.visible || layer.opacity <= 0.0 {
+                continue;
+            }
+            debug_assert_eq!((layer.width, layer.height), (width, height));
+            let op = layer.opacity.clamp(0.0, 1.0);
+            let op_q = (op * 255.0 + 0.5) as u32;
+            if layer.blend == BlendMode::Normal && op_q == 0 {
+                continue;
+            }
+            layer.pixels.row(row, x..x + rw, true, |col, src| {
+                let dst = &mut dst[col * 4..col * 4 + src.len()];
+                blend_slice(dst, src, op, op_q, layer.blend);
+            });
+        }
+    };
+    let rows = &mut out[y * stride..(y + rh) * stride];
+    if rw * rh >= PAR_REGION_PIXELS && rh >= 8 {
+        rows.par_chunks_exact_mut(stride).enumerate().for_each(render);
     } else {
-        for row in y..y + rh {
-            let start = row * stride + x * 4;
-            out[start..start + row_bytes].fill(0);
-        }
-    }
-
-    for layer in layers.iter().skip(active) {
-        if !layer.visible || layer.opacity <= 0.0 {
-            continue;
-        }
-        debug_assert_eq!(layer.width, width);
-        debug_assert_eq!(layer.height, height);
-        blend_layer_premul_region(
-            out,
-            &layer.pixels,
-            width,
-            (x, y, rw, rh),
-            layer.opacity.clamp(0.0, 1.0),
-            layer.blend,
-        );
+        rows.chunks_exact_mut(stride).enumerate().for_each(render);
     }
 }
 
@@ -188,6 +179,23 @@ fn blend_premul_normal_px(dst: &mut [u8], src: &[u8], op_q: u32) {
 
 #[inline]
 fn blend_normal_slice(dst: &mut [u8], src: &[u8], op_q: u32) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if dst.len().min(src.len()) >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available; the kernel only loads/stores complete 32-byte chunks.
+        unsafe {
+            if op_q == 255 {
+                simd::blend_avx2::<true>(dst, src, op_q);
+            } else {
+                simd::blend_avx2::<false>(dst, src, op_q);
+            }
+        }
+        return;
+    }
+    blend_normal_scalar(dst, src, op_q);
+}
+
+#[inline]
+fn blend_normal_scalar(dst: &mut [u8], src: &[u8], op_q: u32) {
     if op_q == 255 {
         for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
             blend_premul_normal_full_opacity_px(d, s);
@@ -196,26 +204,6 @@ fn blend_normal_slice(dst: &mut [u8], src: &[u8], op_q: u32) {
         for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
             blend_premul_normal_px(d, s, op_q);
         }
-    }
-}
-
-/// Premultiplied source-over with exact integer math.
-fn blend_layer_premul_normal_int(dst: &mut [u8], src: &[u8], opacity: f32) {
-    let op = opacity.clamp(0.0, 1.0);
-    if op <= 0.0 {
-        return;
-    }
-    let op_q = (op * 255.0 + 0.5) as u32;
-    if op_q == 0 {
-        return;
-    }
-    if dst.len() >= PAR_BLEND_BYTES {
-        const CHUNK: usize = 64 * 1024;
-        dst.par_chunks_mut(CHUNK)
-            .zip(src.par_chunks(CHUNK))
-            .for_each(|(d, s)| blend_normal_slice(d, s, op_q));
-    } else {
-        blend_normal_slice(dst, src, op_q);
     }
 }
 
@@ -268,24 +256,10 @@ fn blend_premul_multiply_add_px(dst: &mut [u8], src: &[u8], op: f32, mode: Blend
     dst[3] = na.round().clamp(0.0, 255.0) as u8;
 }
 
-pub fn blend_layer_premul(dst: &mut [u8], src: &[u8], opacity: f32, mode: BlendMode) {
+#[inline]
+fn blend_slice(dst: &mut [u8], src: &[u8], op: f32, op_q: u32, mode: BlendMode) {
     if mode == BlendMode::Normal {
-        blend_layer_premul_normal_int(dst, src, opacity);
-        return;
-    }
-    let op = opacity.clamp(0.0, 1.0);
-    if op <= 0.0 {
-        return;
-    }
-    if dst.len() >= PAR_BLEND_BYTES {
-        const CHUNK: usize = 64 * 1024;
-        dst.par_chunks_mut(CHUNK)
-            .zip(src.par_chunks(CHUNK))
-            .for_each(|(dc, sc)| {
-                for (d, s) in dc.chunks_exact_mut(4).zip(sc.chunks_exact(4)) {
-                    blend_premul_multiply_add_px(d, s, op, mode);
-                }
-            });
+        blend_normal_slice(dst, src, op_q);
     } else {
         for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
             blend_premul_multiply_add_px(d, s, op, mode);
@@ -293,74 +267,19 @@ pub fn blend_layer_premul(dst: &mut [u8], src: &[u8], opacity: f32, mode: BlendM
     }
 }
 
-fn blend_layer_premul_region(
-    dst: &mut [u8],
-    src: &[u8],
-    width: u32,
-    rect: (usize, usize, usize, usize),
-    opacity: f32,
-    mode: BlendMode,
-) {
+pub fn blend_layer_premul(dst: &mut [u8], src: &[u8], opacity: f32, mode: BlendMode) {
     let op = opacity.clamp(0.0, 1.0);
-    if op <= 0.0 {
+    let op_q = (op * 255.0 + 0.5) as u32;
+    if op <= 0.0 || (mode == BlendMode::Normal && op_q == 0) {
         return;
     }
-    let (x, y, rw, rh) = rect;
-    let stride = width as usize * 4;
-    let x_off = x * 4;
-    let row_bytes = rw * 4;
-    let use_par = rw * rh >= PAR_REGION_PIXELS && rh >= 8;
-
-    if mode == BlendMode::Normal {
-        let op_q = (op * 255.0 + 0.5) as u32;
-        if op_q == 0 {
-            return;
-        }
-        if use_par {
-            let dst_rows = &mut dst[y * stride..(y + rh) * stride];
-            let src_rows = &src[y * stride..(y + rh) * stride];
-            dst_rows
-                .par_chunks_exact_mut(stride)
-                .zip(src_rows.par_chunks_exact(stride))
-                .for_each(|(dr, sr)| {
-                    blend_normal_slice(
-                        &mut dr[x_off..x_off + row_bytes],
-                        &sr[x_off..x_off + row_bytes],
-                        op_q,
-                    );
-                });
-        } else {
-            for row in y..y + rh {
-                let start = row * stride + x_off;
-                let end = start + row_bytes;
-                blend_normal_slice(&mut dst[start..end], &src[start..end], op_q);
-            }
-        }
-    } else if use_par {
-        let dst_rows = &mut dst[y * stride..(y + rh) * stride];
-        let src_rows = &src[y * stride..(y + rh) * stride];
-        dst_rows
-            .par_chunks_exact_mut(stride)
-            .zip(src_rows.par_chunks_exact(stride))
-            .for_each(|(dr, sr)| {
-                for (d, s) in dr[x_off..x_off + row_bytes]
-                    .chunks_exact_mut(4)
-                    .zip(sr[x_off..x_off + row_bytes].chunks_exact(4))
-                {
-                    blend_premul_multiply_add_px(d, s, op, mode);
-                }
-            });
+    if dst.len() >= PAR_BLEND_BYTES {
+        const CHUNK: usize = 64 * 1024;
+        dst.par_chunks_mut(CHUNK)
+            .zip(src.par_chunks(CHUNK))
+            .for_each(|(d, s)| blend_slice(d, s, op, op_q, mode));
     } else {
-        for row in y..y + rh {
-            let start = row * stride + x_off;
-            let end = start + row_bytes;
-            for (d, s) in dst[start..end]
-                .chunks_exact_mut(4)
-                .zip(src[start..end].chunks_exact(4))
-            {
-                blend_premul_multiply_add_px(d, s, op, mode);
-            }
-        }
+        blend_slice(dst, src, op, op_q, mode);
     }
 }
 
@@ -502,6 +421,53 @@ mod tests {
     fn div255_exact_for_all_byte_products() {
         for x in 0u32..=(255 * 255) {
             assert_eq!(div255(x), (x + 127) / 255, "mismatch at x={x}");
+        }
+    }
+
+    #[test]
+    fn normal_slice_matches_scalar_for_every_alpha_and_opacity() {
+        let mut src = Vec::new();
+        let mut dst = Vec::new();
+        for a in 0..=255u8 {
+            src.extend([a, a / 3, a.wrapping_mul(71).min(a), a]);
+            dst.extend([255 - a, a.wrapping_mul(37), a, a.wrapping_mul(13)]);
+        }
+        for op_q in 0..=255 {
+            let mut expected = dst.clone();
+            let mut actual = dst.clone();
+            blend_normal_scalar(&mut expected, &src, op_q);
+            blend_normal_slice(&mut actual, &src, op_q);
+            assert_eq!(actual, expected, "opacity={op_q}");
+        }
+    }
+
+    #[test]
+    fn normal_slice_matches_scalar_for_uniform_mixed_and_unaligned_tails() {
+        let mut src = vec![11; 3];
+        src.extend([0, 0, 0, 0].repeat(8));
+        src.extend([211, 52, 23, 255].repeat(8));
+        // Include hidden RGB and an alpha which can round to zero at partial opacity.
+        src.extend(
+            [
+                [201, 22, 32, 0],
+                [255, 0, 0, 1],
+                [10, 0, 90, 128],
+                [8, 2, 1, 255],
+            ]
+            .repeat(14)
+            .into_iter()
+            .flatten(),
+        );
+        let dst: Vec<u8> = (0..src.len() + 8).map(|i| (i * 91) as u8).collect();
+        for op_q in [0, 1, 63, 127, 128, 199, 254, 255] {
+            for len in 0..=src.len() - 3 {
+                let src = &src[3..3 + len];
+                let mut expected = dst.clone();
+                let mut actual = dst.clone();
+                blend_normal_scalar(&mut expected[5..5 + len], src, op_q);
+                blend_normal_slice(&mut actual[5..5 + len], src, op_q);
+                assert_eq!(actual, expected, "opacity={op_q}, bytes={len}");
+            }
         }
     }
 

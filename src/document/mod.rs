@@ -1,14 +1,16 @@
 pub(crate) mod composite;
 mod history;
 pub mod layer;
+pub mod pixels;
 
 pub use composite::{
     blend_layer_premul, composite_layers, composite_layers_from_below_into,
     composite_layers_from_below_region_into, composite_layers_prefix_into,
     premul_to_straight_rgba, straight_to_premul,
 };
-pub use history::{History, UndoTile, UNDO_TILE_SIZE};
+pub use history::History;
 pub use layer::{BlendMode, Layer};
+use pixels::{LayerPixels, SIDE};
 
 use anyhow::{bail, Context, Result};
 use image::{ImageBuffer, ImageEncoder, ImageFormat, RgbImage, RgbaImage};
@@ -146,35 +148,24 @@ impl Document {
             let mut premul = img.into_raw();
             composite::premultiply_in_place(&mut premul);
 
+            let mut layer = Layer::new(width, height, &entry.name);
+            layer.opacity = entry.opacity;
+            layer.visible = entry.visible;
+            layer.blend = entry.blend;
             if lw == width && lh == height && entry.x == 0 && entry.y == 0 {
-                let mut layer = Layer::from_premul(width, height, &entry.name, premul);
-                layer.opacity = entry.opacity;
-                layer.visible = entry.visible;
-                layer.blend = entry.blend;
-                layers.push(layer);
+                layer.pixels.copy_from_slice(&premul);
             } else {
-                let mut layer = Layer::new(width, height, &entry.name);
-                layer.opacity = entry.opacity;
-                layer.visible = entry.visible;
-                layer.blend = entry.blend;
-                let pixels = &mut layer.pixels[..];
-                for y in 0..lh {
-                    let dst_y = entry.y as i64 + y as i64;
-                    if dst_y < 0 || dst_y >= height as i64 {
-                        continue;
+                let (sx, dx, w) = translated_span(lw, width, entry.x);
+                let (sy, dy, h) = translated_span(lh, height, entry.y);
+                for row in 0..h {
+                    if w == 0 {
+                        break;
                     }
-                    for x in 0..lw {
-                        let dst_x = entry.x as i64 + x as i64;
-                        if dst_x < 0 || dst_x >= width as i64 {
-                            continue;
-                        }
-                        let si = ((y * lw + x) * 4) as usize;
-                        let di = ((dst_y as u32 * width + dst_x as u32) * 4) as usize;
-                        pixels[di..di + 4].copy_from_slice(&premul[si..si + 4]);
-                    }
+                    let start = ((sy + row) * lw as usize + sx) * 4;
+                    copy_sparse_row(&mut layer, dx, dy + row, &premul[start..start + w * 4]);
                 }
-                layers.push(layer);
             }
+            layers.push(layer);
         }
 
         anyhow::ensure!(!layers.is_empty(), "no layers found in ORA file");
@@ -221,8 +212,18 @@ impl Document {
         }
         let top = self.layers.remove(index);
         if top.visible && top.opacity > 0.0 {
-            let dst = &mut self.layers[index - 1];
-            blend_layer_premul(&mut dst.pixels, &top.pixels, top.opacity, top.blend);
+            let dst = &mut self.layers[index - 1].pixels;
+            for i in 0..top.pixels.tile_count() {
+                if top.pixels.is_clear(i) {
+                    continue;
+                }
+                let src = top.pixels.tile(i);
+                if src.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+                    continue;
+                }
+                blend_layer_premul(dst.tile_mut(i), src, top.opacity, top.blend);
+                dst.compact(i);
+            }
         }
         if self.active_layer == index {
             self.active_layer = index - 1;
@@ -236,20 +237,55 @@ impl Document {
 
     #[cfg(test)]
     pub fn resize_canvas(&mut self, new_w: u32, new_h: u32) {
-        let copy_w = self.width.min(new_w);
-        let copy_h = self.height.min(new_h);
-        for layer in &mut self.layers {
-            let mut new_pixels = vec![0u8; (new_w * new_h * 4) as usize];
-            for y in 0..copy_h {
-                let old_start = (y * self.width * 4) as usize;
-                let new_start = (y * new_w * 4) as usize;
-                let len = (copy_w * 4) as usize;
-                new_pixels[new_start..new_start + len]
-                    .copy_from_slice(&layer.pixels[old_start..old_start + len]);
-            }
-            layer.pixels = new_pixels.into();
+        self.resize_canvas_offset(new_w, new_h, 0, 0, [0; 4]);
+    }
+
+    /// Translate the old canvas; only newly exposed background gets the fill.
+    pub(crate) fn resize_canvas_offset(
+        &mut self, new_w: u32, new_h: u32, dx: i32, dy: i32, fill: [u8; 4],
+    ) {
+        if (new_w, new_h, dx, dy) == (self.width, self.height, 0, 0) {
+            return;
+        }
+        let (sx, x, w) = translated_span(self.width, new_w, dx);
+        let (sy, y, h) = translated_span(self.height, new_h, dy);
+        let width = new_w as usize;
+        for (idx, layer) in self.layers.iter_mut().enumerate() {
+            let old = std::mem::replace(&mut layer.pixels, LayerPixels::new(new_w, new_h));
             layer.width = new_w;
             layer.height = new_h;
+            for row in 0..new_h as usize {
+                let inside = (y..y + h).contains(&row);
+                if idx == 0 && fill != [0; 4] {
+                    let start = row * width * 4;
+                    let mut paint = |a, b| {
+                        layer.pixels.edit(start + a * 4..start + b * 4, |_, span| {
+                            span.as_chunks_mut::<4>().0.fill(fill);
+                        });
+                    };
+                    if inside {
+                        paint(0, x);
+                        paint(x + w, width);
+                    } else {
+                        paint(0, width);
+                    }
+                }
+                if inside && w != 0 {
+                    old.row(sy + (row - y), sx..sx + w, true, |col, span| {
+                        copy_sparse_row(layer, x + (col - sx), row, span);
+                    });
+                }
+                // Re-share solid white tiles before moving to the next band.
+                if (row + 1) % SIDE == 0 || row + 1 == new_h as usize {
+                    let cols = width.div_ceil(SIDE);
+                    let start = row / SIDE * cols;
+                    for i in start..start + cols {
+                        if !layer.pixels.is_clear(i) {
+                            layer.pixels.compact(i);
+                        }
+                    }
+                }
+            }
         }
         self.width = new_w;
         self.height = new_h;
@@ -257,76 +293,110 @@ impl Document {
 
     /// Mirror all layers horizontally (flip around the vertical center line).
     pub fn flip_x(&mut self) {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        for layer in &mut self.layers {
-            let pixels = &mut layer.pixels[..];
-            for y in 0..h {
-                let row = y * w * 4;
-                for x in 0..w / 2 {
-                    let i = row + x * 4;
-                    let j = row + (w - 1 - x) * 4;
-                    for k in 0..4 {
-                        pixels.swap(i + k, j + k);
-                    }
-                }
-            }
-        }
+        self.reflect(true, false);
     }
 
     /// Mirror all layers vertically (flip around the horizontal center line).
     pub fn flip_y(&mut self) {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let row_stride = w * 4;
-        for layer in &mut self.layers {
-            let pixels = &mut layer.pixels[..];
-            for y in 0..h / 2 {
-                let r1 = y * row_stride;
-                let r2 = (h - 1 - y) * row_stride;
-                let (top, bottom) = pixels.split_at_mut(r2);
-                top[r1..r1 + row_stride].swap_with_slice(&mut bottom[..row_stride]);
-            }
-        }
+        self.reflect(false, true);
     }
 
     /// Rotate all layers 90° clockwise; canvas size becomes `(height × width)`.
     pub fn rotate_90_cw(&mut self) {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let new_w = h as u32;
-        let new_h = w as u32;
-        for layer in &mut self.layers {
-            let old = &layer.pixels;
-            let mut out = vec![0u8; w * h * 4];
-            for y_old in 0..h {
-                for x_old in 0..w {
-                    let x_new = h - 1 - y_old;
-                    let y_new = x_old;
-                    let si = (y_old * w + x_old) * 4;
-                    let di = (y_new * h + x_new) * 4;
-                    out[di..di + 4].copy_from_slice(&old[si..si + 4]);
-                }
-            }
-            layer.pixels = out.into();
-            layer.width = new_w;
-            layer.height = new_h;
-        }
-        self.width = new_w;
-        self.height = new_h;
+        self.rotate_quarter::<true>();
     }
 
     /// Rotate all layers 90° counter-clockwise; canvas size becomes `(height × width)`.
     pub fn rotate_90_ccw(&mut self) {
-        self.rotate_90_cw();
-        self.rotate_90_cw();
-        self.rotate_90_cw();
+        self.rotate_quarter::<false>();
     }
 
-    /// Rotate all layers 180°.
+    fn rotate_quarter<const CW: bool>(&mut self) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        for layer in &mut self.layers {
+            let mut out = LayerPixels::new(self.height, self.width);
+            // Transpose one destination tile at a time. Its source rectangle
+            // spans at most two tiles, even when the reversed axis is unaligned.
+            for i in 0..out.tile_count() {
+                let (x, y, tw, th) = out.tile_bounds(i);
+                let (x, y, tw, th) = (x as usize, y as usize, tw as usize, th as usize);
+                let sx = if CW { y } else { w - y - th };
+                for col in 0..tw {
+                    let sy = if CW { h - 1 - (x + col) } else { x + col };
+                    layer.pixels.row(sy, sx..sx + th, true, |start, span| {
+                        if out.is_clear(i) && span.iter().all(|&b| b == 0) {
+                            return;
+                        }
+                        let dst = out.tile_mut(i).as_chunks_mut::<4>().0;
+                        for (k, px) in span.as_chunks::<4>().0.iter().enumerate() {
+                            let row = start - sx + k;
+                            let row = if CW { row } else { th - 1 - row };
+                            dst[row * SIDE + col] = *px;
+                        }
+                    });
+                }
+                if !out.is_clear(i) {
+                    out.compact(i);
+                }
+            }
+            layer.pixels = out;
+            std::mem::swap(&mut layer.width, &mut layer.height);
+        }
+        std::mem::swap(&mut self.width, &mut self.height);
+    }
+
+    /// Rotate all layers 180° by swapping opposite spans in place.
     pub fn rotate_180(&mut self) {
-        self.rotate_90_cw();
-        self.rotate_90_cw();
+        self.reflect(true, true);
+    }
+
+    fn reflect(&mut self, flip_x: bool, flip_y: bool) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let cols = w.div_ceil(SIDE);
+        let rows = if flip_y { h.div_ceil(2) } else { h };
+        let mut scratch = [[0; 4]; SIDE];
+        for layer in &mut self.layers {
+            let pixels = &mut layer.pixels;
+            for y in 0..rows {
+                let other_y = if flip_y { h - 1 - y } else { y };
+                // On the middle row only exchange the left and right halves.
+                let end = if y != other_y { w } else if flip_x { w / 2 } else { 0 };
+                let mut x = 0;
+                while x < end {
+                    // Neither span may cross a tile edge. The two tile grids
+                    // may be offset by the short tile at the right edge.
+                    let mut n = (SIDE - x % SIDE).min(end - x);
+                    if flip_x {
+                        n = n.min((w - 1 - x) % SIDE + 1);
+                    }
+                    let other_x = if flip_x { w - x - n } else { x };
+                    let a = y / SIDE * cols + x / SIDE;
+                    let b = other_y / SIDE * cols + other_x / SIDE;
+                    if !pixels.is_clear(a) || !pixels.is_clear(b) {
+                        let ai = (y % SIDE * SIDE + x % SIDE) * 4;
+                        let bi = (other_y % SIDE * SIDE + other_x % SIDE) * 4;
+                        let tmp = &mut scratch[..n];
+                        tmp.as_flattened_mut().copy_from_slice(&pixels.tile(a)[ai..ai + n * 4]);
+                        if flip_x {
+                            tmp.reverse();
+                        }
+                        if tmp.as_flattened() != &pixels.tile(b)[bi..bi + n * 4] {
+                            tmp.as_flattened_mut().swap_with_slice(&mut pixels.tile_mut(b)[bi..bi + n * 4]);
+                            if flip_x {
+                                tmp.reverse();
+                            }
+                            pixels.tile_mut(a)[ai..ai + n * 4].copy_from_slice(tmp.as_flattened());
+                        }
+                    }
+                    x += n;
+                }
+            }
+            for i in 0..pixels.tile_count() {
+                if !pixels.is_clear(i) {
+                    pixels.compact(i);
+                }
+            }
+        }
     }
 
     pub fn move_layer(&mut self, from: usize, to: usize) {
@@ -344,6 +414,29 @@ impl Document {
         } else {
             self.active_layer
         };
+    }
+}
+
+/// Source start, destination start and length of a clipped, translated axis.
+fn translated_span(src: u32, dst: u32, offset: i32) -> (usize, usize, usize) {
+    let from = offset.min(0).unsigned_abs().min(src);
+    let to = (offset.max(0) as u32).min(dst);
+    (from as usize, to as usize, (src - from).min(dst - to) as usize)
+}
+
+/// Write a previously clear part of a row. A translated fragment may cross
+/// destination tile boundaries; check each part before detaching a tile.
+fn copy_sparse_row(layer: &mut Layer, mut x: usize, y: usize, mut src: &[u8]) {
+    let cols = (layer.width as usize).div_ceil(SIDE);
+    while !src.is_empty() {
+        let n = src.len().min((SIDE - x % SIDE) * 4);
+        let i = y / SIDE * cols + x / SIDE;
+        if !layer.pixels.is_clear(i) || src[..n].iter().any(|&b| b != 0) {
+            let start = (y % SIDE * SIDE + x % SIDE) * 4;
+            layer.pixels.tile_mut(i)[start..start + n].copy_from_slice(&src[..n]);
+        }
+        x += n / 4;
+        src = &src[n..];
     }
 }
 
@@ -453,7 +546,12 @@ fn write_ora_archive(doc: &Document, path: &Path) -> Result<()> {
     let mut rgba = vec![0; doc.width as usize * doc.height as usize * 4];
     for (i, layer) in doc.layers.iter().enumerate() {
         anyhow::ensure!(layer.pixels.len() == rgba.len(), "layer buffer mismatch");
-        composite::premul_to_straight_rgba_into(&mut rgba, &layer.pixels);
+        rgba.fill(0);
+        for (y, dst) in rgba.chunks_exact_mut(doc.width as usize * 4).enumerate() {
+            layer.pixels.row(y, 0..doc.width as usize, true, |x, src| {
+                composite::premul_to_straight_rgba_into(&mut dst[x * 4..x * 4 + src.len()], src);
+            });
+        }
         zip.start_file(format!("data/layer{i}.png"), deflated)?;
         write_png(&mut zip, doc.width, doc.height, &rgba)?;
     }
@@ -930,6 +1028,43 @@ mod tests {
     }
 
     #[test]
+    fn tiled_transforms_match_reference_coordinates_on_odd_edges() {
+        for (w, h) in [(131, 69), (64, 129), (1, 65), (66, 1), (128, 128)] {
+            let mut original = Document::new(w, h);
+            let bytes: Vec<_> = (0..w * h)
+                .flat_map(|i| [i as u8, (i >> 8) as u8, (i % 73) as u8, 255])
+                .collect();
+            original.layers[0].pixels.copy_from_slice(&bytes);
+            original.add_layer();
+            for op in 0..5 {
+                let mut doc = original.clone();
+                match op {
+                    0 => doc.rotate_90_cw(),
+                    1 => doc.rotate_90_ccw(),
+                    2 => doc.rotate_180(),
+                    3 => doc.flip_x(),
+                    _ => doc.flip_y(),
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        let (dx, dy) = match op {
+                            0 => (h - 1 - y, x),
+                            1 => (y, w - 1 - x),
+                            2 => (w - 1 - x, h - 1 - y),
+                            3 => (w - 1 - x, y),
+                            _ => (x, h - 1 - y),
+                        };
+                        let offset = ((y * w + x) * 4) as usize;
+                        assert_eq!(doc.layers[0].pixel_premul(dx, dy), bytes[offset..offset + 4]);
+                    }
+                }
+                let blank = &doc.layers[1].pixels;
+                assert!((0..blank.tile_count()).all(|i| blank.is_clear(i)));
+            }
+        }
+    }
+
+    #[test]
     fn t16_ora_roundtrip() {
         let temp_dir =
             std::env::temp_dir().join(format!("wooly_paint_t16_ora_rt_{}", std::process::id()));
@@ -943,12 +1078,12 @@ mod tests {
         doc.layers[1].opacity = 0.5;
         doc.layers[1].visible = false;
         doc.layers[1].blend = BlendMode::Multiply;
-        doc.layers[1].pixels = [200, 100, 50, 255].repeat(12).into();
+        doc.layers[1].pixels.fill_color([200, 100, 50, 255]);
 
         doc.add_layer();
         doc.layers[2].name = "Additive".to_string();
         doc.layers[2].blend = BlendMode::Add;
-        doc.layers[2].pixels = [10, 20, 30, 255].repeat(12).into();
+        doc.layers[2].pixels.fill_color([10, 20, 30, 255]);
 
         doc.save_ora(&path).expect("save ora");
         let loaded = Document::load_ora(&path).expect("load ora");

@@ -54,7 +54,7 @@ pub struct ColorPanelState {
     hex_editing: bool,
     sv_texture: Option<egui::TextureHandle>,
     sv_hue: f64,
-    bar_textures: [Option<egui::TextureHandle>; 4],
+    bar_textures: [Option<(SliderGradient, egui::TextureHandle)>; 4],
     checker_texture: Option<egui::TextureHandle>,
     #[cfg(test)]
     last_fg_rect: egui::Rect,
@@ -578,10 +578,10 @@ impl ColorPanelState {
         theme: &ThemeColors,
         content_w: f32,
     ) -> (ColorPanelAction, f32) {
-        let mut action = ColorPanelAction::None;
-        let checker = self.checker_texture.clone();
         state.palette_book.clamp_active();
-        let colors = state.palette_book.active_colors().to_vec();
+        let colors = state.palette_book.active_colors();
+        let mut picked = None;
+        let mut append = false;
         let (cols, swatch) = palette_grid_metrics(content_w);
         let total_items = colors.len() + 1;
         let rows = total_items.div_ceil(cols);
@@ -607,39 +607,46 @@ impl ColorPanelState {
                     if idx < colors.len() {
                         let color = colors[idx];
                         let id = ui.scope_id().with(("pal_swatch", idx));
-                        let resp = paint_swatch_in_rect(
+                        if let Some(slot) = paint_swatch_in_rect(
                             ui,
                             id,
                             tile_rect,
                             color,
                             3.0,
-                            checker.as_ref(),
+                            self.checker_texture.as_ref(),
                             theme,
-                        );
-                        if resp.clicked() {
-                            state.picker_target = ColorSlot::Left;
-                            self.apply_rgba_to_slot(state, ColorSlot::Left, color);
-                            Self::push_recent_color(state, color);
-                        } else if resp.secondary_clicked() {
-                            state.picker_target = ColorSlot::Right;
-                            self.apply_rgba_to_slot(state, ColorSlot::Right, color);
+                        ) {
+                            picked = Some((slot, color));
                         }
-                        resp.on_hover_text(format_hex(color));
                     } else {
                         let id = ui.scope_id().with("pal_plus_tile");
                         let plus = paint_plus_tile_in_rect(ui, id, tile_rect, theme);
-                        if plus.clicked() {
-                            let color = active_rgba(state);
-                            if state.palette_book.append_color_to_active(color) {
-                                action = ColorPanelAction::PersistSettings;
-                            }
-                        }
+                        append = plus.clicked();
                         plus.on_hover_text("Add current color to palette");
                     }
                 }
             }
         });
-        (action, swatch)
+        if let Some((slot, color)) = picked {
+            self.pick_swatch(state, slot, color);
+        }
+        if append
+            && state
+                .palette_book
+                .append_color_to_active(active_rgba(state))
+        {
+            (ColorPanelAction::PersistSettings, swatch)
+        } else {
+            (ColorPanelAction::None, swatch)
+        }
+    }
+
+    fn pick_swatch(&mut self, state: &mut AppState, slot: ColorSlot, color: [u8; 4]) {
+        state.picker_target = slot;
+        self.apply_rgba_to_slot(state, slot, color);
+        if slot == ColorSlot::Left {
+            Self::push_recent_color(state, color);
+        }
     }
 
     fn channel_sliders(
@@ -992,6 +999,28 @@ impl ColorPanelState {
         self.sv_hue = hue;
     }
 
+    fn slider_texture(
+        &mut self,
+        ctx: &egui::Context,
+        kind: SliderKind,
+        hsv: (f64, f64, f64),
+        rgba: [u8; 4],
+    ) -> &egui::TextureHandle {
+        let gradient = SliderGradient::new(kind, hsv, rgba);
+        let slot = &mut self.bar_textures[slider_texture_slot(kind)];
+        let (cached, texture) = slot.get_or_insert_with(|| {
+            let image = slider_bar_image(gradient);
+            let texture =
+                ctx.load_texture(slider_texture_name(kind), image, TextureOptions::LINEAR);
+            (gradient, texture)
+        });
+        if *cached != gradient {
+            texture.set(slider_bar_image(gradient), TextureOptions::LINEAR);
+            *cached = gradient;
+        }
+        texture
+    }
+
     fn paint_slider_track(
         &mut self,
         ui: &mut egui::Ui,
@@ -1001,21 +1030,11 @@ impl ColorPanelState {
         rgba: [u8; 4],
         theme: &ThemeColors,
     ) {
-        let slot = slider_texture_slot(kind);
-        let image = slider_bar_image(kind, hsv, rgba);
-        upsert_texture(
-            ui.ctx(),
-            &mut self.bar_textures[slot],
-            slider_texture_name(kind),
-            image,
-            TextureOptions::LINEAR,
-        );
-        if let Some(tex) = self.bar_textures[slot].as_ref() {
-            egui::Image::from_texture(tex)
-                .fit_to_exact_size(rect.size())
-                .corner_radius(SLIDER_RADIUS)
-                .paint_at(ui, rect);
-        }
+        let tex = self.slider_texture(ui.ctx(), kind, hsv, rgba);
+        egui::Image::from_texture(tex)
+            .fit_to_exact_size(rect.size())
+            .corner_radius(SLIDER_RADIUS)
+            .paint_at(ui, rect);
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(SLIDER_RADIUS),
@@ -1035,8 +1054,8 @@ impl ColorPanelState {
         #[cfg(test)]
         let top_y = ui.next_widget_position().y;
         widgets::section_label(ui, theme, "LAST USED");
-        let recents = state.recent_colors.clone();
-        let checker = self.checker_texture.clone();
+        let recents = &state.recent_colors;
+        let mut picked = None;
         let cols = ((content_w + PALETTE_GAP) / (swatch + PALETTE_GAP))
             .floor()
             .max(1.0) as usize;
@@ -1063,27 +1082,23 @@ impl ColorPanelState {
                         egui::pos2(x1, row_rect.bottom()),
                     );
                     let id = ui.scope_id().with(("recent_swatch", idx));
-                    let resp = paint_swatch_in_rect(
+                    if let Some(slot) = paint_swatch_in_rect(
                         ui,
                         id,
                         tile_rect,
                         color,
                         3.0,
-                        checker.as_ref(),
+                        self.checker_texture.as_ref(),
                         theme,
-                    );
-                    if resp.clicked() {
-                        state.picker_target = ColorSlot::Left;
-                        self.apply_rgba_to_slot(state, ColorSlot::Left, color);
-                        Self::push_recent_color(state, color);
-                    } else if resp.secondary_clicked() {
-                        state.picker_target = ColorSlot::Right;
-                        self.apply_rgba_to_slot(state, ColorSlot::Right, color);
+                    ) {
+                        picked = Some((slot, color));
                     }
-                    resp.on_hover_text(format_hex(color));
                 }
             }
         });
+        if let Some((slot, color)) = picked {
+            self.pick_swatch(state, slot, color);
+        }
         #[cfg(test)]
         {
             let r = grid_resp.response.rect;
@@ -1094,7 +1109,7 @@ impl ColorPanelState {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SliderKind {
     Hue,
     Sat,
@@ -1103,6 +1118,40 @@ enum SliderKind {
     Green,
     Blue,
     Alpha,
+}
+
+/// The cache key is also the complete input to gradient generation. The slider's
+/// own value only moves the thumb, and HSV and RGB tracks share texture slots.
+#[derive(Clone, Copy, PartialEq)]
+enum SliderGradient {
+    Hue,
+    Sat { hue: f64, value: f64 },
+    Val { hue: f64, saturation: f64 },
+    Red(u8, u8),
+    Green(u8, u8),
+    Blue(u8, u8),
+    Alpha([u8; 3]),
+}
+
+impl SliderGradient {
+    fn new(kind: SliderKind, (h, s, v): (f64, f64, f64), [r, g, b, _]: [u8; 4]) -> Self {
+        let hue = if h == 360.0 { 0.0 } else { h };
+        match kind {
+            SliderKind::Hue => Self::Hue,
+            SliderKind::Sat => Self::Sat {
+                hue,
+                value: if v <= 1e-6 { 1.0 } else { v },
+            },
+            SliderKind::Val => Self::Val {
+                hue: if s == 0.0 { 0.0 } else { hue },
+                saturation: s,
+            },
+            SliderKind::Red => Self::Red(g, b),
+            SliderKind::Green => Self::Green(r, b),
+            SliderKind::Blue => Self::Blue(r, g),
+            SliderKind::Alpha => Self::Alpha([r, g, b]),
+        }
+    }
 }
 
 fn palette_grid_metrics(width: f32) -> (usize, f32) {
@@ -1350,7 +1399,7 @@ fn paint_swatch_in_rect(
     radius: f32,
     checker: Option<&egui::TextureHandle>,
     theme: &ThemeColors,
-) -> egui::Response {
+) -> Option<ColorSlot> {
     let resp = ui.interact(rect, id, Sense::click());
     let r = radius as u8;
     if color[3] < 255 {
@@ -1364,7 +1413,17 @@ fn paint_swatch_in_rect(
         Stroke::new(1.0, theme.border_subtle),
         StrokeKind::Inside,
     );
-    resp
+    let slot = if resp.clicked() {
+        Some(ColorSlot::Left)
+    } else if resp.secondary_clicked() {
+        Some(ColorSlot::Right)
+    } else {
+        None
+    };
+    resp.on_hover_ui(|ui| {
+        ui.label(format_hex(color));
+    });
+    slot
 }
 
 fn paint_plus_tile_in_rect(
@@ -1427,44 +1486,36 @@ fn slider_texture_name(kind: SliderKind) -> &'static str {
     }
 }
 
-fn slider_bar_image(kind: SliderKind, hsv: (f64, f64, f64), rgba: [u8; 4]) -> ColorImage {
+fn slider_bar_image(gradient: SliderGradient) -> ColorImage {
     let mut pixels = Vec::with_capacity(BAR_TEX_W * BAR_TEX_H);
     let denom = (BAR_TEX_W - 1) as f64;
-    for _y in 0..BAR_TEX_H {
+    for y in 0..BAR_TEX_H {
         for x in 0..BAR_TEX_W {
             let t = x as f64 / denom;
-            pixels.push(slider_bar_pixel(kind, hsv, rgba, t, x, _y));
+            pixels.push(slider_bar_pixel(gradient, t, x, y));
         }
     }
     ColorImage::new([BAR_TEX_W, BAR_TEX_H], pixels)
 }
 
-fn slider_bar_pixel(
-    kind: SliderKind,
-    hsv: (f64, f64, f64),
-    rgba: [u8; 4],
-    t: f64,
-    x: usize,
-    y: usize,
-) -> Color32 {
-    match kind {
-        SliderKind::Hue => {
+fn slider_bar_pixel(gradient: SliderGradient, t: f64, x: usize, y: usize) -> Color32 {
+    match gradient {
+        SliderGradient::Hue => {
             let rgb = hsv_to_rgb(t * 360.0, 1.0, 1.0);
             Color32::from_rgb(rgb[0], rgb[1], rgb[2])
         }
-        SliderKind::Sat => {
-            let v = if hsv.2 <= 1e-6 { 1.0 } else { hsv.2 };
-            let rgb = hsv_to_rgb(hsv.0, t, v);
+        SliderGradient::Sat { hue, value } => {
+            let rgb = hsv_to_rgb(hue, t, value);
             Color32::from_rgb(rgb[0], rgb[1], rgb[2])
         }
-        SliderKind::Val => {
-            let rgb = hsv_to_rgb(hsv.0, hsv.1, t);
+        SliderGradient::Val { hue, saturation } => {
+            let rgb = hsv_to_rgb(hue, saturation, t);
             Color32::from_rgb(rgb[0], rgb[1], rgb[2])
         }
-        SliderKind::Red => Color32::from_rgb((t * 255.0).round() as u8, rgba[1], rgba[2]),
-        SliderKind::Green => Color32::from_rgb(rgba[0], (t * 255.0).round() as u8, rgba[2]),
-        SliderKind::Blue => Color32::from_rgb(rgba[0], rgba[1], (t * 255.0).round() as u8),
-        SliderKind::Alpha => {
+        SliderGradient::Red(g, b) => Color32::from_rgb((t * 255.0).round() as u8, g, b),
+        SliderGradient::Green(r, b) => Color32::from_rgb(r, (t * 255.0).round() as u8, b),
+        SliderGradient::Blue(r, g) => Color32::from_rgb(r, g, (t * 255.0).round() as u8),
+        SliderGradient::Alpha([r, g, b]) => {
             let checker = if ((x / 4) + (y / 4)) & 1 == 0 {
                 CHECKER_LIGHT
             } else {
@@ -1473,9 +1524,9 @@ fn slider_bar_pixel(
             let alpha = t;
             let inv = 1.0 - alpha;
             Color32::from_rgb(
-                (rgba[0] as f64 * alpha + checker.r() as f64 * inv).round() as u8,
-                (rgba[1] as f64 * alpha + checker.g() as f64 * inv).round() as u8,
-                (rgba[2] as f64 * alpha + checker.b() as f64 * inv).round() as u8,
+                (r as f64 * alpha + checker.r() as f64 * inv).round() as u8,
+                (g as f64 * alpha + checker.g() as f64 * inv).round() as u8,
+                (b as f64 * alpha + checker.b() as f64 * inv).round() as u8,
             )
         }
     }
@@ -1507,6 +1558,59 @@ fn paint_slider_thumb(ui: &mut egui::Ui, rect: egui::Rect, t: f32, theme: &Theme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slider_uploads_follow_gradient_inputs_and_mode_switches() {
+        use SliderKind::*;
+        let ctx = egui::Context::default();
+        let mut panel = ColorPanelState::new();
+        let mut uploads = |kinds: [SliderKind; 4], hsv, rgba| {
+            let ids = kinds.map(|kind| panel.slider_texture(&ctx, kind, hsv, rgba).id());
+            let mut delta = ctx.tex_manager().write().take_delta();
+            let changed: Vec<_> = kinds
+                .into_iter()
+                .zip(ids)
+                .filter_map(|(kind, id)| delta.set.contains_key(&id).then_some(kind))
+                .collect();
+            delta.clear();
+            changed
+        };
+        let hsva = [Hue, Sat, Val, Alpha];
+        let rgba = [Red, Green, Blue, Alpha];
+        let color = [12, 34, 56, 78];
+        let hsv = (0.0, 0.5, 1.0);
+        assert_eq!(uploads(hsva, hsv, color), hsva);
+        assert!(uploads(hsva, hsv, color).is_empty());
+        // The saturation track displays full brightness for black.
+        assert!(uploads(hsva, (360.0, 0.5, 0.0), color).is_empty());
+        assert_eq!(uploads(hsva, (0.0, 0.5, 0.7), color), [Sat]);
+        assert_eq!(uploads(hsva, (0.0, 0.2, 0.7), color), [Val]);
+        assert_eq!(uploads(hsva, (90.0, 0.2, 0.7), color), [Sat, Val]);
+
+        assert_eq!(uploads(rgba, hsv, color), [Red, Green, Blue]);
+        assert!(uploads(rgba, hsv, [12, 34, 56, 0]).is_empty());
+        assert_eq!(uploads(rgba, hsv, [13, 34, 56, 0]), [Green, Blue, Alpha]);
+        assert_eq!(uploads(rgba, hsv, [13, 35, 56, 0]), [Red, Blue, Alpha]);
+        assert_eq!(uploads(rgba, hsv, [13, 35, 57, 0]), [Red, Green, Alpha]);
+        assert_eq!(uploads(hsva, hsv, [13, 35, 57, 0]), [Hue, Sat, Val]);
+    }
+
+    #[test]
+    fn picking_swatches_only_promotes_foreground_to_recents() {
+        let mut state = AppState::new();
+        let mut panel = ColorPanelState::new();
+        let first = [11, 22, 33, 44];
+        let second = [99, 88, 77, 66];
+        state.recent_colors = vec![first, second];
+        panel.pick_swatch(&mut state, ColorSlot::Right, second);
+        assert_eq!(state.bg, second);
+        assert_eq!(state.picker_target, ColorSlot::Right);
+        assert_eq!(state.recent_colors, [first, second]);
+        panel.pick_swatch(&mut state, ColorSlot::Left, second);
+        assert_eq!(state.fg, second);
+        assert_eq!(state.picker_target, ColorSlot::Left);
+        assert_eq!(state.recent_colors, [second, first]);
+    }
 
     #[test]
     fn hsv_round_trip_stable_on_black_and_gray() {

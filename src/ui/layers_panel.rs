@@ -697,17 +697,16 @@ fn build_layer_thumbnail(layer: &Layer, dirty: Option<DirtyRect>) -> ([usize; 2]
             let mut sum_g = 0u32;
             let mut sum_b = 0u32;
             let mut sum_a = 0u32;
-            let mut count = 0u32;
+            let count = ((sy1 - sy0) * (sx1 - sx0)) as u32;
             for sy in sy0..sy1 {
-                let row = sy * lw;
-                for sx in sx0..sx1 {
-                    let i = (row + sx) * 4;
-                    sum_r += layer.pixels[i] as u32;
-                    sum_g += layer.pixels[i + 1] as u32;
-                    sum_b += layer.pixels[i + 2] as u32;
-                    sum_a += layer.pixels[i + 3] as u32;
-                    count += 1;
-                }
+                layer.pixels.row(sy, sx0..sx1, true, |_, span| {
+                    for &[r, g, b, a] in span.as_chunks::<4>().0 {
+                        sum_r += r as u32;
+                        sum_g += g as u32;
+                        sum_b += b as u32;
+                        sum_a += a as u32;
+                    }
+                });
             }
             if count > 0 {
                 out[(ox + dx - x0, oy + dy - y0)] = Color32::from_rgba_premultiplied(
@@ -771,8 +770,7 @@ mod tests {
         ctx.tex_manager().write().take_delta().clear();
 
         state.begin_stroke_undo();
-        state.capture_undo_rect(Some((0, 0, 1, 1)));
-        state.doc.layers[1].pixels[..4].fill(255);
+        state.doc.layers[1].pixels[0..4].fill(255);
         assert!(state.commit_stroke_undo());
         panel.sync_thumbnails(&ctx, &state);
         let mut delta = ctx.tex_manager().write().take_delta();

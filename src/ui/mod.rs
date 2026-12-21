@@ -3,6 +3,7 @@
 pub mod canvas;
 pub mod color_panel;
 pub mod dialogs;
+mod gpu;
 pub mod io;
 pub mod layers_panel;
 mod theme;
@@ -61,7 +62,11 @@ impl WoolyApp {
         settings::load_into(&mut state);
         let theme = resolve_theme(&cc.egui_ctx, state.color_theme);
         apply_theme(&cc.egui_ctx, &theme);
-        Self::from_parts(state, theme, open_paths, true)
+        let mut app = Self::from_parts(state, theme, open_paths, true);
+        if std::env::var("WOOLY_PAINT_GPU").as_deref() == Ok("1") {
+            app.canvas.gpu = cc.wgpu_render_state.as_ref().and_then(gpu::Compositor::new);
+        }
+        app
     }
 
     /// Construct without an eframe window, for `egui_kittest`.
@@ -337,8 +342,8 @@ impl WoolyApp {
             self.handle_dialog_outcome(&ctx, outcome);
         }
 
-        if self.toast.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
+        if let Some((_, at)) = self.toast.as_ref() {
+            ctx.request_repaint_after(Duration::from_secs_f32(TOAST_SECS).saturating_sub(at.elapsed()));
         }
         if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             let border = ctx.content_rect();
@@ -354,9 +359,6 @@ impl WoolyApp {
             );
         }
 
-        if self.io.has_in_flight_saves() {
-            ctx.request_repaint();
-        }
     }
 
     fn handle_csd_resize(&self, ctx: &egui::Context, modal_open: bool) {
@@ -1050,23 +1052,17 @@ impl WoolyApp {
             if floating.lifted_from_layer {
                 self.state.undo();
             }
-            self.canvas.invalidate_textures();
             return;
         }
-        if self.state.undo() {
-            self.canvas.invalidate_textures();
-        }
+        self.state.undo();
     }
 
     fn redo(&mut self) {
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
         if self.state.floating.is_some() {
             canvas::CanvasViewState::commit_floating(&mut self.state);
-            self.canvas.invalidate_textures();
         }
-        if self.state.redo() {
-            self.canvas.invalidate_textures();
-        }
+        self.state.redo();
     }
 
     fn copy(&mut self) {
@@ -1368,6 +1364,7 @@ impl WoolyApp {
             } => {
                 self.modal = None;
                 if expand_canvas {
+                    canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
                     let new_w = self.state.doc.width.max(w as u32);
                     let new_h = self.state.doc.height.max(h as u32);
                     resize_document_with_anchor(
@@ -1460,9 +1457,7 @@ fn apply_canvas_fill(doc: &mut Document, fill: CanvasFillMode, bg: [u8; 4]) {
         }
     };
     if let Some(layer) = doc.layers.get_mut(0) {
-        for chunk in layer.pixels.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&px);
-        }
+        layer.pixels.fill_color(px);
     }
 }
 

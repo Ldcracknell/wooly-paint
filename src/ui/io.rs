@@ -614,7 +614,11 @@ mod tests {
         for (live, saved) in state.doc.layers.iter().zip(&snapshot.layers) {
             assert_eq!(live.pixels.as_ptr(), saved.pixels.as_ptr());
         }
-        state.doc.layers[1].pixels[..4].copy_from_slice(&[1, 2, 3, 255]);
+        state.doc.layers[1].pixels[0..4].copy_from_slice(&[1, 2, 3, 255]);
+        assert!(!state.doc.layers[1].pixels.same_tile(&snapshot.layers[1].pixels, 0));
+        for i in 1..4 {
+            assert!(state.doc.layers[1].pixels.same_tile(&snapshot.layers[1].pixels, i));
+        }
         assert_ne!(state.doc.layers[1].pixels.as_ptr(), snapshot.layers[1].pixels.as_ptr());
         assert_eq!(state.doc.layers[0].pixels.as_ptr(), snapshot.layers[0].pixels.as_ptr());
         assert_eq!(snapshot.layers[1].pixel_premul(0, 0), [0; 4]);

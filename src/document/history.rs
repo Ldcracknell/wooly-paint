@@ -1,24 +1,92 @@
-use super::{layer::LayerPixels, Document};
+use super::{
+    pixels::{LayerPixels, SIDE, TILE_BYTES},
+    Document,
+};
+use crate::tools::{union_dirty, DirtyRect};
 use std::collections::VecDeque;
 
 /// Per-document limits. Always keep the newest edit, even if it alone exceeds the budget.
 const MAX_UNDO_ENTRIES: usize = 64;
 const MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
 
-/// Tile edge in document pixels for sparse stroke undo snapshots.
-pub const UNDO_TILE_SIZE: i32 = 64;
-
-#[derive(Clone)]
-pub struct UndoTile {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-    pub pixels: Vec<u8>,
+/// XOR is its own inverse: undo and redo share the same bytes, including for
+/// semi-transparent pixels. Store only runs of non-zero differences.
+struct Run {
+    start: u16,
+    len: u16,
+    xor: [u8; 4],
 }
 
-#[derive(Clone)]
-pub enum LayerUndoEntry {
+enum Delta {
+    Runs(Box<[Run]>),
+    Raw(Box<[u8]>),
+}
+
+impl Delta {
+    fn between(a: &[u8; TILE_BYTES], b: &[u8; TILE_BYTES]) -> Self {
+        let mut runs: Vec<Run> = Vec::new();
+        for (i, (a, b)) in a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if a == b {
+                continue;
+            }
+            let xor = (u32::from_ne_bytes(*a) ^ u32::from_ne_bytes(*b)).to_ne_bytes();
+            if let Some(last) = runs.last_mut() {
+                if last.start + last.len == i as u16 && last.xor == xor {
+                    last.len += 1;
+                    continue;
+                }
+            }
+            runs.push(Run {
+                start: i as u16,
+                len: 1,
+                xor,
+            });
+            if runs.len() * size_of::<Run>() >= TILE_BYTES {
+                break;
+            }
+        }
+        if runs.len() * size_of::<Run>() >= TILE_BYTES {
+            Self::Raw(a.iter().zip(b).map(|(x, y)| x ^ y).collect())
+        } else {
+            Self::Runs(runs.into_boxed_slice())
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Runs(runs) => std::mem::size_of_val(&**runs),
+            Self::Raw(bytes) => bytes.len(),
+        }
+    }
+
+    fn apply(&self, tile: &mut [u8; TILE_BYTES]) {
+        match self {
+            Self::Raw(bytes) => {
+                for (dst, xor) in tile.iter_mut().zip(bytes.iter()) {
+                    *dst ^= xor;
+                }
+            }
+            Self::Runs(runs) => {
+                let pixels = tile.as_chunks_mut::<4>().0;
+                for run in runs.iter() {
+                    let start = run.start as usize;
+                    let xor = u32::from_ne_bytes(run.xor);
+                    for p in &mut pixels[start..start + run.len as usize] {
+                        *p = (u32::from_ne_bytes(*p) ^ xor).to_ne_bytes();
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum LayerUndoEntry {
     Full {
         layer_index: usize,
         pixels: LayerPixels,
@@ -33,7 +101,10 @@ pub enum LayerUndoEntry {
     },
     Tiles {
         layer_index: usize,
-        tiles: Vec<UndoTile>,
+        bounds: DirtyRect,
+        // A top-left anchored paste expansion can change the tile row stride.
+        // Keep the original document coordinates rather than a linear index.
+        tiles: Vec<(u32, u32, Delta)>,
     },
 }
 
@@ -43,8 +114,11 @@ impl LayerUndoEntry {
             Self::Full { pixels, .. } => pixels.len(),
             Self::Rect { pixels, .. } => pixels.capacity(),
             Self::Tiles { tiles, .. } => {
-                tiles.capacity() * size_of::<UndoTile>()
-                    + tiles.iter().map(|t| t.pixels.capacity()).sum::<usize>()
+                tiles.capacity() * size_of::<(u32, u32, Delta)>()
+                    + tiles
+                        .iter()
+                        .map(|(_, _, delta)| delta.bytes())
+                        .sum::<usize>()
             }
         }
     }
@@ -96,9 +170,7 @@ impl History {
             self.retained_bytes -= discarded.bytes();
         }
         let bytes = entry.bytes();
-        while self.undo.len() >= MAX_UNDO_ENTRIES
-            || self.retained_bytes + bytes > self.byte_limit
-        {
+        while self.undo.len() >= MAX_UNDO_ENTRIES || self.retained_bytes + bytes > self.byte_limit {
             let Some(oldest) = self.undo.pop_front() else {
                 break;
             };
@@ -108,9 +180,23 @@ impl History {
         self.undo.push_back(entry);
     }
 
-    #[cfg(test)]
     pub fn retained_bytes(&self) -> usize {
         self.retained_bytes
+    }
+
+    /// Discard only the far end of either chain. Keeping a gap in an XOR
+    /// history would make every subsequent restore across that gap incorrect.
+    pub fn evict_oldest(&mut self) -> usize {
+        let entry = self.undo.pop_front().or_else(|| {
+            if self.redo.is_empty() {
+                None
+            } else {
+                Some(self.redo.remove(0))
+            }
+        });
+        let bytes = entry.map_or(0, |e| e.bytes());
+        self.retained_bytes -= bytes;
+        bytes
     }
 
     /// `before` is the layer pixel buffer before the edit; call after the edit is applied.
@@ -144,12 +230,38 @@ impl History {
         });
     }
 
-    /// Commit sparse tile snapshots captured before a stroke.
-    pub fn commit_tiles_change(&mut self, layer_index: usize, tiles: Vec<UndoTile>) {
-        if tiles.is_empty() {
-            return;
+    pub fn commit_pixels(
+        &mut self,
+        layer_index: usize,
+        before: &LayerPixels,
+        after: &mut LayerPixels,
+    ) -> Option<DirtyRect> {
+        let mut tiles = Vec::new();
+        let mut bounds = None;
+        for i in 0..after.tile_count() {
+            if before.same_tile(after, i) {
+                continue;
+            }
+            if before.tile(i) == after.tile(i) {
+                after.share_tile(before, i);
+                continue;
+            }
+            let rect = after.tile_bounds(i);
+            bounds = union_dirty(bounds, Some(rect));
+            tiles.push((
+                rect.0 as u32,
+                rect.1 as u32,
+                Delta::between(before.tile(i), after.tile(i)),
+            ));
+            after.compact(i);
         }
-        self.push_undo(LayerUndoEntry::Tiles { layer_index, tiles });
+        let bounds = bounds?;
+        self.push_undo(LayerUndoEntry::Tiles {
+            layer_index,
+            tiles,
+            bounds,
+        });
+        Some(bounds)
     }
 
     /// Keep layer indices valid after `Document::move_layer(from, to)`.
@@ -185,31 +297,36 @@ impl History {
     }
 
     pub fn undo(&mut self, doc: &mut Document) -> bool {
-        let Some(mut entry) = self.undo.pop_back() else {
-            return false;
-        };
-        let idx = entry.layer_index();
-        let Some(layer) = doc.layers.get_mut(idx) else {
-            self.retained_bytes -= entry.bytes();
-            return false;
-        };
-        apply_swap(layer, &mut entry);
-        self.redo.push(entry);
-        true
+        self.restore(doc, false).is_some()
     }
 
     pub fn redo(&mut self, doc: &mut Document) -> bool {
-        let Some(mut entry) = self.redo.pop() else {
-            return false;
-        };
+        self.restore(doc, true).is_some()
+    }
+
+    pub fn restore(&mut self, doc: &mut Document, redo: bool) -> Option<(usize, DirtyRect)> {
+        let mut entry = if redo {
+            self.redo.pop()
+        } else {
+            self.undo.pop_back()
+        }?;
         let idx = entry.layer_index();
         let Some(layer) = doc.layers.get_mut(idx) else {
             self.retained_bytes -= entry.bytes();
-            return false;
+            return None;
+        };
+        let bounds = match &entry {
+            LayerUndoEntry::Tiles { bounds, .. } => *bounds,
+            LayerUndoEntry::Rect { x, y, w, h, .. } => (*x, *y, *w, *h),
+            LayerUndoEntry::Full { .. } => (0, 0, layer.width as i32, layer.height as i32),
         };
         apply_swap(layer, &mut entry);
-        self.undo.push_back(entry);
-        true
+        if redo {
+            self.undo.push_back(entry);
+        } else {
+            self.redo.push(entry);
+        }
+        Some((idx, bounds))
     }
 }
 
@@ -222,8 +339,11 @@ fn apply_swap(layer: &mut crate::document::Layer, entry: &mut LayerUndoEntry) {
             x, y, w, h, pixels, ..
         } => swap_rect_pixels(layer, *x, *y, *w, *h, pixels),
         LayerUndoEntry::Tiles { tiles, .. } => {
-            for tile in tiles.iter_mut() {
-                swap_rect_pixels(layer, tile.x, tile.y, tile.w, tile.h, &mut tile.pixels);
+            let cols = (layer.width as usize).div_ceil(SIDE);
+            for &(x, y, ref delta) in tiles.iter() {
+                let i = y as usize / SIDE * cols + x as usize / SIDE;
+                delta.apply(layer.pixels.tile_mut(i));
+                layer.pixels.compact(i);
             }
         }
     }
@@ -250,13 +370,15 @@ fn swap_rect_pixels(
         return;
     }
     let span_bytes = ((col_end - col_start) * 4) as usize;
-    let dst = &mut layer.pixels[..];
     for row in row_start..row_end {
         let sy = (y + row) as u32;
         let sx = (x + col_start) as u32;
         let li = ((sy * lw as u32 + sx) * 4) as usize;
         let pi = ((row * w + col_start) * 4) as usize;
-        dst[li..li + span_bytes].swap_with_slice(&mut pixels[pi..pi + span_bytes]);
+        layer.pixels.edit(li..li + span_bytes, |at, span| {
+            let src = pi + (at - li);
+            span.swap_with_slice(&mut pixels[src..src + span.len()]);
+        });
     }
 }
 
@@ -272,24 +394,52 @@ mod tests {
     use crate::document::Document;
 
     #[test]
+    fn tile_delta_is_reversible_and_never_larger_than_raw_pixel_data() {
+        let original = [255; TILE_BYTES];
+        let mut noisy = original;
+        for (i, px) in noisy.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = (i as u32).to_ne_bytes();
+        }
+        for (edited, expected) in [(noisy, TILE_BYTES), ([0; TILE_BYTES], size_of::<Run>())] {
+            let delta = Delta::between(&original, &edited);
+            assert_eq!(delta.bytes(), expected);
+            let mut pixels = edited;
+            delta.apply(&mut pixels);
+            assert!(pixels == original);
+            delta.apply(&mut pixels);
+            assert!(pixels == edited);
+        }
+    }
+
+    #[test]
+    fn history_survives_top_left_canvas_expansion_across_tile_columns() {
+        let mut doc = Document::new(65, 100);
+        let mut history = History::new();
+        let before = doc.layers[0].pixels.clone();
+        let i = doc.layers[0].idx(64, 99);
+        doc.layers[0].pixels[i] = 13;
+        history.commit_pixels(0, &before, &mut doc.layers[0].pixels);
+        doc.resize_canvas(200, 150);
+        assert!(history.undo(&mut doc));
+        assert_eq!(doc.layers[0].pixel_premul(64, 99), [255; 4]);
+        assert_eq!(doc.layers[0].pixel_premul(65, 99), [0; 4]);
+        assert!(history.redo(&mut doc));
+        assert_eq!(doc.layers[0].pixel_premul(64, 99)[0], 13);
+    }
+
+    #[test]
     fn tile_undo_redo_round_trip() {
         let mut doc = Document::new(128, 128);
         let orig = doc.layers[0].pixels.clone();
-        let tile_before = vec![255u8; 64 * 64 * 4];
         doc.layers[0].pixels[0..4].copy_from_slice(&[10, 20, 30, 255]);
         let edited = doc.layers[0].pixels.clone();
 
         let mut history = History::new();
-        history.commit_tiles_change(
-            0,
-            vec![UndoTile {
-                x: 0,
-                y: 0,
-                w: 64,
-                h: 64,
-                pixels: tile_before,
-            }],
+        assert_eq!(
+            history.commit_pixels(0, &orig, &mut doc.layers[0].pixels),
+            Some((0, 0, 64, 64))
         );
+        assert!(history.retained_bytes() < 256);
         assert!(history.undo(&mut doc));
         assert_eq!(doc.layers[0].pixels, orig);
         assert!(history.redo(&mut doc));
@@ -417,13 +567,9 @@ mod tests {
         assert_eq!(history.retained_bytes(), 20);
 
         // A single large tile must remain undoable even under a very small budget.
-        history.commit_tiles_change(0, vec![UndoTile {
-            x: 0,
-            y: 0,
-            w: 2,
-            h: 2,
-            pixels: vec![0; 16],
-        }]);
+        let before = doc.layers[0].pixels.clone();
+        doc.layers[0].pixels[0] = 4;
+        history.commit_pixels(0, &before, &mut doc.layers[0].pixels);
         assert_eq!(history.undo.len(), 1);
         assert!(history.retained_bytes() > history.byte_limit);
         assert!(history.undo(&mut doc));
@@ -438,7 +584,7 @@ mod tests {
     fn t18_invalid_layer_index_returns_false() {
         let mut doc = Document::new(2, 2);
         let mut history = History::new();
-        history.commit_change(5, vec![0; 16].into());
+        history.commit_change(5, LayerPixels::new(2, 2));
         assert!(!history.undo(&mut doc));
         assert_eq!(history.retained_bytes(), 0);
         doc.add_layer();
