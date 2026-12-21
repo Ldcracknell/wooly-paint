@@ -164,35 +164,47 @@ impl WoolyApp {
 
         if self.sidebar_open {
             egui::Panel::left("sidebar")
-                .default_size(228.0)
+                .resizable(false)
+                .exact_size(236.0)
                 .frame(
                     egui::Frame::new()
                         .fill(theme.bg_base)
                         .inner_margin(egui::Margin::same(8)),
                 )
-                .show(ui, |ui| match self.color_panel.show_color_panel(
-                    ui,
-                    &mut self.state,
-                    &mut self.atlas,
-                    &theme,
-                ) {
-                    ColorPanelAction::None => {}
-                    ColorPanelAction::OpenNewPaletteDialog => {
-                        self.modal = Some(ModalDialog::NewPalette {
-                            name: String::new(),
-                            error: None,
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("color_sidebar_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            match self.color_panel.show_color_panel(
+                                ui,
+                                &mut self.state,
+                                &mut self.atlas,
+                                &theme,
+                            ) {
+                                ColorPanelAction::None => {}
+                                ColorPanelAction::OpenNewPaletteDialog => {
+                                    self.modal = Some(ModalDialog::NewPalette {
+                                        name: String::new(),
+                                        error: None,
+                                        focus_requested: false,
+                                    });
+                                }
+                                ColorPanelAction::OpenManagePalettesDialog => {
+                                    self.open_manage_palettes();
+                                }
+                                ColorPanelAction::PersistSettings => {
+                                    settings::persist(&self.state)
+                                }
+                            }
                         });
-                    }
-                    ColorPanelAction::OpenManagePalettesDialog => {
-                        self.open_manage_palettes();
-                    }
-                    ColorPanelAction::PersistSettings => settings::persist(&self.state),
                 });
         }
 
         if self.layers_open {
             egui::Panel::right("layers")
-                .default_size(228.0)
+                .resizable(false)
+                .exact_size(228.0)
                 .frame(
                     egui::Frame::new()
                         .fill(theme.bg_base)
@@ -332,7 +344,10 @@ impl WoolyApp {
             self.handle_dialog_outcome(&ctx, outcome);
         }
 
-        if self.toast.is_some() || self.io.has_in_flight_saves() {
+        if self.toast.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.io.has_in_flight_saves() {
             ctx.request_repaint();
         }
     }
@@ -822,6 +837,9 @@ impl WoolyApp {
     fn handle_top_bar_action(&mut self, ctx: &egui::Context, action: TopBarAction) {
         match action {
             TopBarAction::NewTab => self.open_new_document_dialog(),
+            TopBarAction::QuickNewTab => {
+                self.create_new_document(800, 600, CanvasFillMode::White);
+            }
             TopBarAction::Open => {
                 self.io
                     .spawn_open_dialog(ctx.clone(), initial_dialog_dir(&self.state));
@@ -894,6 +912,7 @@ impl WoolyApp {
                 self.modal = Some(ModalDialog::NewPalette {
                     name: String::new(),
                     error: None,
+                    focus_requested: false,
                 });
             }
             TopBarAction::ManagePalettes => self.open_manage_palettes(),
@@ -1065,6 +1084,7 @@ impl WoolyApp {
 
     fn place_pasted_float(&mut self, w: i32, h: i32, premul: Vec<u8>) {
         canvas::CanvasViewState::commit_floating(&mut self.state);
+        canvas::CanvasViewState::switch_tool(&mut self.state, ToolKind::Move);
         let viewport = self.canvas.last_viewport_rect;
         let (cx, cy) = if viewport.is_positive() {
             let center = viewport.center();
@@ -1082,7 +1102,6 @@ impl WoolyApp {
         self.state.floating = Some(FloatingSelection::new_pasted(w, h, premul, x, y));
         self.state.modified = true;
         self.state.bump_document_revision();
-        canvas::CanvasViewState::switch_tool(&mut self.state, ToolKind::Move);
         self.canvas.invalidate_textures();
     }
 
@@ -1226,6 +1245,9 @@ impl WoolyApp {
         match outcome {
             DialogOutcome::KeepOpen => {}
             DialogOutcome::Closed => {
+                if matches!(self.modal, Some(ModalDialog::ManagePalettes { .. })) {
+                    settings::persist(&self.state);
+                }
                 self.modal = None;
             }
             DialogOutcome::CreateNewDocument {
@@ -1496,6 +1518,7 @@ mod visual_tests {
     use crate::assets_embed::install_fonts;
     use crate::settings::ColorTheme;
     use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
     use std::fs;
     use std::path::PathBuf;
 
@@ -1547,15 +1570,76 @@ mod visual_tests {
     }
 
     fn harness_for(app: WoolyApp) -> Harness<'static, WoolyApp> {
+        harness_for_size(app, egui::vec2(1280.0, 800.0))
+    }
+
+    fn harness_for_size(app: WoolyApp, size: egui::Vec2) -> Harness<'static, WoolyApp> {
         Harness::builder()
             .wgpu()
-            .with_size(egui::vec2(1280.0, 800.0))
+            .with_size(size)
             .with_accessibility_check(false)
             .with_max_steps(8)
             .with_context_setup(|ctx| {
                 install_fonts(ctx);
             })
             .build_ui_state(|ui, app| app.show(ui), app)
+    }
+
+    fn canvas_doc_to_screen(app: &WoolyApp, x: f64, y: f64) -> egui::Pos2 {
+        let vp = app.canvas.last_viewport_rect;
+        egui::pos2(
+            vp.min.x + (x * app.state.zoom + app.state.pan_x) as f32,
+            vp.min.y + (y * app.state.zoom + app.state.pan_y) as f32,
+        )
+    }
+
+    fn pointer_click(harness: &mut Harness<'static, WoolyApp>, pos: egui::Pos2) {
+        harness.hover_at(pos);
+        harness.step();
+        harness.drag_at(pos);
+        harness.step();
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+    }
+
+    fn pointer_drag(
+        harness: &mut Harness<'static, WoolyApp>,
+        from: egui::Pos2,
+        to: egui::Pos2,
+    ) {
+        harness.hover_at(from);
+        harness.step();
+        harness.drag_at(from);
+        harness.step();
+        harness.hover_at(to);
+        harness.step();
+        harness.event(egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+    }
+
+    fn hover_and_cursor(
+        harness: &mut Harness<'static, WoolyApp>,
+        pos: egui::Pos2,
+    ) -> egui::CursorIcon {
+        harness.hover_at(pos);
+        harness.run_steps(2);
+        harness.output().platform_output.cursor_icon
+    }
+
+    fn panel_width(harness: &Harness<'static, WoolyApp>, salt: &str) -> f32 {
+        egui::PanelState::load(&harness.ctx, harness.ui_id().with(salt))
+            .map(|s| s.outer_rect.width())
+            .unwrap_or(0.0)
     }
 
     fn save_png(image: &image::RgbaImage, name: &str) {
@@ -1719,5 +1803,367 @@ mod visual_tests {
         harness.key_press(egui::Key::Escape);
         harness.run_steps(2);
         assert!(harness.state().modal.is_none());
+    }
+
+    fn run_panel_drift(size: egui::Vec2, frames: usize) {
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        let mut harness = harness_for_size(WoolyApp::new_for_test(state), size);
+        harness.run_steps(3);
+
+        let baseline_sidebar = panel_width(&harness, "sidebar");
+        let baseline_layers = panel_width(&harness, "layers");
+        let baseline_vp = harness.state().canvas.last_viewport_rect;
+        assert!(
+            baseline_sidebar > 200.0 && baseline_sidebar < 260.0,
+            "sidebar width {baseline_sidebar} at {size:?}"
+        );
+        assert!(
+            baseline_layers > 200.0 && baseline_layers < 250.0,
+            "layers width {baseline_layers} at {size:?}"
+        );
+        assert!(baseline_vp.width() > 64.0 && baseline_vp.height() > 64.0);
+
+        for frame in 3..frames {
+            if frame % 10 == 0 {
+                harness.state_mut().color_panel.mode = if frame % 20 == 0 {
+                    color_panel::ColorMode::Rgb
+                } else {
+                    color_panel::ColorMode::Hsv
+                };
+            }
+            let hover = match frame % 5 {
+                0 => egui::pos2(80.0, 180.0),
+                1 => egui::pos2(size.x * 0.5, 18.0),
+                2 => egui::pos2(size.x * 0.5, 70.0),
+                3 => egui::pos2(size.x - 80.0, 200.0),
+                _ => baseline_vp.center(),
+            };
+            harness.hover_at(hover);
+            harness.step();
+
+            let sidebar = panel_width(&harness, "sidebar");
+            let layers = panel_width(&harness, "layers");
+            let vp = harness.state().canvas.last_viewport_rect;
+            assert!(
+                (sidebar - baseline_sidebar).abs() < 0.5,
+                "sidebar drifted {baseline_sidebar} -> {sidebar} at frame {frame}"
+            );
+            assert!(
+                (layers - baseline_layers).abs() < 0.5,
+                "layers drifted {baseline_layers} -> {layers} at frame {frame}"
+            );
+            assert!(
+                (vp.width() - baseline_vp.width()).abs() < 0.5
+                    && (vp.height() - baseline_vp.height()).abs() < 0.5
+                    && (vp.min.x - baseline_vp.min.x).abs() < 0.5
+                    && (vp.min.y - baseline_vp.min.y).abs() < 0.5,
+                "canvas viewport drifted {baseline_vp:?} -> {vp:?} at frame {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn qa_120_frames_no_panel_drift() {
+        run_panel_drift(egui::vec2(1280.0, 800.0), 120);
+        run_panel_drift(egui::vec2(900.0, 600.0), 60);
+    }
+
+    #[test]
+    fn qa_cursor_always_visible_everywhere() {
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+
+        let vp = harness.state().canvas.last_viewport_rect;
+        let outside = [
+            ("sidebar", egui::pos2(90.0, 220.0)),
+            ("tab bar", egui::pos2(420.0, 18.0)),
+            ("toolbar", egui::pos2(vp.center().x, 58.0)),
+            ("layers", egui::pos2(1200.0, 220.0)),
+        ];
+        for (name, pos) in outside {
+            let icon = hover_and_cursor(&mut harness, pos);
+            assert_ne!(
+                icon,
+                egui::CursorIcon::None,
+                "cursor hidden over {name}"
+            );
+            assert_ne!(
+                icon,
+                egui::CursorIcon::Crosshair,
+                "canvas crosshair leaked over {name}: {icon:?}"
+            );
+            assert!(
+                matches!(
+                    icon,
+                    egui::CursorIcon::Default
+                        | egui::CursorIcon::PointingHand
+                        | egui::CursorIcon::Text
+                        | egui::CursorIcon::ResizeHorizontal
+                        | egui::CursorIcon::ResizeVertical
+                        | egui::CursorIcon::Grab
+                ),
+                "unexpected cursor over {name}: {icon:?}"
+            );
+        }
+
+        harness.state_mut().modal = Some(ModalDialog::ResizeCanvas {
+            width: 640,
+            height: 480,
+            anchor: ResizeAnchor::Center,
+            fill: CanvasFillMode::Transparent,
+        });
+        harness.run_steps(2);
+        let modal_icon = hover_and_cursor(&mut harness, egui::pos2(640.0, 400.0));
+        assert_ne!(modal_icon, egui::CursorIcon::None, "cursor hidden over modal");
+        assert_ne!(
+            modal_icon,
+            egui::CursorIcon::Crosshair,
+            "canvas cursor leaked over modal"
+        );
+        harness.state_mut().modal = None;
+        harness.run_steps(2);
+
+        let tools = [
+            ToolKind::Brush,
+            ToolKind::Pixel,
+            ToolKind::Eraser,
+            ToolKind::Eyedropper,
+            ToolKind::Fill,
+            ToolKind::Line,
+            ToolKind::Rect,
+            ToolKind::Ellipse,
+            ToolKind::SelectRect,
+            ToolKind::MagicSelect,
+            ToolKind::Move,
+            ToolKind::Hand,
+        ];
+        let canvas_pos = harness.state().canvas.last_viewport_rect.center();
+        for tool in tools {
+            harness.state_mut().state.tool = tool;
+            let icon = hover_and_cursor(&mut harness, canvas_pos);
+            assert_ne!(
+                icon,
+                egui::CursorIcon::None,
+                "cursor hidden over canvas with {tool:?}"
+            );
+            match tool {
+                ToolKind::Hand => assert_eq!(icon, egui::CursorIcon::Grab),
+                ToolKind::Move => assert_eq!(icon, egui::CursorIcon::Move),
+                _ => assert_eq!(
+                    icon,
+                    egui::CursorIcon::Crosshair,
+                    "expected Crosshair for {tool:?}, got {icon:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn qa_single_click_and_drag_all_core_tools() {
+        let mut state = AppState::new();
+        state.doc = Document::new(160, 120);
+        state.doc.layers[0].pixels.fill(255);
+        state.fg = [20, 40, 200, 255];
+        state.brush_size = 6.0;
+        state.brush_hardness = 1.0;
+        state.tool = ToolKind::Brush;
+        state.active_tab_needs_fit = true;
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+
+        let click_doc = (40.0, 40.0);
+        let click_pos = canvas_doc_to_screen(harness.state(), click_doc.0, click_doc.1);
+        pointer_click(&mut harness, click_pos);
+        let painted = harness.state().state.doc.layers[0].pixel_premul(40, 40);
+        assert_ne!(painted, [255, 255, 255, 255], "brush click should paint a dab");
+        assert!(
+            harness.state().state.history.can_undo(),
+            "brush click must commit undo on release"
+        );
+        assert!(!harness.state().state.brush_stroke_in_progress);
+
+        let drag_from = canvas_doc_to_screen(harness.state(), 50.0, 50.0);
+        let drag_to = canvas_doc_to_screen(harness.state(), 80.0, 70.0);
+        pointer_drag(&mut harness, drag_from, drag_to);
+        let dragged = harness.state().state.doc.layers[0].pixel_premul(65, 60);
+        assert_ne!(dragged, [255, 255, 255, 255], "brush drag should paint a stroke");
+
+        harness.state_mut().state.tool = ToolKind::Pixel;
+        harness.state_mut().state.brush_size = 1.0;
+        harness.run_steps(1);
+        let pixel_pos = canvas_doc_to_screen(harness.state(), 20.0, 20.0);
+        pointer_click(&mut harness, pixel_pos);
+        assert_eq!(
+            harness.state().state.doc.layers[0].pixel_premul(20, 20),
+            [20, 40, 200, 255]
+        );
+
+        harness.state_mut().state.tool = ToolKind::Eraser;
+        harness.state_mut().state.brush_size = 8.0;
+        harness.run_steps(1);
+        let erase_pos = canvas_doc_to_screen(harness.state(), 20.0, 20.0);
+        pointer_click(&mut harness, erase_pos);
+        assert_eq!(
+            harness.state().state.doc.layers[0].pixel_premul(20, 20)[3],
+            0,
+            "eraser should clear to transparent"
+        );
+
+        harness.state_mut().state.tool = ToolKind::Fill;
+        harness.state_mut().state.fg = [200, 30, 30, 255];
+        harness.run_steps(1);
+        let fill_pos = canvas_doc_to_screen(harness.state(), 10.0, 100.0);
+        pointer_click(&mut harness, fill_pos);
+        assert_eq!(
+            harness.state().state.doc.layers[0].pixel_premul(10, 100),
+            [200, 30, 30, 255],
+            "fill should apply immediately on click"
+        );
+
+        harness.state_mut().state.tool = ToolKind::Rect;
+        harness.state_mut().state.fg = [10, 180, 40, 255];
+        harness.state_mut().state.shape_filled = true;
+        harness.run_steps(1);
+        let rect_a = canvas_doc_to_screen(harness.state(), 90.0, 20.0);
+        let rect_b = canvas_doc_to_screen(harness.state(), 120.0, 45.0);
+        pointer_drag(&mut harness, rect_a, rect_b);
+        assert_eq!(
+            harness.state().state.doc.layers[0].pixel_premul(105, 32),
+            [10, 180, 40, 255],
+            "filled rect drag should commit on release"
+        );
+
+        harness.state_mut().state.tool = ToolKind::SelectRect;
+        harness.run_steps(1);
+        let sel_a = canvas_doc_to_screen(harness.state(), 88.0, 18.0);
+        let sel_b = canvas_doc_to_screen(harness.state(), 122.0, 48.0);
+        pointer_drag(&mut harness, sel_a, sel_b);
+        assert!(
+            harness.state().state.selection.is_some(),
+            "select rect drag should create a selection"
+        );
+
+        harness.state_mut().state.tool = ToolKind::Move;
+        harness.run_steps(1);
+        let move_from = canvas_doc_to_screen(harness.state(), 105.0, 32.0);
+        let move_to = canvas_doc_to_screen(harness.state(), 115.0, 42.0);
+        pointer_drag(&mut harness, move_from, move_to);
+        assert!(
+            harness.state().state.floating.is_some(),
+            "move should lift the selection into a floating paste"
+        );
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(2);
+        assert!(
+            harness.state().state.floating.is_none(),
+            "enter should commit the floating selection"
+        );
+
+        let undo_pixel = harness.state().state.doc.layers[0].pixel_premul(40, 40);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        harness.run_steps(2);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().state.doc.layers[0].pixel_premul(40, 40),
+            undo_pixel,
+            "undo/redo should restore the painted dab"
+        );
+
+        {
+            let app = harness.state_mut();
+            app.state.selection = Some(crate::selection::Selection::Rect(20, 20, 8, 8));
+            app.copy();
+            app.paste();
+        }
+        harness.run_steps(2);
+        assert!(
+            harness.state().state.floating.is_some(),
+            "paste must leave a FloatingSelection"
+        );
+        assert_eq!(harness.state().state.tool, ToolKind::Move);
+        harness.run_steps(2);
+        assert!(
+            harness.state().state.floating.is_some(),
+            "pasted float must not auto-commit"
+        );
+    }
+
+    #[test]
+    fn qa_menu_click_does_not_paint_canvas() {
+        let mut state = AppState::new();
+        state.doc = Document::new(160, 120);
+        state.doc.layers[0].pixels.fill(255);
+        state.fg = [0, 0, 0, 255];
+        state.tool = ToolKind::Brush;
+        state.brush_size = 12.0;
+        state.active_tab_needs_fit = true;
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+
+        let revision = harness.state().state.document_visual_revision;
+        let before = harness.state().state.doc.layers[0].pixels.clone();
+
+        pointer_click(&mut harness, egui::pos2(22.0, 19.0));
+        harness.run_steps(2);
+        // Open File so the submenu can overlap the canvas, then click inside it.
+        pointer_click(&mut harness, egui::pos2(42.0, 56.0));
+        harness.run_steps(2);
+        let canvas = harness.state().canvas.last_viewport_rect;
+        let overlap = egui::pos2(canvas.left() + 12.0, canvas.top() + 18.0);
+        pointer_click(&mut harness, overlap);
+        harness.run_steps(2);
+
+        assert_eq!(
+            harness.state().state.document_visual_revision,
+            revision,
+            "menu click must not paint the canvas"
+        );
+        assert_eq!(harness.state().state.doc.layers[0].pixels, before);
+        assert!(!harness.state().state.brush_stroke_in_progress);
+    }
+
+    #[test]
+    fn qa_layer_rename_and_new_palette_focus() {
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        state.doc.layers[1].name = "Layer 2".into();
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+
+        harness
+            .state_mut()
+            .layers_panel
+            .begin_rename_for_test(1, "Renamed Layer");
+        harness.run_steps(3);
+        assert!(harness.state().layers_panel.is_renaming());
+
+        let canvas = harness.state().canvas.last_viewport_rect.center();
+        pointer_click(&mut harness, canvas);
+        harness.run_steps(3);
+        assert!(
+            !harness.state().layers_panel.is_renaming(),
+            "clicking outside must commit rename without a focus-steal loop"
+        );
+        assert_eq!(harness.state().state.doc.layers[1].name, "Renamed Layer");
+
+        harness.state_mut().modal = Some(ModalDialog::NewPalette {
+            name: String::new(),
+            error: None,
+            focus_requested: false,
+        });
+        harness.run_steps(3);
+        assert!(harness.state().modal.is_some());
+
+        let cancel = harness.get_by_label("Cancel");
+        cancel.click();
+        harness.run_steps(3);
+        assert!(
+            harness.state().modal.is_none(),
+            "NewPalette Cancel must work without the name field stealing focus every frame"
+        );
     }
 }

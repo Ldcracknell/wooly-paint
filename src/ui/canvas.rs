@@ -95,7 +95,7 @@ impl CanvasViewState {
         let vh = viewport.height() as f64;
         let dw = state.doc.width.max(1) as f64;
         let dh = state.doc.height.max(1) as f64;
-        if vw <= 1.0 || vh <= 1.0 {
+        if vw < 32.0 || vh < 32.0 {
             return;
         }
         let zoom = ((vw - 2.0 * ZOOM_FIT_PAD) / dw)
@@ -314,8 +314,25 @@ impl CanvasViewState {
             self.reset_pan();
         }
 
-        self.paint_brush_cursor(ui, state, viewport, pointer_in);
-        apply_tool_cursor(ui, state, self.mmb_panning || self.space_panning);
+        let canvas_hovered = response.hovered();
+        self.paint_brush_cursor(
+            ui,
+            state,
+            viewport,
+            pointer_in,
+            !modal_open && canvas_hovered,
+        );
+        let panning = self.mmb_panning
+            || self.space_panning
+            || state.active_drag_tool == Some(ToolKind::Hand);
+        if !modal_open && (canvas_hovered || panning || state.active_drag_tool.is_some()) {
+            apply_tool_cursor(
+                ui,
+                state,
+                panning,
+                self.cursor_doc_pos,
+            );
+        }
 
         if state.brush_stroke_in_progress
             || state.active_drag_tool.is_some()
@@ -525,7 +542,11 @@ impl CanvasViewState {
         state: &AppState,
         viewport: Rect,
         pointer: Option<Pos2>,
+        paint: bool,
     ) {
+        if !paint {
+            return;
+        }
         let Some(pos) = pointer else {
             return;
         };
@@ -575,7 +596,7 @@ impl CanvasViewState {
         pointer: Option<Pos2>,
         outcome: &mut CanvasOutcome,
     ) {
-        let hovered = response.hovered() || pointer.is_some_and(|p| viewport.contains(p));
+        let hovered = response.hovered();
         let pointer_gone = pointer.is_none() || !hovered && !response.is_pointer_button_down_on();
 
         // Smooth wheel zoom toward the pointer. Ignore dy == 0 so a horizontal swipe cannot zoom.
@@ -1052,21 +1073,58 @@ fn rgba_to_color32(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
 
-fn apply_tool_cursor(ui: &egui::Ui, state: &AppState, panning: bool) {
+fn apply_tool_cursor(
+    ui: &egui::Ui,
+    state: &AppState,
+    panning: bool,
+    pointer_doc: Option<(f64, f64)>,
+) {
     let icon = if panning {
         CursorIcon::Grabbing
     } else {
         match state.tool {
             ToolKind::Hand => CursorIcon::Grab,
-            ToolKind::Eyedropper => CursorIcon::Crosshair,
-            ToolKind::Fill => CursorIcon::Crosshair,
-            ToolKind::Move => CursorIcon::Move,
-            ToolKind::SelectRect | ToolKind::MagicSelect => CursorIcon::Crosshair,
-            ToolKind::Brush | ToolKind::Pixel | ToolKind::Eraser => CursorIcon::None,
-            _ => CursorIcon::Crosshair,
+            ToolKind::Move => move_tool_cursor(state, pointer_doc),
+            ToolKind::Brush
+            | ToolKind::Pixel
+            | ToolKind::Eraser
+            | ToolKind::Eyedropper
+            | ToolKind::Fill
+            | ToolKind::Line
+            | ToolKind::Rect
+            | ToolKind::Ellipse
+            | ToolKind::SelectRect
+            | ToolKind::MagicSelect => CursorIcon::Crosshair,
         }
     };
     ui.ctx().set_cursor_icon(icon);
+}
+
+fn move_tool_cursor(state: &AppState, pointer_doc: Option<(f64, f64)>) -> CursorIcon {
+    let Some((x, y)) = pointer_doc else {
+        return CursorIcon::Move;
+    };
+    let Some(f) = state.floating.as_ref() else {
+        return CursorIcon::Move;
+    };
+    match float_press_at(x, y, state.zoom, f) {
+        FloatPress::Rotate => CursorIcon::Grab,
+        FloatPress::Corner(i) => {
+            if i % 2 == 0 {
+                CursorIcon::ResizeNwSe
+            } else {
+                CursorIcon::ResizeNeSw
+            }
+        }
+        FloatPress::Edge(e) => {
+            if e % 2 == 0 {
+                CursorIcon::ResizeVertical
+            } else {
+                CursorIcon::ResizeHorizontal
+            }
+        }
+        FloatPress::Body | FloatPress::Outside => CursorIcon::Move,
+    }
 }
 
 fn push_recent_color(state: &mut AppState, color: [u8; 4], outcome: &mut CanvasOutcome) {
@@ -1710,7 +1768,7 @@ fn clip_selection_rect(
     clip_rect_to_doc(state.doc.width, state.doc.height, (x, y, w, h))
 }
 
-    fn release_select_rect(state: &mut AppState, doc: (f64, f64), shift: bool) {
+fn release_select_rect(state: &mut AppState, doc: (f64, f64), shift: bool) {
     let Some((x0, y0)) = state.drag_start_doc else {
         return;
     };

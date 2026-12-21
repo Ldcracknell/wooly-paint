@@ -22,11 +22,24 @@ pub enum LayersAction {
 pub struct LayersPanelState {
     renaming_layer: Option<usize>,
     rename_buf: String,
+    rename_just_started: bool,
 }
 
 impl LayersPanelState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub fn begin_rename_for_test(&mut self, index: usize, current_name: &str) {
+        self.renaming_layer = Some(index);
+        self.rename_buf = current_name.to_string();
+        self.rename_just_started = true;
+    }
+
+    #[cfg(test)]
+    pub fn is_renaming(&self) -> bool {
+        self.renaming_layer.is_some()
     }
 
     pub fn show_layers_panel(
@@ -38,6 +51,7 @@ impl LayersPanelState {
     ) -> LayersAction {
         let mut action = LayersAction::None;
 
+        ui.set_max_width(ui.available_width());
         ui.horizontal(|ui| {
             widgets::section_label(ui, theme, "LAYERS");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -99,9 +113,10 @@ impl LayersPanelState {
                         .size(11.0)
                         .color(theme.text_muted),
                 );
+                let combo_w = (ui.available_width() - 2.0).max(48.0);
                 egui::ComboBox::from_id_salt("layer_blend")
                     .selected_text(blend.as_str())
-                    .width(ui.available_width())
+                    .width(combo_w)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut blend, BlendMode::Normal, "Normal");
                         ui.selectable_value(&mut blend, BlendMode::Multiply, "Multiply");
@@ -114,6 +129,9 @@ impl LayersPanelState {
                         .size(11.0)
                         .color(theme.text_muted),
                 );
+                let pct_w = 36.0;
+                let slider_w = (ui.available_width() - pct_w - 8.0).max(40.0);
+                ui.spacing_mut().slider_width = slider_w;
                 let slider = ui.add(
                     egui::Slider::new(&mut opacity_pct, 0..=100)
                         .show_value(false)
@@ -215,7 +233,10 @@ impl LayersPanelState {
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         cancel_rename = true;
                     }
-                    edit.request_focus();
+                    if self.rename_just_started {
+                        edit.request_focus();
+                        self.rename_just_started = false;
+                    }
                 } else {
                     let label = egui::Label::new(
                         egui::RichText::new(&name)
@@ -265,10 +286,12 @@ impl LayersPanelState {
         if start_rename {
             self.renaming_layer = Some(index);
             self.rename_buf = state.doc.layers[index].name.clone();
+            self.rename_just_started = true;
         }
         if cancel_rename {
             self.renaming_layer = None;
             self.rename_buf.clear();
+            self.rename_just_started = false;
         } else if commit_rename {
             let trimmed = self.rename_buf.trim();
             if !trimmed.is_empty() {
@@ -277,6 +300,7 @@ impl LayersPanelState {
             }
             self.renaming_layer = None;
             self.rename_buf.clear();
+            self.rename_just_started = false;
         }
         if select && state.doc.active_layer != index {
             state.doc.active_layer = index;

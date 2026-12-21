@@ -120,6 +120,7 @@ pub enum ModalDialog {
     NewPalette {
         name: String,
         error: Option<String>,
+        focus_requested: bool,
     },
     ManagePalettes {
         selected: usize,
@@ -252,9 +253,11 @@ pub fn show_modal_dialog(
                 ModalDialog::OversizePaste { w, h, premul_data } => {
                     show_oversize_paste(ui, theme, state, *w, *h, premul_data)
                 }
-                ModalDialog::NewPalette { name, error } => {
-                    show_new_palette(ui, ctx, theme, name, error)
-                }
+                ModalDialog::NewPalette {
+                    name,
+                    error,
+                    focus_requested,
+                } => show_new_palette(ui, ctx, theme, name, error, focus_requested),
                 ModalDialog::ManagePalettes {
                     selected,
                     rename_buf,
@@ -747,6 +750,7 @@ fn show_new_palette(
     theme: &ThemeColors,
     name: &mut String,
     error: &mut Option<String>,
+    focus_requested: &mut bool,
 ) -> DialogOutcome {
     heading(ui, theme, "New palette");
     let edit = ui.add(
@@ -754,7 +758,10 @@ fn show_new_palette(
             .desired_width(f32::INFINITY)
             .hint_text("Palette name"),
     );
-    edit.request_focus();
+    if !*focus_requested {
+        edit.request_focus();
+        *focus_requested = true;
+    }
     if let Some(err) = error.as_deref() {
         ui.add_space(4.0);
         error_label(ui, theme, err);
@@ -794,6 +801,7 @@ fn show_manage_palettes(
     *selected = (*selected).min(state.palette_book.entries.len() - 1);
 
     let mut outcome = DialogOutcome::KeepOpen;
+    let mut palettes_changed = false;
     ui.columns(2, |cols| {
         cols[0].vertical(|ui| {
             muted_label(ui, theme, "Palettes");
@@ -834,6 +842,7 @@ fn show_manage_palettes(
                     *rename_buf = state.palette_book.entries[*selected].name.clone();
                     new_name_buf.clear();
                     *error = None;
+                    palettes_changed = true;
                 }
             }
             ui.add_space(6.0);
@@ -862,6 +871,7 @@ fn show_manage_palettes(
                         *rename_buf = state.palette_book.entries[keep].name.clone();
                         *selected = keep;
                         *error = None;
+                        palettes_changed = true;
                     } else {
                         *error = Some("Enter a palette name.".into());
                     }
@@ -880,6 +890,7 @@ fn show_manage_palettes(
                         *selected = (*selected).min(state.palette_book.entries.len() - 1);
                         *rename_buf = state.palette_book.entries[*selected].name.clone();
                         *error = None;
+                        palettes_changed = true;
                     }
                 });
             });
@@ -943,12 +954,18 @@ fn show_manage_palettes(
                     });
                 });
             if let Some(ci) = remove_idx {
-                if !state.palette_book.remove_color_at(pal_idx, ci) {
+                if state.palette_book.remove_color_at(pal_idx, ci) {
+                    palettes_changed = true;
+                } else {
                     *error = Some("A palette must keep at least one color.".into());
                 }
             }
         });
     });
+
+    if palettes_changed {
+        crate::settings::persist(state);
+    }
 
     if let Some(err) = error.as_deref() {
         ui.add_space(6.0);
@@ -957,6 +974,7 @@ fn show_manage_palettes(
     ui.add_space(12.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if darkline_button(ui, theme, "Close", ButtonKind::Secondary) {
+            crate::settings::persist(state);
             outcome = DialogOutcome::Closed;
         }
     });

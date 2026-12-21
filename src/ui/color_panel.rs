@@ -216,6 +216,7 @@ impl ColorPanelState {
         self.sync_from_state(state);
         let mut action = ColorPanelAction::None;
 
+        ui.set_max_width(ui.available_width());
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
         ui.add_space(3.0);
 
@@ -333,7 +334,7 @@ impl ColorPanelState {
 
             state.palette_book.clamp_active();
             let active_name = state.palette_book.active_palette().name.clone();
-            let combo_w = (ui.available_width() - 32.0).max(64.0);
+            let combo_w = (ui.available_width() - 36.0).max(64.0);
             let mut selected = state.palette_book.active;
             let combo = egui::ComboBox::from_id_salt("palette_dropdown")
                 .selected_text(active_name)
@@ -580,7 +581,7 @@ impl ColorPanelState {
                     .color(theme.text_muted)
                     .monospace(),
             );
-            let bar_w = (ui.available_width() - DRAG_W - 8.0).max(48.0);
+            let bar_w = (ui.available_width() - DRAG_W - 14.0).max(40.0);
             let (rect, resp) =
                 ui.allocate_exact_size(Vec2::new(bar_w, SLIDER_H), Sense::click_and_drag());
             self.paint_slider_track(ui, rect, kind, hsv, rgba, theme);
@@ -630,9 +631,10 @@ impl ColorPanelState {
                     .size(11.0)
                     .color(theme.text_muted),
             );
-            let edit = ui.add(
+            let edit_w = (ui.available_width() - 4.0).max(48.0);
+            let edit = ui.add_sized(
+                Vec2::new(edit_w, 24.0),
                 egui::TextEdit::singleline(&mut self.hex_buf)
-                    .desired_width(ui.available_width())
                     .font(egui::FontId::monospace(12.0))
                     .background_color(theme.bg_elevated)
                     .text_color(theme.text_primary),
@@ -671,8 +673,9 @@ impl ColorPanelState {
         self.ensure_sv_texture(ui.ctx(), hsv.0);
 
         ui.horizontal(|ui| {
+            let avail = ui.available_width();
             ui.add_space(SV_EDGE_PAD);
-            let width = (ui.available_width() - SV_EDGE_PAD).max(32.0);
+            let width = (avail - 2.0 * SV_EDGE_PAD).max(32.0);
             let (rect, resp) =
                 ui.allocate_exact_size(Vec2::new(width, SV_HEIGHT), Sense::click_and_drag());
             if let Some(tex) = self.sv_texture.as_ref() {

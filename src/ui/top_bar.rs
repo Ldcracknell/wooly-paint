@@ -27,6 +27,7 @@ const TOOLS: [ToolKind; 12] = [
 #[derive(Clone, Debug)]
 pub enum TopBarAction {
     NewTab,
+    QuickNewTab,
     Open,
     OpenRecent(PathBuf),
     ClearRecent,
@@ -85,8 +86,8 @@ pub fn show_tab_strip(
         });
 
         let ids = state.tab_ids();
-        // Leave room for the + button, a 6px gap, and the layers toggle.
-        let tabs_width = (ui.available_width() - 72.0).max(80.0);
+        // Leave room for the + button and the layers toggle, with a tight gap after the last tab.
+        let tabs_width = (ui.available_width() - 64.0).max(80.0);
         egui::ScrollArea::horizontal()
             .id_salt("tab_strip_scroll")
             .max_width(tabs_width)
@@ -125,9 +126,8 @@ pub fn show_tab_strip(
                     }
                 });
             });
-        ui.add_space(2.0);
         if widgets::icon_button(ui, atlas, theme, UiIcon::Plus, false, "New tab").clicked() {
-            actions.push(TopBarAction::NewTab);
+            actions.push(TopBarAction::QuickNewTab);
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
