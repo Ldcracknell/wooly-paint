@@ -1,0 +1,161 @@
+//! Darkline OLED-dark and crisp light palettes plus egui style application.
+
+use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
+
+fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb(
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
+    )
+}
+
+/// Semantic colors for one appearance.
+#[derive(Clone, Copy, Debug)]
+pub struct ThemeColors {
+    pub bg_base: Color32,
+    pub bg_surface: Color32,
+    pub bg_elevated: Color32,
+    pub bg_hover: Color32,
+    pub bg_active: Color32,
+    pub border_subtle: Color32,
+    pub border_strong: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
+    pub canvas_well: Color32,
+    pub accent: Color32,
+    pub focus_ring: Color32,
+    pub danger: Color32,
+    pub dark: bool,
+}
+
+impl ThemeColors {
+    pub fn dark() -> Self {
+        Self {
+            bg_base: rgb(0x090909),
+            bg_surface: rgb(0x111111),
+            bg_elevated: rgb(0x181818),
+            bg_hover: rgb(0x1f1f1f),
+            bg_active: rgb(0x242424),
+            border_subtle: rgb(0x1f1f1f),
+            border_strong: rgb(0x2e2e2e),
+            text_primary: rgb(0xededed),
+            text_secondary: rgb(0x8f8f8f),
+            text_muted: rgb(0x5c5c5c),
+            canvas_well: rgb(0x0c0c0c),
+            accent: rgb(0xe5e5e5),
+            focus_ring: rgb(0x52525b),
+            danger: rgb(0xef4444),
+            dark: true,
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            bg_base: rgb(0xf5f5f5),
+            bg_surface: rgb(0xffffff),
+            bg_elevated: rgb(0xebebeb),
+            bg_hover: rgb(0xe6e6e6),
+            bg_active: rgb(0xdcdce0),
+            border_subtle: rgb(0xe4e4e7),
+            border_strong: rgb(0xd4d4d8),
+            text_primary: rgb(0x18181b),
+            text_secondary: rgb(0x71717a),
+            text_muted: rgb(0xa1a1aa),
+            canvas_well: rgb(0xececef),
+            accent: rgb(0x18181b),
+            focus_ring: rgb(0x52525b),
+            danger: rgb(0xdc2626),
+            dark: false,
+        }
+    }
+}
+
+/// Apply Darkline visuals: 6px widgets, 10px windows, 1px hairlines, no heavy shadows.
+pub fn apply_theme(ctx: &egui::Context, theme: &ThemeColors) {
+    let mut visuals = if theme.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.dark_mode = theme.dark;
+    visuals.override_text_color = Some(theme.text_primary);
+    visuals.weak_text_color = Some(theme.text_secondary);
+    visuals.hyperlink_color = theme.accent;
+    visuals.faint_bg_color = theme.bg_elevated;
+    visuals.extreme_bg_color = theme.bg_elevated;
+    visuals.text_edit_bg_color = Some(theme.bg_elevated);
+    visuals.warn_fg_color = theme.danger;
+    visuals.error_fg_color = theme.danger;
+    visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.window_shadow = egui::Shadow::NONE;
+    visuals.window_fill = theme.bg_surface;
+    visuals.window_stroke = Stroke::new(1.0, theme.border_strong);
+    visuals.menu_corner_radius = CornerRadius::same(6);
+    visuals.panel_fill = theme.bg_base;
+    visuals.popup_shadow = egui::Shadow::NONE;
+    visuals.selection.bg_fill = theme.bg_active;
+    visuals.selection.stroke = Stroke::new(1.0, theme.accent);
+
+    let widget_radius = CornerRadius::same(6);
+    let hairline = Stroke::new(1.0, theme.border_subtle);
+    visuals.widgets.noninteractive.bg_fill = theme.bg_surface;
+    visuals.widgets.noninteractive.weak_bg_fill = theme.bg_surface;
+    visuals.widgets.noninteractive.bg_stroke = hairline;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, theme.text_primary);
+    visuals.widgets.noninteractive.corner_radius = widget_radius;
+
+    visuals.widgets.inactive.bg_fill = theme.bg_elevated;
+    visuals.widgets.inactive.weak_bg_fill = theme.bg_elevated;
+    visuals.widgets.inactive.bg_stroke = hairline;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, theme.text_primary);
+    visuals.widgets.inactive.corner_radius = widget_radius;
+
+    visuals.widgets.hovered.bg_fill = theme.bg_hover;
+    visuals.widgets.hovered.weak_bg_fill = theme.bg_hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, theme.border_strong);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, theme.text_primary);
+    visuals.widgets.hovered.corner_radius = widget_radius;
+
+    visuals.widgets.active.bg_fill = theme.bg_active;
+    visuals.widgets.active.weak_bg_fill = theme.bg_active;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, theme.focus_ring);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, theme.text_primary);
+    visuals.widgets.active.corner_radius = widget_radius;
+
+    visuals.widgets.open.bg_fill = theme.bg_active;
+    visuals.widgets.open.weak_bg_fill = theme.bg_active;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, theme.border_strong);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, theme.text_primary);
+    visuals.widgets.open.corner_radius = widget_radius;
+
+    ctx.set_visuals(visuals.clone());
+    ctx.global_style_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        style.spacing.window_margin = egui::Margin::same(10);
+        style.spacing.menu_margin = egui::Margin::same(6);
+        style.visuals = visuals;
+        style.text_styles.insert(
+            TextStyle::Body,
+            FontId::new(13.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::new(13.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new(11.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(16.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(12.0, FontFamily::Monospace),
+        );
+    });
+}

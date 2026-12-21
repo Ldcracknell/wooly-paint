@@ -2,8 +2,8 @@ use crate::document::{
     composite_layers_prefix_into, Document, History, UndoTile, UNDO_TILE_SIZE,
 };
 use crate::palette::PaletteBook;
+use crate::settings::ColorTheme;
 use crate::tools::{BrushStampCache, ToolKind};
-use gtk::cairo::ImageSurface;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -105,6 +105,7 @@ pub struct InactiveTabData {
     pub floating: Option<FloatingSelection>,
     pub document_visual_revision: u64,
     pub layers_stack_revision: u64,
+    pub save_revision: u64,
 }
 
 /// Metadata and optional parked payload for an open tab.
@@ -165,18 +166,19 @@ pub struct AppState {
     pub palette_book: PaletteBook,
     /// Recently opened documents (paths), newest first; at most 5 kept.
     pub recent_files: Vec<PathBuf>,
+    /// Appearance preference persisted with other settings.
+    pub color_theme: ColorTheme,
+    /// Tool captured at pointer-down so mid-drag tool switches cannot corrupt the stroke.
+    pub active_drag_tool: Option<ToolKind>,
+    /// Monotonically bumped on every document mutation, including incremental stroke commits.
+    pub save_revision: u64,
     /// Bumped when layer pixels, stack, visibility, opacity, or canvas size change (not selection/pan/zoom).
     pub document_visual_revision: u64,
     /// Bumped when layers other than the active layer (or stack structure/visibility/opacity/blend/size) change.
     pub layers_stack_revision: u64,
     /// Cached full-document composite (premultiplied RGBA), valid when `composite_cache_at_revision == document_visual_revision`.
     pub composite_cache_premul: Vec<u8>,
-    /// Cairo `ImageSurface` for painting the flattened document (BGRA premul); pixels updated from `composite_cache_premul`.
-    pub composite_cache_surface: Option<ImageSurface>,
     pub composite_cache_at_revision: u64,
-    /// Cached Cairo `ImageSurface` for the current `FloatingSelection`, keyed by `FloatingSelection::id`.
-    pub floating_surface_cache: Option<ImageSurface>,
-    pub floating_surface_id: Option<u64>,
     /// Persistent brush falloff + subpixel mask cache across drag events and strokes.
     pub brush_stamp_cache: BrushStampCache,
     /// While true, incremental dirty-rect compositing is used during brush/pixel/eraser strokes.
@@ -269,13 +271,13 @@ impl AppState {
             recent_colors: Vec::new(),
             palette_book: PaletteBook::new_builtin_only(),
             recent_files: Vec::new(),
+            color_theme: ColorTheme::System,
+            active_drag_tool: None,
+            save_revision: 0,
             document_visual_revision: 0,
             layers_stack_revision: 0,
             composite_cache_premul: Vec::new(),
-            composite_cache_surface: None,
             composite_cache_at_revision: u64::MAX,
-            floating_surface_cache: None,
-            floating_surface_id: None,
             brush_stamp_cache: BrushStampCache::new(),
             brush_stroke_in_progress: false,
             stroke_next_dab_distance: 0.0,
@@ -334,9 +336,14 @@ impl AppState {
             && (!self.below_cache_has_content || self.below_cache_buf.len() == (dw * dh * 4) as usize)
     }
 
+    fn bump_save_revision(&mut self) {
+        self.save_revision = self.save_revision.wrapping_add(1);
+    }
+
     /// Invalidate composite cache (call after any change that affects flattened pixels).
     pub fn bump_document_revision(&mut self) {
         self.document_visual_revision = self.document_visual_revision.wrapping_add(1);
+        self.bump_save_revision();
     }
 
     /// Invalidate both composite cache AND the cached "layers below active" composite
@@ -344,6 +351,7 @@ impl AppState {
     pub fn bump_stack_revision(&mut self) {
         self.document_visual_revision = self.document_visual_revision.wrapping_add(1);
         self.layers_stack_revision = self.layers_stack_revision.wrapping_add(1);
+        self.bump_save_revision();
     }
 
     pub fn add_stroke_dirty_rect(&mut self, rect: Option<(i32, i32, i32, i32)>) {
@@ -377,12 +385,9 @@ impl AppState {
         self.below_cache_has_content = false;
         self.below_cache_revision = u64::MAX;
         self.stroke_dirty_rect = None;
-        self.composite_cache_surface = None;
         self.composite_cache_premul.clear();
         self.composite_cache_premul.shrink_to_fit();
         self.composite_cache_at_revision = u64::MAX;
-        self.floating_surface_cache = None;
-        self.floating_surface_id = None;
     }
 
     pub fn widget_to_doc(&self, wx: f64, wy: f64) -> (f64, f64) {
@@ -465,29 +470,35 @@ impl AppState {
         if let Some(before) = snapshot.full_pixels {
             if layer.pixels != before {
                 self.history.commit_change(snapshot.layer_index, before);
-                self.modified = true;
-                if bump_revision {
-                    self.bump_document_revision();
-                }
-                return true;
-            }
-            return false;
-        }
-        let changed_tiles: Vec<UndoTile> = snapshot
-            .tiles
-            .into_values()
-            .filter(|t| layer_rect_differs(layer, (t.x, t.y, t.w, t.h), &t.pixels))
-            .collect();
-        if !changed_tiles.is_empty() {
-            self.history
-                .commit_tiles_change(snapshot.layer_index, changed_tiles);
             self.modified = true;
-            if bump_revision {
-                self.bump_document_revision();
-            }
+            self.note_layer_pixel_commit(bump_revision);
             return true;
         }
+        return false;
+    }
+    let changed_tiles: Vec<UndoTile> = snapshot
+        .tiles
+        .into_values()
+        .filter(|t| layer_rect_differs(layer, (t.x, t.y, t.w, t.h), &t.pixels))
+        .collect();
+    if !changed_tiles.is_empty() {
+        self.history
+            .commit_tiles_change(snapshot.layer_index, changed_tiles);
+        self.modified = true;
+        self.note_layer_pixel_commit(bump_revision);
+        return true;
+    }
         false
+    }
+
+    /// Record a successful layer-pixel commit: always bump `save_revision` and
+    /// `layers_stack_revision` so async saves and `below_cache` cannot go stale.
+    fn note_layer_pixel_commit(&mut self, bump_revision: bool) {
+        self.layers_stack_revision = self.layers_stack_revision.wrapping_add(1);
+        self.bump_save_revision();
+        if bump_revision {
+            self.document_visual_revision = self.document_visual_revision.wrapping_add(1);
+        }
     }
 
     pub fn commit_stroke_undo(&mut self) -> bool {
@@ -821,8 +832,7 @@ impl AppState {
         self.below_cache_active_layer = usize::MAX;
         self.below_cache_doc_wh = (0, 0);
         self.below_cache_has_content = false;
-        self.floating_surface_cache = None;
-        self.floating_surface_id = None;
+        self.active_drag_tool = None;
     }
 
     pub fn switch_to_tab(&mut self, target_id: u64) -> bool {
@@ -856,6 +866,7 @@ impl AppState {
                 &mut self.layers_stack_revision,
                 incoming.layers_stack_revision,
             ),
+            save_revision: std::mem::replace(&mut self.save_revision, incoming.save_revision),
         };
         self.tabs[prev_idx].inactive = Some(outgoing);
         self.active_tab_id = target_id;
@@ -899,6 +910,7 @@ impl AppState {
             floating: None,
             document_visual_revision: 0,
             layers_stack_revision: 0,
+            save_revision: 0,
         };
         self.tabs.push(TabSlot {
             id,
@@ -1166,10 +1178,12 @@ mod tests {
         state.bump_document_revision();
         assert_eq!(state.document_visual_revision, 1);
         assert_eq!(state.layers_stack_revision, 0);
+        assert_eq!(state.save_revision, 1);
 
         state.bump_stack_revision();
         assert_eq!(state.document_visual_revision, 2);
         assert_eq!(state.layers_stack_revision, 1);
+        assert_eq!(state.save_revision, 2);
     }
 
     #[test]
@@ -1361,7 +1375,6 @@ mod tests {
         state.below_cache_active_layer = 1;
         state.below_cache_doc_wh = (32, 32);
         state.below_cache_has_content = true;
-        state.floating_surface_id = Some(f1_id);
 
         let mut doc2 = Document::new(64, 48);
         doc2.layers[0].pixels[0..4].copy_from_slice(&[99, 88, 77, 255]);
@@ -1392,7 +1405,6 @@ mod tests {
         assert_eq!(state.below_cache_active_layer, usize::MAX);
         assert_eq!(state.below_cache_doc_wh, (0, 0));
         assert!(!state.below_cache_has_content);
-        assert!(state.floating_surface_id.is_none());
 
         // Edit tab2 and verify history is isolated from tab1.
         state.begin_full_undo();
@@ -1705,5 +1717,49 @@ mod tests {
         assert!(sole.is_pristine_untitled_tab(sole_id));
         assert!(sole.is_blank_untitled_tab(sole_id));
         assert_eq!(sole.next_untitled_number, 2);
+    }
+
+    #[test]
+    fn t12_save_revision_bumps_on_incremental_stroke_commit() {
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        let start_save = state.save_revision;
+        let start_visual = state.document_visual_revision;
+        let start_stack = state.layers_stack_revision;
+
+        state.begin_stroke_undo();
+        state.capture_undo_rect(Some((0, 0, 4, 4)));
+        state.doc.layers[0].pixels[0..4].copy_from_slice(&[9, 8, 7, 255]);
+        assert!(state.commit_stroke_undo_with_revision(false));
+        assert_eq!(state.document_visual_revision, start_visual);
+        assert_eq!(state.layers_stack_revision, start_stack + 1);
+        assert_eq!(state.save_revision, start_save + 1);
+        assert!(state.modified);
+    }
+
+    #[test]
+    fn t12_below_cache_invalidates_after_lower_layer_edit() {
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        state.doc.add_layer();
+        state.doc.layers[0].pixels[0..4].copy_from_slice(&[1, 2, 3, 255]);
+        state.doc.active_layer = 1;
+        state.bump_stack_revision();
+        state.ensure_stroke_composite_below();
+        assert!(state.below_cache_valid());
+        assert!(state.below_cache_has_content);
+        let cached = state.below_cache_buf.clone();
+
+        // Edit Layer 0, then return to Layer 1: cache must rebuild, not stamp stale pixels.
+        state.doc.active_layer = 0;
+        state.begin_full_undo();
+        state.doc.layers[0].pixels[0..4].copy_from_slice(&[40, 50, 60, 255]);
+        assert!(state.commit_stroke_undo_with_revision(false));
+        state.doc.active_layer = 1;
+        assert!(!state.below_cache_valid());
+        state.ensure_stroke_composite_below();
+        assert!(state.below_cache_valid());
+        assert_ne!(state.below_cache_buf, cached);
+        assert_eq!(&state.below_cache_buf[0..4], &[40, 50, 60, 255]);
     }
 }

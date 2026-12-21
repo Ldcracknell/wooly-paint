@@ -1,17 +1,43 @@
-//! Persistent app preferences (color theme, tool keybinds) under the XDG config directory.
+//! Persistent app preferences (color theme, tool keybinds) under the platform config directory.
 
 use crate::palette::{NamedPalette, PaletteBook};
 use crate::state::AppState;
 use crate::tools::ToolKind;
-use libadwaita::ColorScheme;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Max paths kept in File → Recent Files and in settings.json.
 pub const MAX_RECENT_FILES: usize = 5;
 
 const CONFIG_DIR: &str = "wooly-paint";
 const SETTINGS_FILE: &str = "settings.json";
+
+/// Appearance preference stored as `"default"`, `"light"`, or `"dark"`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum ColorTheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ColorTheme {
+    pub fn from_storage(s: &str) -> Self {
+        match s.trim() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn to_storage(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "default",
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Default)]
 struct FileSettings {
@@ -27,6 +53,8 @@ struct FileSettings {
     active_palette: usize,
     #[serde(default)]
     show_pixel_grid: bool,
+    #[serde(default)]
+    deleted_builtin_palettes: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -37,17 +65,35 @@ struct StoredBind {
 }
 
 fn config_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let mut h = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."));
-            h.push(".config");
-            h
-        });
-    base.join(CONFIG_DIR).join(SETTINGS_FILE)
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("APPDATA")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let mut h = std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                h.push("AppData");
+                h.push("Roaming");
+                h
+            });
+        return base.join(CONFIG_DIR).join(SETTINGS_FILE);
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let mut h = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                h.push(".config");
+                h
+            });
+        base.join(CONFIG_DIR).join(SETTINGS_FILE)
+    }
 }
 
 fn tool_to_name(t: ToolKind) -> &'static str {
@@ -72,24 +118,15 @@ fn tool_from_name(s: &str) -> Option<ToolKind> {
     }
 }
 
-fn normalized_theme(s: &str) -> &'static str {
-    match s {
-        "light" => "light",
-        "dark" => "dark",
-        _ => "default",
-    }
-}
-
 fn parse_saved_color_scheme(bytes: &[u8]) -> &'static str {
     let Ok(parsed) = serde_json::from_slice::<FileSettings>(bytes) else {
         return "default";
     };
-    normalized_theme(parsed.color_scheme.trim())
+    ColorTheme::from_storage(parsed.color_scheme.trim()).to_storage()
 }
 
 /// Read only the stored appearance value (`"default"`, `"light"`, or `"dark"`) without touching [`AppState`].
-/// Used before `GtkApplication` exists so libadwaita can apply the scheme early.
-pub(crate) fn saved_color_scheme_menu_value() -> &'static str {
+pub fn saved_color_scheme_menu_value() -> &'static str {
     let path = config_path();
     let Ok(bytes) = std::fs::read(&path) else {
         return "default";
@@ -127,19 +164,10 @@ fn merge_keybinds(stored: &[StoredBind]) -> Vec<(ToolKind, Option<char>)> {
     out
 }
 
-fn color_scheme_to_storage(scheme: ColorScheme) -> &'static str {
-    match scheme {
-        ColorScheme::ForceLight | ColorScheme::PreferLight => "light",
-        ColorScheme::ForceDark | ColorScheme::PreferDark => "dark",
-        ColorScheme::Default => "default",
-        _ => "default",
-    }
-}
-
-fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (&'static str, bool) {
+fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (ColorTheme, bool) {
     let parsed: FileSettings = match serde_json::from_slice(bytes) {
         Ok(p) => p,
-        Err(_) => return ("default", false),
+        Err(_) => return (ColorTheme::System, false),
     };
     if !parsed.tool_keybinds.is_empty() {
         state.tool_keybinds = merge_keybinds(&parsed.tool_keybinds);
@@ -147,6 +175,7 @@ fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (&'static str, bool) {
     if !parsed.palettes.is_empty() {
         state.palette_book = PaletteBook::from_loaded(parsed.palettes, parsed.active_palette);
     }
+    state.palette_book.deleted_builtin_palettes = parsed.deleted_builtin_palettes;
     let merged_presets = state.palette_book.merge_missing_builtin_presets();
     state.show_pixel_grid = parsed.show_pixel_grid;
     state.recent_files = parsed
@@ -156,14 +185,16 @@ fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (&'static str, bool) {
         .filter(|p| p.is_file())
         .take(MAX_RECENT_FILES)
         .collect();
-    (normalized_theme(parsed.color_scheme.trim()), merged_presets)
+    let theme = ColorTheme::from_storage(parsed.color_scheme.trim());
+    state.color_theme = theme;
+    (theme, merged_presets)
 }
 
-/// Load preferences into `state` and return the color theme menu value (`"default"`, `"light"`, or `"dark"`).
-pub fn load_into(state: &mut AppState) -> &'static str {
+/// Load preferences into `state`, including [`AppState::color_theme`].
+pub fn load_into(state: &mut AppState) -> ColorTheme {
     let path = config_path();
     let Ok(bytes) = std::fs::read(&path) else {
-        return "default";
+        return state.color_theme;
     };
     let (theme, merged_presets) = load_from_bytes(state, &bytes);
     if merged_presets {
@@ -172,10 +203,32 @@ pub fn load_into(state: &mut AppState) -> &'static str {
     theme
 }
 
+fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(SETTINGS_FILE);
+    let tmp = parent.join(format!(".{file_name}.tmp"));
+    std::fs::write(&tmp, contents)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Windows cannot rename over an existing file.
+            let _ = std::fs::remove_file(path);
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
 /// Write current preferences to disk (best-effort; ignores I/O errors).
 pub fn persist(state: &AppState) {
-    let scheme = libadwaita::StyleManager::default().color_scheme();
-    let theme = color_scheme_to_storage(scheme);
     let binds: Vec<StoredBind> = state
         .tool_keybinds
         .iter()
@@ -190,19 +243,20 @@ pub fn persist(state: &AppState) {
         .filter_map(|p| p.to_str().map(str::to_owned))
         .collect();
     let data = FileSettings {
-        color_scheme: theme.to_string(),
+        color_scheme: state.color_theme.to_storage().to_string(),
         tool_keybinds: binds,
         recent_files,
         palettes: state.palette_book.entries.clone(),
         active_palette: state.palette_book.active,
         show_pixel_grid: state.show_pixel_grid,
+        deleted_builtin_palettes: state.palette_book.deleted_builtin_palettes.clone(),
     };
     let path = config_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(&data) {
-        let _ = std::fs::write(path, json);
+        let _ = atomic_write(&path, &json);
     }
 }
 
@@ -251,22 +305,16 @@ mod tests {
     }
 
     #[test]
-    fn t04_normalized_theme_mapping() {
-        assert_eq!(normalized_theme("light"), "light");
-        assert_eq!(normalized_theme("dark"), "dark");
-        assert_eq!(normalized_theme(""), "default");
-        assert_eq!(normalized_theme("default"), "default");
-        assert_eq!(normalized_theme("LIGHT"), "default");
-        assert_eq!(normalized_theme("UNKNOWN"), "default");
-    }
-
-    #[test]
-    fn t04_color_scheme_to_storage_mapping() {
-        assert_eq!(color_scheme_to_storage(ColorScheme::ForceLight), "light");
-        assert_eq!(color_scheme_to_storage(ColorScheme::PreferLight), "light");
-        assert_eq!(color_scheme_to_storage(ColorScheme::ForceDark), "dark");
-        assert_eq!(color_scheme_to_storage(ColorScheme::PreferDark), "dark");
-        assert_eq!(color_scheme_to_storage(ColorScheme::Default), "default");
+    fn t04_color_theme_storage_mapping() {
+        assert_eq!(ColorTheme::from_storage("light"), ColorTheme::Light);
+        assert_eq!(ColorTheme::from_storage("dark"), ColorTheme::Dark);
+        assert_eq!(ColorTheme::from_storage("default"), ColorTheme::System);
+        assert_eq!(ColorTheme::from_storage(""), ColorTheme::System);
+        assert_eq!(ColorTheme::from_storage("LIGHT"), ColorTheme::System);
+        assert_eq!(ColorTheme::from_storage("UNKNOWN"), ColorTheme::System);
+        assert_eq!(ColorTheme::Light.to_storage(), "light");
+        assert_eq!(ColorTheme::Dark.to_storage(), "dark");
+        assert_eq!(ColorTheme::System.to_storage(), "default");
     }
 
     #[test]
@@ -349,7 +397,7 @@ mod tests {
     fn t06_load_bytes_corrupt_json() {
         let mut state = AppState::default();
         let (theme, merged) = load_from_bytes(&mut state, b"{corrupt");
-        assert_eq!(theme, "default");
+        assert_eq!(theme, ColorTheme::System);
         assert!(!merged);
         assert_eq!(state.palette_book.entries.len(), 6);
     }
@@ -366,7 +414,8 @@ mod tests {
         });
         let bytes = settings.to_string();
         let (theme, merged) = load_from_bytes(&mut state, bytes.as_bytes());
-        assert_eq!(theme, "dark");
+        assert_eq!(theme, ColorTheme::Dark);
+        assert_eq!(state.color_theme, ColorTheme::Dark);
         assert!(merged);
         assert!(state.show_pixel_grid);
         assert_eq!(state.tool_keybinds[0], (ToolKind::Brush, Some('z')));
@@ -378,8 +427,33 @@ mod tests {
     fn t06_load_bytes_partial_empty_json() {
         let mut state = AppState::default();
         let (theme, merged) = load_from_bytes(&mut state, b"{}");
-        assert_eq!(theme, "default");
+        assert_eq!(theme, ColorTheme::System);
         assert!(!merged);
+    }
+
+    #[test]
+    fn t06_deleted_builtin_palette_stays_deleted() {
+        let mut state = AppState::default();
+        let settings = serde_json::json!({
+            "color_scheme": "light",
+            "palettes": [
+                {"name": "Default", "colors": [[0, 0, 0, 255]]},
+                {"name": "Custom", "colors": [[255, 0, 0, 255]]}
+            ],
+            "active_palette": 0,
+            "deleted_builtin_palettes": ["Pico-8", "Game Boy"]
+        });
+        let (theme, merged) = load_from_bytes(&mut state, settings.to_string().as_bytes());
+        assert_eq!(theme, ColorTheme::Light);
+        assert!(merged);
+        assert!(!state.palette_book.entries.iter().any(|p| p.name == "Pico-8"));
+        assert!(!state.palette_book.entries.iter().any(|p| p.name == "Game Boy"));
+        assert!(state.palette_book.entries.iter().any(|p| p.name == "Endesga 32"));
+        assert!(state
+            .palette_book
+            .deleted_builtin_palettes
+            .iter()
+            .any(|n| n == "Pico-8"));
     }
 
     #[test]
@@ -405,11 +479,43 @@ mod tests {
         });
         let mut state = AppState::default();
         let (theme, merged) = load_from_bytes(&mut state, settings.to_string().as_bytes());
-        assert_eq!(theme, "light");
+        assert_eq!(theme, ColorTheme::Light);
         assert!(!merged);
         assert_eq!(state.recent_files.len(), MAX_RECENT_FILES);
         assert_eq!(state.recent_files, existing[..MAX_RECENT_FILES].to_vec());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t06_atomic_write_replaces_existing_file() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t06_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("settings.json");
+        fs::write(&path, b"old").unwrap();
+        atomic_write(&path, "new-contents").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new-contents");
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t06_config_path_uses_platform_config_dir() {
+        let path = config_path();
+        let s = path.to_string_lossy();
+        assert!(s.ends_with("wooly-paint/settings.json") || s.ends_with("wooly-paint\\settings.json"));
+        #[cfg(windows)]
+        {
+            assert!(
+                std::env::var_os("APPDATA").is_some()
+                    || s.contains("AppData")
+                    || path.starts_with(".")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(s.contains(".config") || std::env::var_os("XDG_CONFIG_HOME").is_some());
+        }
     }
 }
