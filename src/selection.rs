@@ -656,6 +656,69 @@ pub fn region_mask_outline_segments(
     out
 }
 
+/// Chain unordered boundary segments into closed polyline loops (preferring 90° turns at degree-4 vertices).
+pub fn chain_outline_loops(segments: &[RegionOutlineSegment]) -> Vec<Vec<(i32, i32)>> {
+    use std::collections::HashMap;
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let mut adj: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, &(x0, y0, x1, y1)) in segments.iter().enumerate() {
+        adj.entry((x0, y0)).or_default().push(i);
+        adj.entry((x1, y1)).or_default().push(i);
+    }
+    let mut used = vec![false; segments.len()];
+    let mut loops = Vec::new();
+    for start_idx in 0..segments.len() {
+        if used[start_idx] {
+            continue;
+        }
+        used[start_idx] = true;
+        let (x0, y0, x1, y1) = segments[start_idx];
+        let start = (x0, y0);
+        let mut prev = start;
+        let mut cur = (x1, y1);
+        let mut pts = vec![start, cur];
+        while cur != start {
+            let Some(cands) = adj.get(&cur) else {
+                break;
+            };
+            let dir_x = (cur.0 - prev.0).signum();
+            let dir_y = (cur.1 - prev.1).signum();
+            let mut chosen: Option<(usize, (i32, i32))> = None;
+            for &si in cands {
+                if used[si] {
+                    continue;
+                }
+                let (ax, ay, bx, by) = segments[si];
+                let next = if (ax, ay) == cur { (bx, by) } else { (ax, ay) };
+                let ndx = (next.0 - cur.0).signum();
+                let ndy = (next.1 - cur.1).signum();
+                let is_turn = dir_x * ndx + dir_y * ndy == 0;
+                match chosen {
+                    None => chosen = Some((si, next)),
+                    Some(_) if is_turn => {
+                        chosen = Some((si, next));
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+            let Some((si, next)) = chosen else {
+                break;
+            };
+            used[si] = true;
+            prev = cur;
+            cur = next;
+            pts.push(cur);
+        }
+        if pts.len() >= 2 {
+            loops.push(pts);
+        }
+    }
+    loops
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,5 +983,36 @@ mod tests {
         let from_none =
             Selection::combine(None, Selection::Rect(1, 1, 2, 2), SelectionOp::Add, 8, 8).unwrap();
         assert!(from_none.contains_point(1.0, 1.0));
+    }
+
+    #[test]
+    fn chain_outline_loops_handles_squares_diagonals_and_disjoint_regions() {
+        let mut sq = RegionMask::new(4, 4);
+        sq.insert(1, 1, 2, 1);
+        let sq_segs = region_mask_outline_segments(&sq, 4, 4);
+        let sq_loops = chain_outline_loops(&sq_segs);
+        assert_eq!(sq_loops.len(), 1);
+        assert_eq!(sq_loops[0].first(), sq_loops[0].last());
+        assert_eq!(sq_loops[0].len(), 5);
+
+        let mut diag = RegionMask::new(6, 6);
+        diag.insert(1, 1, 2, 1);
+        diag.insert(2, 2, 3, 1);
+        diag.insert(3, 3, 4, 1);
+        let diag_segs = region_mask_outline_segments(&diag, 6, 6);
+        let diag_loops = chain_outline_loops(&diag_segs);
+        let total_edges: usize = diag_loops.iter().map(|l| l.len().saturating_sub(1)).sum();
+        assert_eq!(total_edges, diag_segs.len());
+        for lp in &diag_loops {
+            assert_eq!(lp.first(), lp.last());
+        }
+
+        let mut two = RegionMask::new(8, 8);
+        two.insert(0, 0, 1, 1);
+        two.insert(5, 5, 6, 1);
+        let two_segs = region_mask_outline_segments(&two, 8, 8);
+        let two_loops = chain_outline_loops(&two_segs);
+        assert_eq!(two_loops.len(), 2);
+        assert!(two_loops.iter().all(|l| l.first() == l.last() && l.len() == 5));
     }
 }

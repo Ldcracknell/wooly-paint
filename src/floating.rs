@@ -387,7 +387,7 @@ fn is_integer_scale(f: &FloatingSelection) -> bool {
     (f.scale_x - f.scale_x.round()).abs() < 1e-4 && (f.scale_y - f.scale_y.round()).abs() < 1e-4
 }
 
-fn use_nearest_filter(f: &FloatingSelection) -> bool {
+pub fn use_nearest_filter(f: &FloatingSelection) -> bool {
     angle_is_axis_aligned(f.angle_deg) && is_integer_scale(f)
 }
 

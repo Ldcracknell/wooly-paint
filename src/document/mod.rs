@@ -29,7 +29,7 @@ pub enum ScaleFilter {
     Lanczos3,
 }
 
-const MAX_ORA_DIMENSION: u32 = 16384;
+pub const MAX_CANVAS_DIMENSION: u32 = 16384;
 static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -67,21 +67,56 @@ impl Document {
     }
 
     /// Single-layer import: any raster format enabled on the `image` dependency (not OpenRaster).
+    #[cfg(test)]
     pub fn load_raster_image(path: &Path) -> Result<Self> {
+        Self::load_raster_image_with_notice(path).map(|(doc, _)| doc)
+    }
+
+    /// Single-layer import that also reports user-facing notices (such as multi-frame GIF truncation).
+    pub fn load_raster_image_with_notice(path: &Path) -> Result<(Self, Option<String>)> {
+        use image::AnimationDecoder;
+
+        let reader = image::ImageReader::open(path)
+            .with_context(|| format!("open {}", path.display()))?
+            .with_guessed_format()
+            .with_context(|| format!("detect format {}", path.display()))?;
+        let format = reader.format();
+        let (width, height) = reader
+            .into_dimensions()
+            .with_context(|| format!("read dimensions {}", path.display()))?;
+        validate_canvas_dimensions(width, height)?;
+
         let img = image::open(path)
             .with_context(|| format!("open {}", path.display()))?
             .into_rgba8();
         let (width, height) = img.dimensions();
+        validate_canvas_dimensions(width, height)?;
         let mut premul = img.into_raw();
         composite::premultiply_in_place(&mut premul);
         let layer = Layer::from_premul(width, height, "Background", premul);
-        Ok(Self {
-            width,
-            height,
-            layers: vec![layer],
-            active_layer: 0,
-            path: Some(path.to_path_buf()),
-        })
+
+        let notice = if format == Some(ImageFormat::Gif) {
+            File::open(path)
+                .ok()
+                .and_then(|f| image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)).ok())
+                .and_then(|dec| {
+                    (dec.into_frames().take(2).count() > 1)
+                        .then(|| "Animated GIF: loaded first frame only".to_string())
+                })
+        } else {
+            None
+        };
+
+        Ok((
+            Self {
+                width,
+                height,
+                layers: vec![layer],
+                active_layer: 0,
+                path: Some(path.to_path_buf()),
+            },
+            notice,
+        ))
     }
 
     /// Save flattened composite to PNG, JPEG (flattened onto white RGB), WebP, BMP, or GIF.
@@ -351,7 +386,7 @@ impl Document {
             .read_to_string(&mut stack_xml)?;
 
         let (width, height) = parse_image_dims(&stack_xml)?;
-        validate_ora_dimensions(width, height)?;
+        validate_canvas_dimensions(width, height)?;
         let entries = parse_layer_entries(&stack_xml);
 
         let mut layers = Vec::new();
@@ -854,19 +889,19 @@ fn write_png(writer: impl Write, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn validate_ora_dimensions(width: u32, height: u32) -> Result<()> {
+pub fn validate_canvas_dimensions(width: u32, height: u32) -> Result<()> {
     if width == 0 || height == 0 {
-        bail!("ORA image dimensions must be non-zero (got {width}x{height})");
+        bail!("image dimensions must be non-zero (got {width}x{height})");
     }
-    if width > MAX_ORA_DIMENSION || height > MAX_ORA_DIMENSION {
+    if width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
         bail!(
-            "ORA image dimensions {width}x{height} exceed maximum {MAX_ORA_DIMENSION}x{MAX_ORA_DIMENSION}"
+            "image dimensions {width}x{height} exceed maximum {MAX_CANVAS_DIMENSION}x{MAX_CANVAS_DIMENSION}"
         );
     }
     let pixels = (width as u64).saturating_mul(height as u64);
-    let max_pixels = (MAX_ORA_DIMENSION as u64) * (MAX_ORA_DIMENSION as u64);
+    let max_pixels = (MAX_CANVAS_DIMENSION as u64) * (MAX_CANVAS_DIMENSION as u64);
     if pixels > max_pixels {
-        bail!("ORA image pixel count {pixels} exceeds maximum {max_pixels}");
+        bail!("image pixel count {pixels} exceeds maximum {max_pixels}");
     }
     Ok(())
 }
@@ -1854,5 +1889,65 @@ mod tests {
         assert_eq!(doc.layers[0].pixels, orig);
         assert_eq!(doc.layers[1].pixels, untouched);
         assert!(!doc.flip_layer_x(99));
+    }
+
+    #[test]
+    fn raster_load_rejects_oversized_dimensions_and_try_new_handles_overflow() {
+        assert!(LayerPixels::try_new(u32::MAX, u32::MAX).is_err());
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wooly_paint_raster_cap_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // Craft a minimal valid BMP header claiming 20000x1 (rejected before pixel allocation).
+        let bmp_path = temp_dir.join("huge.bmp");
+        let mut bmp = vec![0u8; 54];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&20000i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        std::fs::write(&bmp_path, bmp).unwrap();
+
+        let err = match Document::load_raster_image(&bmp_path) {
+            Ok(_) => panic!("expected oversized raster image to fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("exceed"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn animated_gif_load_reports_first_frame_notice() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wooly_paint_anim_gif_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let gif_path = temp_dir.join("anim.gif");
+        {
+            let file = File::create(&gif_path).unwrap();
+            let mut enc = image::codecs::gif::GifEncoder::new(file);
+            let f1 = image::Frame::new(RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])));
+            let f2 = image::Frame::new(RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255])));
+            enc.encode_frames([f1, f2]).unwrap();
+        }
+        let (doc, notice) = Document::load_raster_image_with_notice(&gif_path).unwrap();
+        assert_eq!((doc.width, doc.height), (2, 2));
+        assert!(
+            notice.as_deref().is_some_and(|n| n.contains("first frame")),
+            "expected animated GIF notice, got {notice:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

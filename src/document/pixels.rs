@@ -18,20 +18,27 @@ pub struct LayerPixels {
 }
 
 impl LayerPixels {
-    pub fn new(width: u32, height: u32) -> Self {
+    pub fn try_new(width: u32, height: u32) -> anyhow::Result<Self> {
         let (width, height) = (width as usize, height as usize);
         width
             .checked_mul(height)
             .and_then(|n| n.checked_mul(4))
-            .expect("layer dimensions overflow pixel buffer size");
+            .ok_or_else(|| anyhow::anyhow!("layer dimensions overflow pixel buffer size"))?;
         let cols = width.div_ceil(SIDE);
-        let tiles = vec![CLEAR.clone(); cols * height.div_ceil(SIDE)];
-        Self {
+        let tile_count = cols
+            .checked_mul(height.div_ceil(SIDE))
+            .ok_or_else(|| anyhow::anyhow!("layer tile count overflows usize"))?;
+        let tiles = vec![CLEAR.clone(); tile_count];
+        Ok(Self {
             width,
             height,
             cols,
             tiles: Arc::new(tiles),
-        }
+        })
+    }
+
+    pub fn new(width: u32, height: u32) -> Self {
+        Self::try_new(width, height).expect("layer dimensions overflow pixel buffer size")
     }
 
     pub fn len(&self) -> usize {

@@ -2891,6 +2891,50 @@ fn rect_outline_distance(
     }
 }
 
+fn blend_combined_fill_and_outline(
+    dst: &mut [u8],
+    fill_color: [u8; 4],
+    fill_cov: u8,
+    outline_color: [u8; 4],
+    stroke_cov: u8,
+    alpha_lock: bool,
+) {
+    let sa_stroke = div255(outline_color[3] as u32 * stroke_cov as u32);
+    let fill_eff = div255(fill_cov as u32 * (255 - stroke_cov as u32));
+    let sa_fill = div255(fill_color[3] as u32 * fill_eff);
+    let sa = (sa_stroke + sa_fill).min(255);
+    if sa == 0 {
+        return;
+    }
+    let sr = (div255(outline_color[0] as u32 * sa_stroke)
+        + div255(fill_color[0] as u32 * sa_fill))
+    .min(sa) as u8;
+    let sg = (div255(outline_color[1] as u32 * sa_stroke)
+        + div255(fill_color[1] as u32 * sa_fill))
+    .min(sa) as u8;
+    let sb = (div255(outline_color[2] as u32 * sa_stroke)
+        + div255(fill_color[2] as u32 * sa_fill))
+    .min(sa) as u8;
+    if alpha_lock {
+        if dst[3] == 0 {
+            return;
+        }
+        let da = dst[3] as u32;
+        let dr = unpremul_channel(dst[0], dst[3]) as u32;
+        let dg = unpremul_channel(dst[1], dst[3]) as u32;
+        let db = unpremul_channel(dst[2], dst[3]) as u32;
+        let inv = 255 - sa;
+        let r = (sr as u32 + div255(dr * inv)).min(255);
+        let g = (sg as u32 + div255(dg * inv)).min(255);
+        let b = (sb as u32 + div255(db * inv)).min(255);
+        dst[0] = div255(r * da) as u8;
+        dst[1] = div255(g * da) as u8;
+        dst[2] = div255(b * da) as u8;
+    } else {
+        blend_premul_pixel_int(dst, [sr, sg, sb, sa as u8]);
+    }
+}
+
 pub fn draw_rect_styled(
     layer: &mut Layer,
     x0: f64,
@@ -2911,8 +2955,90 @@ pub fn draw_rect_styled(
     let max_x = x0.max(x1);
     let min_y = y0.min(y1);
     let max_y = y0.max(y1);
+    let wants_fill =
+        matches!(fill_mode, ShapeFillMode::Fill | ShapeFillMode::FillAndOutline) && fill_color[3] > 0;
+    let wants_outline = matches!(
+        fill_mode,
+        ShapeFillMode::Outline | ShapeFillMode::FillAndOutline
+    ) && outline_color[3] > 0
+        && radius > 0.0;
+
+    if wants_fill && wants_outline {
+        let r = if aa {
+            cache.prepare(radius, hardness);
+            radius.max(0.55)
+        } else {
+            radius.max(0.5)
+        };
+        let inv_r = 1.0 / r;
+        let bounds = clip_loop_bounds(
+            layer.width as i32,
+            layer.height as i32,
+            (min_x - r - 1.0).floor() as i32,
+            (min_y - r - 1.0).floor() as i32,
+            (max_x + r + 1.0).ceil() as i32 + 1,
+            (max_y + r + 1.0).ceil() as i32 + 1,
+            clip,
+        )?;
+        let falloff = &cache.falloff;
+        let w = layer.width as usize;
+        for iy in bounds.y0..bounds.y1 {
+            let py = iy as f64 + 0.5;
+            let row = iy as usize * w;
+            for span in bounds.spans(iy, bounds.x0, bounds.x1) {
+                for cols in tile_spans(span.start as usize..span.end as usize) {
+                    if alpha_lock && tile_is_clear(layer, cols.start, iy as usize) {
+                        continue;
+                    }
+                    let range = (row + cols.start) * 4..(row + cols.end) * 4;
+                    let mut touched = false;
+                    let mut cov_pairs = [(0u8, 0u8); SIDE];
+                    for (slot, x) in cov_pairs[..cols.len()].iter_mut().zip(cols.clone()) {
+                        let px = x as f64 + 0.5;
+                        let fc = rect_fill_coverage(px, py, min_x, min_y, max_x, max_y, aa);
+                        let d = rect_outline_distance(px, py, min_x, min_y, max_x, max_y);
+                        let sc = if d >= r {
+                            0
+                        } else if aa {
+                            falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
+                        } else {
+                            255
+                        };
+                        if fc != 0 || sc != 0 {
+                            touched = true;
+                        }
+                        *slot = (fc, sc);
+                    }
+                    if !touched {
+                        continue;
+                    }
+                    layer.pixels.edit(range, |_, dst| {
+                        for (px, &(fc, sc)) in
+                            dst.as_chunks_mut::<4>().0.iter_mut().zip(&cov_pairs[..cols.len()])
+                        {
+                            blend_combined_fill_and_outline(
+                                px,
+                                fill_color,
+                                fc,
+                                outline_color,
+                                sc,
+                                alpha_lock,
+                            );
+                        }
+                    });
+                }
+            }
+        }
+        return Some((
+            bounds.x0,
+            bounds.y0,
+            bounds.x1 - bounds.x0,
+            bounds.y1 - bounds.y0,
+        ));
+    }
+
     let mut dirty = None;
-    if matches!(fill_mode, ShapeFillMode::Fill | ShapeFillMode::FillAndOutline) && fill_color[3] > 0 {
+    if wants_fill {
         let bounds = clip_loop_bounds(
             layer.width as i32,
             layer.height as i32,
@@ -2940,72 +3066,45 @@ pub fn draw_rect_styled(
             );
         }
     }
-    if matches!(fill_mode, ShapeFillMode::Outline | ShapeFillMode::FillAndOutline)
-        && outline_color[3] > 0
-        && radius > 0.0
-    {
+    if wants_outline {
         if aa {
             cache.prepare(radius, hardness);
-            let r = radius.max(0.55);
-            let inv_r = 1.0 / r;
-            let bounds = clip_loop_bounds(
-                layer.width as i32,
-                layer.height as i32,
-                (min_x - r - 1.0).floor() as i32,
-                (min_y - r - 1.0).floor() as i32,
-                (max_x + r + 1.0).ceil() as i32,
-                (max_y + r + 1.0).ceil() as i32,
-                clip,
+        }
+        let r = if aa { radius.max(0.55) } else { radius.max(0.5) };
+        let inv_r = 1.0 / r;
+        let bounds = clip_loop_bounds(
+            layer.width as i32,
+            layer.height as i32,
+            (min_x - r - 1.0).floor() as i32,
+            (min_y - r - 1.0).floor() as i32,
+            (max_x + r + 1.0).ceil() as i32,
+            (max_y + r + 1.0).ceil() as i32,
+            clip,
+        );
+        if let Some(bounds) = bounds {
+            let falloff = &cache.falloff;
+            for iy in bounds.y0..bounds.y1 {
+                let py = iy as f64 + 0.5;
+                bounds.paint_row_ex(layer, iy, outline_color, false, alpha_lock, |ix| {
+                    let d = rect_outline_distance(ix as f64 + 0.5, py, min_x, min_y, max_x, max_y);
+                    if d >= r {
+                        0
+                    } else if aa {
+                        falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
+                    } else {
+                        255
+                    }
+                });
+            }
+            dirty = union_dirty(
+                dirty,
+                Some((
+                    bounds.x0,
+                    bounds.y0,
+                    bounds.x1 - bounds.x0,
+                    bounds.y1 - bounds.y0,
+                )),
             );
-            if let Some(bounds) = bounds {
-                let falloff = &cache.falloff;
-                for iy in bounds.y0..bounds.y1 {
-                    let py = iy as f64 + 0.5;
-                    bounds.paint_row_ex(layer, iy, outline_color, false, alpha_lock, |ix| {
-                        let d = rect_outline_distance(ix as f64 + 0.5, py, min_x, min_y, max_x, max_y);
-                        if d >= r {
-                            0
-                        } else {
-                            falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
-                        }
-                    });
-                }
-                dirty = union_dirty(
-                    dirty,
-                    Some((
-                        bounds.x0,
-                        bounds.y0,
-                        bounds.x1 - bounds.x0,
-                        bounds.y1 - bounds.y0,
-                    )),
-                );
-            }
-        } else {
-            let corners = [
-                (min_x, min_y, max_x, min_y),
-                (max_x, min_y, max_x, max_y),
-                (max_x, max_y, min_x, max_y),
-                (min_x, max_y, min_x, min_y),
-            ];
-            for (ax, ay, bx, by) in corners {
-                dirty = union_dirty(
-                    dirty,
-                    draw_line_styled(
-                        layer,
-                        ax,
-                        ay,
-                        bx,
-                        by,
-                        radius,
-                        hardness,
-                        outline_color,
-                        false,
-                        clip,
-                        alpha_lock,
-                        cache,
-                    ),
-                );
-            }
         }
     }
     dirty
@@ -3034,12 +3133,15 @@ pub fn draw_ellipse_styled(
     if rx < 0.25 || ry < 0.25 {
         return None;
     }
+    let wants_fill =
+        matches!(fill_mode, ShapeFillMode::Fill | ShapeFillMode::FillAndOutline) && fill_color[3] > 0;
+    let wants_outline = matches!(
+        fill_mode,
+        ShapeFillMode::Outline | ShapeFillMode::FillAndOutline
+    ) && outline_color[3] > 0
+        && radius > 0.0;
     let r = radius.max(0.55);
-    let pad = if matches!(fill_mode, ShapeFillMode::Fill) {
-        1.0
-    } else {
-        r + 1.0
-    };
+    let pad = if !wants_outline { 1.0 } else { r + 1.0 };
     let bounds = clip_loop_bounds(
         layer.width as i32,
         layer.height as i32,
@@ -3054,39 +3156,92 @@ pub fn draw_ellipse_styled(
     }
     let inv_r = 1.0 / r;
     let falloff = &cache.falloff;
-    for iy in bounds.y0..bounds.y1 {
-        let ey = iy as f64 + 0.5 - cy;
-        if matches!(fill_mode, ShapeFillMode::Fill | ShapeFillMode::FillAndOutline) && fill_color[3] > 0
-        {
-            bounds.paint_row_ex(layer, iy, fill_color, false, alpha_lock, |ix| {
-                let signed_d = ellipse_signed_distance(ix as f64 + 0.5 - cx, ey, rx, ry);
-                if aa {
-                    ellipse_fill_coverage(signed_d)
-                } else if signed_d <= 0.0 {
-                    255
-                } else {
-                    0
-                }
-            });
-        }
-        if matches!(fill_mode, ShapeFillMode::Outline | ShapeFillMode::FillAndOutline)
-            && outline_color[3] > 0
-            && radius > 0.0
-        {
-            bounds.paint_row_ex(layer, iy, outline_color, false, alpha_lock, |ix| {
-                let d = ellipse_signed_distance(ix as f64 + 0.5 - cx, ey, rx, ry).abs();
-                if aa {
-                    if d >= r {
-                        0
-                    } else {
-                        falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
+    if wants_fill && wants_outline {
+        let w = layer.width as usize;
+        for iy in bounds.y0..bounds.y1 {
+            let ey = iy as f64 + 0.5 - cy;
+            let row = iy as usize * w;
+            for span in bounds.spans(iy, bounds.x0, bounds.x1) {
+                for cols in tile_spans(span.start as usize..span.end as usize) {
+                    if alpha_lock && tile_is_clear(layer, cols.start, iy as usize) {
+                        continue;
                     }
-                } else if d < r {
-                    255
-                } else {
-                    0
+                    let range = (row + cols.start) * 4..(row + cols.end) * 4;
+                    let mut touched = false;
+                    let mut cov_pairs = [(0u8, 0u8); SIDE];
+                    for (slot, x) in cov_pairs[..cols.len()].iter_mut().zip(cols.clone()) {
+                        let signed_d = ellipse_signed_distance(x as f64 + 0.5 - cx, ey, rx, ry);
+                        let fc = if aa {
+                            ellipse_fill_coverage(signed_d)
+                        } else if signed_d <= 0.0 {
+                            255
+                        } else {
+                            0
+                        };
+                        let ad = signed_d.abs();
+                        let sc = if ad >= r {
+                            0
+                        } else if aa {
+                            falloff.sample_u8((1.0 - ad * inv_r).clamp(0.0, 1.0))
+                        } else {
+                            255
+                        };
+                        if fc != 0 || sc != 0 {
+                            touched = true;
+                        }
+                        *slot = (fc, sc);
+                    }
+                    if !touched {
+                        continue;
+                    }
+                    layer.pixels.edit(range, |_, dst| {
+                        for (px, &(fc, sc)) in
+                            dst.as_chunks_mut::<4>().0.iter_mut().zip(&cov_pairs[..cols.len()])
+                        {
+                            blend_combined_fill_and_outline(
+                                px,
+                                fill_color,
+                                fc,
+                                outline_color,
+                                sc,
+                                alpha_lock,
+                            );
+                        }
+                    });
                 }
-            });
+            }
+        }
+    } else {
+        for iy in bounds.y0..bounds.y1 {
+            let ey = iy as f64 + 0.5 - cy;
+            if wants_fill {
+                bounds.paint_row_ex(layer, iy, fill_color, false, alpha_lock, |ix| {
+                    let signed_d = ellipse_signed_distance(ix as f64 + 0.5 - cx, ey, rx, ry);
+                    if aa {
+                        ellipse_fill_coverage(signed_d)
+                    } else if signed_d <= 0.0 {
+                        255
+                    } else {
+                        0
+                    }
+                });
+            }
+            if wants_outline {
+                bounds.paint_row_ex(layer, iy, outline_color, false, alpha_lock, |ix| {
+                    let d = ellipse_signed_distance(ix as f64 + 0.5 - cx, ey, rx, ry).abs();
+                    if aa {
+                        if d >= r {
+                            0
+                        } else {
+                            falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
+                        }
+                    } else if d < r {
+                        255
+                    } else {
+                        0
+                    }
+                });
+            }
         }
     }
     Some((
@@ -5199,5 +5354,62 @@ mod tests {
         let j = layer.idx(2, 3);
         layer.pixels.edit(j..j + 4, |_, px| px.copy_from_slice(&[9, 8, 7, 255]));
         assert_eq!(layer_content_bbox(&layer), Some((2, 3, 69, 64)));
+    }
+
+    #[test]
+    fn fill_and_outline_semitransparent_never_double_blends() {
+        let c = [200u8, 40, 20, 128];
+        for aa in [false, true] {
+            let mut cache = BrushStampCache::new();
+            let mut rect_layer = Layer::new(40, 40, "rect");
+            draw_rect_styled(
+                &mut rect_layer,
+                8.0,
+                8.0,
+                30.0,
+                30.0,
+                3.0,
+                1.0,
+                c,
+                c,
+                ShapeFillMode::FillAndOutline,
+                aa,
+                None,
+                false,
+                &mut cache,
+            );
+            for y in 0..40u32 {
+                for x in 0..40u32 {
+                    let a = rect_layer.pixel_premul(x, y)[3];
+                    assert!(a <= 128, "rect aa={aa} double-blended at ({x},{y}): a={a}");
+                }
+            }
+            assert_eq!(rect_layer.pixel_premul(20, 20)[3], 128);
+
+            let mut ell_layer = Layer::new(40, 40, "ell");
+            draw_ellipse_styled(
+                &mut ell_layer,
+                6.0,
+                6.0,
+                32.0,
+                32.0,
+                3.0,
+                1.0,
+                c,
+                c,
+                ShapeFillMode::FillAndOutline,
+                aa,
+                None,
+                false,
+                &mut cache,
+            );
+            for y in 0..40u32 {
+                for x in 0..40u32 {
+                    let a = ell_layer.pixel_premul(x, y)[3];
+                    assert!(a <= 128, "ellipse aa={aa} double-blended at ({x},{y}): a={a}");
+                }
+            }
+            assert_eq!(ell_layer.pixel_premul(19, 19)[3], 128);
+        }
     }
 }

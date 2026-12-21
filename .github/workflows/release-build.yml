@@ -62,12 +62,19 @@ jobs:
         with:
           path: artifacts
 
+      - name: Generate SHA-256 checksums
+        run: |
+          cd artifacts
+          sha256sum wooly-paint-linux-arch/*.tar.gz wooly-paint-windows-x86_64/*.zip \
+            | sed 's|[^ ]*/||' > SHA256SUMS.txt
+
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/wooly-paint-linux-arch/*.tar.gz
             artifacts/wooly-paint-windows-x86_64/*.zip
+            artifacts/SHA256SUMS.txt
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

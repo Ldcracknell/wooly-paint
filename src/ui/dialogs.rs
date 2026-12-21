@@ -58,7 +58,7 @@ impl ExportFormat {
 }
 
 const CANVAS_DIM_MIN: i32 = 1;
-const CANVAS_DIM_MAX: i32 = 16384;
+const CANVAS_DIM_MAX: i32 = crate::document::MAX_CANVAS_DIMENSION as i32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanvasFillMode {
@@ -210,6 +210,27 @@ pub enum ModalDialog {
     CrashRecovery {
         entries: Vec<(u64, String, Option<PathBuf>)>,
     },
+    OverwriteConfirm {
+        path: PathBuf,
+        pending: PendingOverwrite,
+    },
+}
+
+#[derive(Clone)]
+pub enum PendingOverwrite {
+    Save {
+        tab_id: u64,
+        close_after: bool,
+        quit_after: bool,
+    },
+    Export {
+        tab_id: u64,
+        jpeg_quality: u8,
+    },
+    Palette {
+        suggested_name: String,
+        colors: Vec<[u8; 4]>,
+    },
 }
 
 #[derive(Clone)]
@@ -309,6 +330,10 @@ pub enum DialogOutcome {
     CancelLiveFilter,
     RecoverTabs,
     DiscardRecovery,
+    ConfirmOverwrite {
+        path: PathBuf,
+        pending: PendingOverwrite,
+    },
 }
 
 fn is_live_filter_modal(modal: &ModalDialog) -> bool {
@@ -352,7 +377,7 @@ pub fn show_modal_dialog(
         ModalDialog::ManagePalettes { .. } => 560.0,
         ModalDialog::Keybinds { .. } => 440.0,
         ModalDialog::OversizePaste { .. } | ModalDialog::UnsavedChanges { .. } => 400.0,
-        ModalDialog::FlattenSaveWarning { .. } => 440.0,
+        ModalDialog::FlattenSaveWarning { .. } | ModalDialog::OverwriteConfirm { .. } => 440.0,
         ModalDialog::BrightnessContrast { .. }
         | ModalDialog::HueSaturation { .. }
         | ModalDialog::GaussianBlur { .. } => 320.0,
@@ -402,7 +427,7 @@ pub fn show_modal_dialog(
                 quit_after,
             } => show_unsaved_changes(ui, theme, state, tab_queue, *quit_after),
             ModalDialog::OversizePaste { w, h, premul_data } => {
-                show_oversize_paste(ui, theme, state, *w, *h, premul_data)
+                show_oversize_paste(ui, ctx, theme, state, *w, *h, premul_data)
             }
             ModalDialog::NewPalette {
                 name,
@@ -434,7 +459,7 @@ pub fn show_modal_dialog(
                 layer_name,
             } => show_delete_layer(ui, theme, *owner_tab_id, *layer_idx, layer_name),
             ModalDialog::Update(update) => show_update_dialog(ui, theme, update),
-            ModalDialog::Alert { title, message } => show_alert(ui, theme, title, message),
+            ModalDialog::Alert { title, message } => show_alert(ui, ctx, theme, title, message),
             ModalDialog::ScaleImage {
                 width,
                 height,
@@ -476,6 +501,9 @@ pub fn show_modal_dialog(
                 last_applied,
             } => show_gaussian_blur(ui, ctx, theme, radius, last_applied),
             ModalDialog::CrashRecovery { entries } => show_crash_recovery(ui, theme, entries),
+            ModalDialog::OverwriteConfirm { path, pending } => {
+                show_overwrite_confirm(ui, ctx, theme, path, pending)
+            }
         };
     });
 
@@ -571,6 +599,7 @@ fn modal_window_id(modal: &ModalDialog) -> &'static str {
         ModalDialog::HueSaturation { .. } => "Hue / Saturation",
         ModalDialog::GaussianBlur { .. } => "Gaussian Blur",
         ModalDialog::CrashRecovery { .. } => "Crash recovery",
+        ModalDialog::OverwriteConfirm { .. } => "Replace file",
     }
 }
 
@@ -868,6 +897,7 @@ fn show_unsaved_changes(
 
 fn show_oversize_paste(
     ui: &mut Ui,
+    ctx: &egui::Context,
     theme: &ThemeColors,
     state: &AppState,
     w: i32,
@@ -885,6 +915,7 @@ fn show_oversize_paste(
     );
     ui.add_space(12.0);
     let mut outcome = DialogOutcome::KeepOpen;
+    let confirm = enter_pressed(ctx);
     ui.horizontal(|ui| {
         if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
             outcome = DialogOutcome::Closed;
@@ -897,7 +928,7 @@ fn show_oversize_paste(
                 expand_canvas: false,
             };
         }
-        if darkline_button(ui, theme, "Expand Canvas", ButtonKind::Primary) {
+        if darkline_button(ui, theme, "Expand Canvas", ButtonKind::Primary) || confirm {
             outcome = DialogOutcome::OversizePasteApply {
                 w,
                 h,
@@ -1175,6 +1206,21 @@ fn show_keybinds(
             *error = None;
         } else {
             capture_keybind_input(ctx, draft, capturing, error);
+            // Swallow navigation keys while capturing so focus never jumps off the active capture.
+            ctx.input_mut(|i| {
+                for key in [
+                    Key::Tab,
+                    Key::ArrowUp,
+                    Key::ArrowDown,
+                    Key::ArrowLeft,
+                    Key::ArrowRight,
+                    Key::Enter,
+                    Key::Space,
+                ] {
+                    i.consume_key(egui::Modifiers::NONE, key);
+                    i.consume_key(egui::Modifiers::SHIFT, key);
+                }
+            });
         }
     }
 
@@ -1249,7 +1295,9 @@ fn show_keybinds(
         if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
             outcome = DialogOutcome::Closed;
         }
-        if darkline_button(ui, theme, "Save", ButtonKind::Primary) {
+        if darkline_button(ui, theme, "Save", ButtonKind::Primary)
+            || (capturing.is_none() && enter_pressed(ctx))
+        {
             outcome = DialogOutcome::SaveKeybinds(draft.clone());
         }
     });
@@ -1289,11 +1337,24 @@ fn capture_keybind_input(
     }
     let first_char = ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
-            egui::Event::Text(t) => t.chars().next(),
+            egui::Event::Text(t) => t.chars().next().filter(|c| c.is_ascii()),
             _ => None,
         })
     });
-    if let Some(ch) = first_char {
+    let chosen = first_char.or_else(|| {
+        ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    physical_key: Some(pk),
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => egui_key_to_char(*pk),
+                _ => None,
+            })
+        })
+    });
+    if let Some(ch) = chosen {
         match try_assign_keybind(draft, tool, ch) {
             Ok(()) => {
                 *capturing = None;
@@ -1302,6 +1363,48 @@ fn capture_keybind_input(
             Err(msg) => *error = Some(msg),
         }
     }
+}
+
+pub(super) fn egui_key_to_char(key: Key) -> Option<char> {
+    Some(match key {
+        Key::A => 'a',
+        Key::B => 'b',
+        Key::C => 'c',
+        Key::D => 'd',
+        Key::E => 'e',
+        Key::F => 'f',
+        Key::G => 'g',
+        Key::H => 'h',
+        Key::I => 'i',
+        Key::J => 'j',
+        Key::K => 'k',
+        Key::L => 'l',
+        Key::M => 'm',
+        Key::N => 'n',
+        Key::O => 'o',
+        Key::P => 'p',
+        Key::Q => 'q',
+        Key::R => 'r',
+        Key::S => 's',
+        Key::T => 't',
+        Key::U => 'u',
+        Key::V => 'v',
+        Key::W => 'w',
+        Key::X => 'x',
+        Key::Y => 'y',
+        Key::Z => 'z',
+        Key::Num0 => '0',
+        Key::Num1 => '1',
+        Key::Num2 => '2',
+        Key::Num3 => '3',
+        Key::Num4 => '4',
+        Key::Num5 => '5',
+        Key::Num6 => '6',
+        Key::Num7 => '7',
+        Key::Num8 => '8',
+        Key::Num9 => '9',
+        _ => return None,
+    })
 }
 
 fn show_delete_layer(
@@ -1404,15 +1507,53 @@ fn show_update_dialog(
     outcome
 }
 
-fn show_alert(ui: &mut Ui, theme: &ThemeColors, title: &str, message: &str) -> DialogOutcome {
+fn show_alert(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    theme: &ThemeColors,
+    title: &str,
+    message: &str,
+) -> DialogOutcome {
     heading(ui, theme, title);
     body_label(ui, theme, message);
     ui.add_space(12.0);
-    if darkline_button(ui, theme, "OK", ButtonKind::Primary) {
+    if darkline_button(ui, theme, "OK", ButtonKind::Primary) || enter_pressed(ctx) {
         DialogOutcome::Closed
     } else {
         DialogOutcome::KeepOpen
     }
+}
+
+fn show_overwrite_confirm(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    theme: &ThemeColors,
+    path: &PathBuf,
+    pending: &PendingOverwrite,
+) -> DialogOutcome {
+    heading(ui, theme, "Replace existing file?");
+    body_label(
+        ui,
+        theme,
+        "A file with that name already exists. Replacing it will overwrite its contents.",
+    );
+    ui.add_space(4.0);
+    muted_label(ui, theme, path.display().to_string());
+    ui.add_space(12.0);
+    let mut outcome = DialogOutcome::KeepOpen;
+    let confirm = enter_pressed(ctx);
+    ui.horizontal(|ui| {
+        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
+            outcome = DialogOutcome::Closed;
+        }
+        if darkline_button(ui, theme, "Replace", ButtonKind::Danger) || confirm {
+            outcome = DialogOutcome::ConfirmOverwrite {
+                path: path.clone(),
+                pending: pending.clone(),
+            };
+        }
+    });
+    outcome
 }
 
 /// Recompute the locked dimension after `changed` is edited. `changed_is_width` selects the axis.
@@ -2591,7 +2732,55 @@ mod tests {
             DialogOutcome::ApplyGaussianBlur { .. } => "ApplyGaussianBlur",
             DialogOutcome::RecoverTabs => "RecoverTabs",
             DialogOutcome::DiscardRecovery => "DiscardRecovery",
+            DialogOutcome::ConfirmOverwrite { .. } => "ConfirmOverwrite",
             _ => "other",
         }
+    }
+
+    #[test]
+    fn overwrite_confirm_and_keybind_capture_and_enter_confirm() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = live_filter_harness(ModalDialog::OverwriteConfirm {
+            path: PathBuf::from("/tmp/existing.png"),
+            pending: PendingOverwrite::Save {
+                tab_id: 5,
+                close_after: false,
+                quit_after: false,
+            },
+        });
+        harness.step();
+        harness.get_by_label("Replace").click();
+        harness.step();
+        match harness.state().outcome {
+            DialogOutcome::ConfirmOverwrite {
+                ref path,
+                pending: PendingOverwrite::Save { tab_id, .. },
+            } => {
+                assert_eq!(path, &PathBuf::from("/tmp/existing.png"));
+                assert_eq!(tab_id, 5);
+            }
+            ref other => panic!("expected ConfirmOverwrite, got {}", outcome_name(other)),
+        }
+
+        // Physical key fallback binds on non-Latin Text events.
+        let mut draft = AppState::default_tool_keybinds();
+        let mut capturing = Some(ToolKind::Brush);
+        let mut error = None;
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Text("б".into()));
+        raw.events.push(egui::Event::Key {
+            key: Key::B,
+            physical_key: Some(Key::Q),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(raw, |_| {
+            capture_keybind_input(&ctx, &mut draft, &mut capturing, &mut error);
+        });
+        out.textures_delta.clear();
+        assert_eq!(capturing, None);
+        assert!(draft.iter().any(|(t, k)| *t == ToolKind::Brush && *k == Some('q')));
     }
 }

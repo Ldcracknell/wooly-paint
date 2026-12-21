@@ -77,6 +77,8 @@ struct FileSettings {
     pressure_size: bool,
     #[serde(default)]
     pressure_opacity: bool,
+    #[serde(default = "default_true")]
+    check_updates_on_launch: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -221,6 +223,7 @@ fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (ColorTheme, bool) {
     };
     state.pressure_size = parsed.pressure_size;
     state.pressure_opacity = parsed.pressure_opacity;
+    state.check_updates_on_launch = parsed.check_updates_on_launch;
     state.recent_files = parsed
         .recent_files
         .into_iter()
@@ -297,10 +300,11 @@ fn file_settings(state: &AppState) -> FileSettings {
         right_sidebar_width: state.right_sidebar_width.clamp(196.0, 360.0),
         pressure_size: state.pressure_size,
         pressure_opacity: state.pressure_opacity,
+        check_updates_on_launch: state.check_updates_on_launch,
     }
 }
 
-/// Write current preferences to disk (best-effort; ignores I/O errors).
+/// Write current preferences to disk (best-effort; logs I/O errors to stderr).
 pub fn persist(state: &AppState) {
     #[cfg(test)]
     {
@@ -312,19 +316,41 @@ pub fn persist(state: &AppState) {
         let data = file_settings(state);
         let path = config_path();
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                eprintln!(
+                    "wooly-paint: failed to create settings dir {}: {err}",
+                    parent.display()
+                );
+                return;
+            }
         }
-        if let Ok(json) = serde_json::to_string_pretty(&data) {
-            let _ = atomic_write(&path, &json);
+        let json = match serde_json::to_string_pretty(&data) {
+            Ok(json) => json,
+            Err(err) => {
+                eprintln!("wooly-paint: failed to serialize settings: {err}");
+                return;
+            }
+        };
+        if let Err(err) = atomic_write(&path, &json) {
+            eprintln!(
+                "wooly-paint: failed to persist settings to {}: {err}",
+                path.display()
+            );
         }
     }
 }
 
-/// Move `path` to the front of the recent list (deduped), cap at [`MAX_RECENT_FILES`], persist.
-pub fn record_recent_open(state: &mut AppState, path: PathBuf) {
+/// Move `path` to the front of the recent list (deduped) and cap at [`MAX_RECENT_FILES`], without writing disk.
+pub fn record_recent_open_no_persist(state: &mut AppState, path: PathBuf) {
     state.recent_files.retain(|p| p != &path);
     state.recent_files.insert(0, path);
     state.recent_files.truncate(MAX_RECENT_FILES);
+}
+
+/// Move `path` to the front of the recent list (deduped), cap at [`MAX_RECENT_FILES`], persist.
+#[allow(dead_code)]
+pub fn record_recent_open(state: &mut AppState, path: PathBuf) {
+    record_recent_open_no_persist(state, path);
     persist(state);
 }
 
@@ -445,6 +471,18 @@ mod tests {
         assert_eq!(restored.right_sidebar_width, 196.0);
         assert!(!restored.pressure_size);
         assert!(restored.pressure_opacity);
+    }
+
+    #[test]
+    fn check_updates_on_launch_round_trips_and_defaults_true() {
+        let mut state = AppState::new();
+        load_from_bytes(&mut state, b"{}");
+        assert!(state.check_updates_on_launch);
+        state.check_updates_on_launch = false;
+        let bytes = serde_json::to_vec(&file_settings(&state)).unwrap();
+        let mut restored = AppState::new();
+        load_from_bytes(&mut restored, &bytes);
+        assert!(!restored.check_updates_on_launch);
     }
 
     #[test]

@@ -47,6 +47,8 @@ pub struct FloatingSelection {
     pub lifted_from_layer: bool,
     /// Original layer index and full pre-lift pixels for single-step Move undo/cancel.
     pub lifted_before: Option<(usize, LayerPixels)>,
+    /// True if pasting onto a previously clean tab so discarding/cancelling restores cleanliness.
+    pub was_clean_before_paste: bool,
 }
 
 impl FloatingSelection {
@@ -65,6 +67,7 @@ impl FloatingSelection {
             flip_v: false,
             lifted_from_layer: false,
             lifted_before: None,
+            was_clean_before_paste: false,
         }
     }
 
@@ -260,6 +263,10 @@ pub struct AppState {
     pub gradient_kind: GradientKind,
     pub gradient_mode: GradientColorMode,
     pub selection_op: SelectionOp,
+    /// Effective selection op for the active drag (resolved from `selection_op` + Shift/Alt at press).
+    pub active_selection_op: Option<SelectionOp>,
+    /// True when Shift at press was used to select `Add`/`Intersect` rather than 1:1 shape lock.
+    pub selection_shift_used_for_op: bool,
     pub text_style: TextStyle,
     pub text_draft: Option<TextDraft>,
     pub curve_draft: Option<CurveDraft>,
@@ -269,6 +276,7 @@ pub struct AppState {
     pub pressure_size: bool,
     pub pressure_opacity: bool,
     pub current_pressure: f32,
+    pub check_updates_on_launch: bool,
     pub left_sidebar_width: f32,
     pub right_sidebar_width: f32,
     pub live_filter_backup: Option<LiveFilterBackup>,
@@ -412,6 +420,8 @@ impl AppState {
             gradient_kind: GradientKind::Linear,
             gradient_mode: GradientColorMode::FgToBg,
             selection_op: SelectionOp::Replace,
+            active_selection_op: None,
+            selection_shift_used_for_op: false,
             text_style: TextStyle::default(),
             text_draft: None,
             curve_draft: None,
@@ -421,6 +431,7 @@ impl AppState {
             pressure_size: true,
             pressure_opacity: false,
             current_pressure: 1.0,
+            check_updates_on_launch: true,
             left_sidebar_width: 236.0,
             right_sidebar_width: 228.0,
             live_filter_backup: None,
@@ -1358,6 +1369,8 @@ impl AppState {
         self.crop_draft = None;
         self.current_pressure = 1.0;
         self.live_filter_backup = None;
+        self.active_selection_op = None;
+        self.selection_shift_used_for_op = false;
     }
 
     pub fn switch_to_tab(&mut self, target_id: u64) -> bool {

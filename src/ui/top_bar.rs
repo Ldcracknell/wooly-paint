@@ -41,7 +41,9 @@ pub enum TopBarAction {
     Export,
     CloseTab(u64),
     CloseOthers(u64),
+    CloseTabsToRight(u64),
     DuplicateTab(u64),
+    ReopenClosedTab,
     Quit,
     Undo,
     Redo,
@@ -96,6 +98,7 @@ pub enum TopBarAction {
     SetGpuCompositing(bool),
     SetPressureSize(bool),
     SetPressureOpacity(bool),
+    SetCheckUpdatesOnLaunch(bool),
     Keybinds,
     CheckUpdates,
     SelectTab(u64),
@@ -113,6 +116,7 @@ pub fn show_tab_strip(
     state: &mut AppState,
     atlas: &mut IconAtlas,
     theme: &ThemeColors,
+    has_closed_tabs: bool,
     actions: &mut Vec<TopBarAction>,
 ) {
     let is_maximized = ui
@@ -125,10 +129,11 @@ pub fn show_tab_strip(
         let menu_btn = widgets::icon_button(ui, atlas, theme, UiIcon::Menu, false, "Menu");
         egui::Popup::menu(&menu_btn).show(|ui| {
             ui.set_min_width(220.0);
-            show_app_menu(ui, state, actions);
+            show_app_menu(ui, state, has_closed_tabs, actions);
         });
 
         let ids = state.tab_ids();
+        let tab_count = ids.len();
         // Leave room for the + button and right-aligned CSD window controls.
         let tabs_width = (ui.available_width() - 36.0 - controls_w - 16.0).max(80.0);
         egui::ScrollArea::horizontal()
@@ -139,7 +144,8 @@ pub fn show_tab_strip(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for id in ids {
+                    for (tab_pos, id) in ids.into_iter().enumerate() {
+                        let has_right = tab_pos + 1 < tab_count;
                         let title = state.tab_display_base_name(id);
                         let tooltip = state.tab_tooltip(id);
                         let active = id == state.active_tab_id;
@@ -162,6 +168,12 @@ pub fn show_tab_strip(
                                 actions.push(TopBarAction::CloseOthers(id));
                                 ui.close();
                             }
+                            ui.add_enabled_ui(has_right, |ui| {
+                                if ui.button("Close Tabs to the Right").clicked() {
+                                    actions.push(TopBarAction::CloseTabsToRight(id));
+                                    ui.close();
+                                }
+                            });
                             if ui.button("Duplicate Tab").clicked() {
                                 actions.push(TopBarAction::DuplicateTab(id));
                                 ui.close();
@@ -226,7 +238,12 @@ pub fn show_tab_strip(
     });
 }
 
-fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAction>) {
+fn show_app_menu(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    has_closed_tabs: bool,
+    actions: &mut Vec<TopBarAction>,
+) {
     ui.menu_button("File", |ui| {
         menu_item(ui, "New", "Ctrl+N", TopBarAction::NewTab, actions);
         menu_item(ui, "Open…", "Ctrl+O", TopBarAction::Open, actions);
@@ -263,6 +280,15 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
             TopBarAction::CloseTab(state.active_tab_id),
             actions,
         );
+        ui.add_enabled_ui(has_closed_tabs, |ui| {
+            menu_item(
+                ui,
+                "Reopen Closed Tab",
+                "Ctrl+Shift+T",
+                TopBarAction::ReopenClosedTab,
+                actions,
+            );
+        });
         ui.separator();
         menu_item(ui, "Quit", "Ctrl+Q", TopBarAction::Quit, actions);
     });
@@ -470,6 +496,16 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
         menu_item(ui, "Zoom 100%", "Ctrl+1", TopBarAction::Zoom100, actions);
         menu_item(ui, "Fit to Screen", "Ctrl+0", TopBarAction::ZoomFit, actions);
         ui.separator();
+        let grid_label = if state.show_pixel_grid {
+            "✓  Pixel Grid"
+        } else {
+            "    Pixel Grid"
+        };
+        if ui.button(grid_label).clicked() {
+            actions.push(TopBarAction::TogglePixelGrid);
+            ui.close();
+        }
+        ui.separator();
         menu_item(
             ui,
             "Toggle Color Sidebar",
@@ -526,6 +562,13 @@ fn show_app_menu(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<TopBarAc
             }
         });
         menu_item(ui, "Keybinds…", "", TopBarAction::Keybinds, actions);
+        let mut check_launch = state.check_updates_on_launch;
+        if ui
+            .checkbox(&mut check_launch, "Check for Updates on Launch")
+            .changed()
+        {
+            actions.push(TopBarAction::SetCheckUpdatesOnLaunch(check_launch));
+        }
         menu_item(ui, "Check for Updates…", "", TopBarAction::CheckUpdates, actions);
     });
 }
