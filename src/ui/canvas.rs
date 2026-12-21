@@ -900,7 +900,13 @@ fn paint_shape_preview(
             let cy = (y0 + y1) * 0.5;
             let rx = (x1 - x0).abs() * 0.5;
             let ry = (y1 - y0).abs() * 0.5;
-            let steps = 64;
+            let steps = crate::tools::ellipse_outline_segment_count(
+                rx,
+                ry,
+                state.brush_size * 0.5,
+                state.brush_hardness,
+            )
+            .clamp(24, 256) as usize;
             let mut pts = Vec::with_capacity(steps + 1);
             for i in 0..=steps {
                 let t = i as f64 / steps as f64 * std::f64::consts::TAU;

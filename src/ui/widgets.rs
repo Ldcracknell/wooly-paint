@@ -48,6 +48,7 @@ pub fn icon_button(
     response.on_hover_text(tooltip)
 }
 
+#[allow(dead_code)]
 pub fn labeled_icon_button(
     ui: &mut Ui,
     atlas: &mut IconAtlas,
@@ -162,21 +163,19 @@ pub fn tab_pill(
     atlas: &mut IconAtlas,
     theme: &ThemeColors,
     title: &str,
+    tooltip: &str,
     active: bool,
     modified: bool,
-) -> Response {
-    let label = if modified {
-        format!("• {title}")
-    } else {
-        title.to_owned()
-    };
+) -> (Response, bool) {
     let galley = ui.painter().layout_no_wrap(
-        label.clone(),
+        title.to_owned(),
         egui::FontId::proportional(12.0),
         theme.text_primary,
     );
-    let close_w = 16.0;
-    let width = 10.0 + galley.size().x + 6.0 + close_w + 6.0;
+    let icon_px = 13.0;
+    let close_px = 12.0;
+    let dot_w = if modified { 8.0 } else { 0.0 };
+    let width = 8.0 + icon_px + 6.0 + galley.size().x + dot_w + 6.0 + close_px + 6.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
     let fill = if active {
         theme.bg_active
@@ -192,18 +191,55 @@ pub fn tab_pill(
     } else {
         theme.text_secondary
     };
+    let icon_tint = if active || response.hovered() {
+        theme.text_secondary
+    } else {
+        theme.text_muted
+    };
+    let icon = atlas.image(ui.ctx(), UiIcon::File, icon_px, icon_tint);
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 8.0 + icon_px * 0.5, rect.center().y),
+        Vec2::splat(icon_px),
+    );
+    icon.paint_at(ui, icon_rect);
+    let text_x = icon_rect.right() + 6.0;
     ui.painter().galley(
-        egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5),
-        galley,
+        egui::pos2(text_x, rect.center().y - galley.size().y * 0.5),
+        galley.clone(),
         text_color,
     );
+    if modified {
+        ui.painter().text(
+            egui::pos2(text_x + galley.size().x + 3.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "•",
+            egui::FontId::proportional(11.0),
+            theme.text_muted,
+        );
+    }
     let close_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.right() - 12.0, rect.center().y),
-        Vec2::splat(12.0),
+        egui::pos2(rect.right() - 10.0, rect.center().y),
+        Vec2::splat(close_px + 4.0),
     );
-    let close = atlas.image(ui.ctx(), UiIcon::Close, 10.0, theme.text_muted);
-    close.paint_at(ui, close_rect);
-    response
+    let close_id = response.id.with("close");
+    let close_resp = ui.interact(close_rect, close_id, Sense::click());
+    let show_close = active || response.hovered() || close_resp.hovered();
+    if show_close {
+        if close_resp.hovered() {
+            ui.painter()
+                .rect_filled(close_rect, CornerRadius::same(4), theme.bg_hover);
+        }
+        let close_tint = if close_resp.hovered() {
+            theme.text_primary
+        } else {
+            theme.text_muted
+        };
+        let close = atlas.image(ui.ctx(), UiIcon::Close, 10.0, close_tint);
+        let paint_rect = egui::Rect::from_center_size(close_rect.center(), Vec2::splat(10.0));
+        close.paint_at(ui, paint_rect);
+    }
+    let close_clicked = close_resp.clicked();
+    (response.on_hover_text(tooltip), close_clicked)
 }
 
 pub fn workspace_card_frame(theme: &ThemeColors) -> Frame {
@@ -211,7 +247,16 @@ pub fn workspace_card_frame(theme: &ThemeColors) -> Frame {
         .fill(theme.bg_surface)
         .stroke(Stroke::new(1.0, theme.border_strong))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(8))
+        .inner_margin(egui::Margin::ZERO)
+}
+
+pub fn subtle_divider(ui: &mut Ui, theme: &ThemeColors) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        rect.y_range(),
+        Stroke::new(1.0, theme.border_subtle),
+    );
 }
 
 pub fn hairline_frame(theme: &ThemeColors) -> Frame {
@@ -222,6 +267,7 @@ pub fn hairline_frame(theme: &ThemeColors) -> Frame {
         .inner_margin(egui::Margin::same(6))
 }
 
+#[allow(dead_code)]
 pub fn stepper_f64(
     ui: &mut Ui,
     atlas: &mut IconAtlas,
@@ -237,20 +283,17 @@ pub fn stepper_f64(
             *value = (*value - step).clamp(min, max);
             changed = true;
         }
-        let mut text = format!("{value:.2}");
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut text)
-                .desired_width(52.0)
-                .font(egui::FontId::monospace(12.0)),
+        let decimals = if step < 1.0 { 2 } else { 0 };
+        let drag = ui.add(
+            egui::DragValue::new(value)
+                .range(min..=max)
+                .speed(step.max(0.1))
+                .max_decimals(decimals)
+                .min_decimals(0),
         );
-        if edit.lost_focus() {
-            if let Ok(v) = text.parse::<f64>() {
-                let clamped = v.clamp(min, max);
-                if (clamped - *value).abs() > f64::EPSILON {
-                    *value = clamped;
-                    changed = true;
-                }
-            }
+        if drag.changed() {
+            *value = value.clamp(min, max);
+            changed = true;
         }
         if icon_button(ui, atlas, theme, UiIcon::Plus, false, "Increase").clicked() {
             *value = (*value + step).clamp(min, max);
@@ -275,20 +318,15 @@ pub fn stepper_i32(
             *value = (*value - step).clamp(min, max);
             changed = true;
         }
-        let mut text = value.to_string();
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut text)
-                .desired_width(52.0)
-                .font(egui::FontId::monospace(12.0)),
+        let drag = ui.add(
+            egui::DragValue::new(value)
+                .range(min..=max)
+                .speed(step.max(1) as f64)
+                .max_decimals(0),
         );
-        if edit.lost_focus() {
-            if let Ok(v) = text.parse::<i32>() {
-                let clamped = v.clamp(min, max);
-                if clamped != *value {
-                    *value = clamped;
-                    changed = true;
-                }
-            }
+        if drag.changed() {
+            *value = (*value).clamp(min, max);
+            changed = true;
         }
         if icon_button(ui, atlas, theme, UiIcon::Plus, false, "Increase").clicked() {
             *value = (*value + step).clamp(min, max);

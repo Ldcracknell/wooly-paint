@@ -447,6 +447,7 @@ pub fn premul_rgba_to_cairo_argb32(
     }
 }
 
+#[allow(dead_code)]
 pub fn premul_rgba_to_cairo_argb32_region(
     dst: &mut [u8],
     dst_stride: usize,

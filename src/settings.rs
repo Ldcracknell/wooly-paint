@@ -126,6 +126,7 @@ fn parse_saved_color_scheme(bytes: &[u8]) -> &'static str {
 }
 
 /// Read only the stored appearance value (`"default"`, `"light"`, or `"dark"`) without touching [`AppState`].
+#[allow(dead_code)]
 pub fn saved_color_scheme_menu_value() -> &'static str {
     let path = config_path();
     let Ok(bytes) = std::fs::read(&path) else {

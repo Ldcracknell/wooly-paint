@@ -1,46 +1,57 @@
-//! egui application shell: Darkline layout skeleton around [`AppState`].
+//! egui application shell: Darkline layout around [`AppState`].
 
 pub mod canvas;
+pub mod color_panel;
+pub mod dialogs;
+pub mod io;
+pub mod layers_panel;
 mod theme;
+pub mod top_bar;
 mod widgets;
 
 pub use theme::{apply_theme, ThemeColors};
-#[allow(unused_imports)]
-pub use widgets::{
-    hairline_frame, icon_button, labeled_icon_button, section_label, segmented_control, stepper_f64,
-    stepper_i32, tab_pill, workspace_card_frame,
-};
 
-use crate::assets_embed::{install_fonts, IconAtlas, UiIcon};
+use crate::assets_embed::{install_fonts, IconAtlas};
+use crate::document::{straight_to_premul, Document};
+use crate::palette::parse_palette_text;
+use crate::selection::Selection;
 use crate::settings::{self, ColorTheme};
-use crate::state::AppState;
-use crate::tools::ToolKind;
+use crate::state::{AppState, FloatingSelection};
+use crate::tools::{copy_rect, copy_region_masked, ToolKind};
+use crate::updater::{self, UpdateApplyResult, UpdateCheckResult};
+use color_panel::{ColorPanelAction, ColorPanelState};
+use dialogs::{
+    resize_document_with_anchor, CanvasFillMode, DialogOutcome, ModalDialog, ResizeAnchor,
+    UpdateDialogState,
+};
+use io::{
+    clone_tab_doc_with_floating_committed, copy_premul_to_clipboard, initial_dialog_dir,
+    paste_premul_from_clipboard, IoEvent, IoManager,
+};
+use layers_panel::{execute_delete_layer, LayersAction, LayersPanelState};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use top_bar::TopBarAction;
 
-const TOOLS: [ToolKind; 12] = [
-    ToolKind::Brush,
-    ToolKind::Pixel,
-    ToolKind::Eraser,
-    ToolKind::Eyedropper,
-    ToolKind::Fill,
-    ToolKind::Line,
-    ToolKind::Rect,
-    ToolKind::Ellipse,
-    ToolKind::SelectRect,
-    ToolKind::MagicSelect,
-    ToolKind::Move,
-    ToolKind::Hand,
-];
+const TOAST_SECS: f32 = 2.4;
 
 pub struct WoolyApp {
     pub state: AppState,
-    canvas: canvas::CanvasViewState,
     atlas: IconAtlas,
     theme: ThemeColors,
+    canvas: canvas::CanvasViewState,
+    color_panel: ColorPanelState,
+    layers_panel: LayersPanelState,
+    io: IoManager,
+    modal: Option<ModalDialog>,
     layers_open: bool,
     sidebar_open: bool,
     pending_open_paths: Vec<PathBuf>,
+    toast: Option<(String, Instant)>,
+    allow_close: bool,
+    pending_close_after_update: bool,
     theme_applied: bool,
+    cursor_doc_pos: Option<(f64, f64)>,
 }
 
 impl WoolyApp {
@@ -50,30 +61,41 @@ impl WoolyApp {
         settings::load_into(&mut state);
         let theme = resolve_theme(&cc.egui_ctx, state.color_theme);
         apply_theme(&cc.egui_ctx, &theme);
-        Self {
-            state,
-            canvas: canvas::CanvasViewState::new(),
-            atlas: IconAtlas::new(),
-            theme,
-            layers_open: true,
-            sidebar_open: true,
-            pending_open_paths: open_paths,
-            theme_applied: true,
-        }
+        Self::from_parts(state, theme, open_paths, true)
     }
 
     /// Construct without an eframe window, for `egui_kittest`.
     pub fn new_for_test(state: AppState) -> Self {
-        let theme = ThemeColors::dark();
+        let theme = match state.color_theme {
+            ColorTheme::Light => ThemeColors::light(),
+            _ => ThemeColors::dark(),
+        };
+        Self::from_parts(state, theme, Vec::new(), false)
+    }
+
+    fn from_parts(
+        state: AppState,
+        theme: ThemeColors,
+        open_paths: Vec<PathBuf>,
+        theme_applied: bool,
+    ) -> Self {
         Self {
             state,
-            canvas: canvas::CanvasViewState::new(),
             atlas: IconAtlas::new(),
             theme,
+            canvas: canvas::CanvasViewState::new(),
+            color_panel: ColorPanelState::new(),
+            layers_panel: LayersPanelState::new(),
+            io: IoManager::new(),
+            modal: None,
             layers_open: true,
             sidebar_open: true,
-            pending_open_paths: Vec::new(),
-            theme_applied: false,
+            pending_open_paths: open_paths,
+            toast: None,
+            allow_close: false,
+            pending_close_after_update: false,
+            theme_applied,
+            cursor_doc_pos: None,
         }
     }
 
@@ -87,6 +109,1358 @@ impl WoolyApp {
             apply_theme(ctx, &self.theme);
             self.theme_applied = true;
         }
+    }
+
+    fn show_toast(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), Instant::now()));
+    }
+
+    fn active_toast(&self) -> Option<&str> {
+        self.toast.as_ref().and_then(|(msg, at)| {
+            if at.elapsed() < Duration::from_secs_f32(TOAST_SECS) {
+                Some(msg.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.sync_theme(&ctx);
+        self.expire_toast();
+        self.open_pending_paths(&ctx);
+        self.handle_dropped_files(&ctx);
+        self.handle_window_close(&ctx);
+        self.poll_io(&ctx);
+
+        let shortcuts_blocked =
+            self.modal.is_some() || ctx.egui_wants_keyboard_input();
+        if !shortcuts_blocked {
+            self.handle_shortcuts(&ctx);
+        }
+
+        let theme = self.theme;
+        let mut actions = Vec::new();
+
+        egui::Panel::top("tab_strip")
+            .exact_size(38.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.bg_base)
+                    .inner_margin(egui::Margin::symmetric(8, 5)),
+            )
+            .show(ui, |ui| {
+                top_bar::show_tab_strip(
+                    ui,
+                    &mut self.state,
+                    &mut self.atlas,
+                    &theme,
+                    self.layers_open,
+                    &mut actions,
+                );
+            });
+
+        if self.sidebar_open {
+            egui::Panel::left("sidebar")
+                .default_size(228.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme.bg_base)
+                        .inner_margin(egui::Margin::same(8)),
+                )
+                .show(ui, |ui| match self.color_panel.show_color_panel(
+                    ui,
+                    &mut self.state,
+                    &mut self.atlas,
+                    &theme,
+                ) {
+                    ColorPanelAction::None => {}
+                    ColorPanelAction::OpenNewPaletteDialog => {
+                        self.modal = Some(ModalDialog::NewPalette {
+                            name: String::new(),
+                            error: None,
+                        });
+                    }
+                    ColorPanelAction::OpenManagePalettesDialog => {
+                        self.open_manage_palettes();
+                    }
+                    ColorPanelAction::PersistSettings => settings::persist(&self.state),
+                });
+        }
+
+        if self.layers_open {
+            egui::Panel::right("layers")
+                .default_size(228.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme.bg_base)
+                        .inner_margin(egui::Margin::same(8)),
+                )
+                .show(ui, |ui| {
+                    match self.layers_panel.show_layers_panel(
+                        ui,
+                        &mut self.state,
+                        &mut self.atlas,
+                        &theme,
+                    ) {
+                        LayersAction::None => {}
+                        LayersAction::CommitFloatingFirst => {
+                            canvas::CanvasViewState::commit_floating(&mut self.state);
+                            self.canvas.invalidate_textures();
+                        }
+                        LayersAction::RequestDeleteLayer {
+                            tab_id,
+                            layer_idx,
+                            layer_name,
+                        } => {
+                            self.modal = Some(ModalDialog::DeleteLayerConfirm {
+                                owner_tab_id: tab_id,
+                                layer_idx,
+                                layer_name,
+                            });
+                        }
+                    }
+                });
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.bg_base)
+                    .inner_margin(egui::Margin::same(8)),
+            )
+            .show(ui, |ui| {
+                widgets::workspace_card_frame(&theme).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    let card = ui.max_rect();
+                    let toolbar_h = 40.0;
+                    let hud_h = 24.0;
+                    let toolbar_rect = egui::Rect::from_min_max(
+                        card.min,
+                        egui::pos2(card.right(), card.top() + toolbar_h),
+                    );
+                    let hud_rect = egui::Rect::from_min_max(
+                        egui::pos2(card.left(), card.bottom() - hud_h),
+                        card.max,
+                    );
+                    let canvas_rect = egui::Rect::from_min_max(
+                        egui::pos2(card.left(), toolbar_rect.bottom() + 1.0),
+                        egui::pos2(card.right(), hud_rect.top() - 1.0),
+                    );
+
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(toolbar_rect.shrink2(egui::vec2(8.0, 4.0))),
+                        |ui| {
+                            ui.horizontal_centered(|ui| {
+                                top_bar::show_workspace_toolbar(
+                                    ui,
+                                    &mut self.state,
+                                    &mut self.atlas,
+                                    &theme,
+                                    self.sidebar_open,
+                                    &mut actions,
+                                );
+                            });
+                        },
+                    );
+                    ui.painter().hline(
+                        card.x_range(),
+                        toolbar_rect.bottom(),
+                        egui::Stroke::new(1.0, theme.border_subtle),
+                    );
+
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
+                        ui.painter()
+                            .rect_filled(canvas_rect, 0.0, theme.canvas_well);
+                        let space_held = ui.input(|i| i.key_down(egui::Key::Space));
+                        let outcome = self.canvas.show_canvas(
+                            ui,
+                            &mut self.state,
+                            &mut self.atlas,
+                            &theme,
+                            self.modal.is_some(),
+                            space_held,
+                        );
+                        self.cursor_doc_pos = outcome.cursor_doc_pos;
+                        if outcome.hidden_layer_paint_warning {
+                            self.show_toast("Layer is hidden");
+                        }
+                        if outcome.color_picked.is_some() || outcome.recent_color_used.is_some() {
+                            self.color_panel.sync_from_state(&self.state);
+                        }
+                    });
+
+                    ui.painter().hline(
+                        card.x_range(),
+                        hud_rect.top(),
+                        egui::Stroke::new(1.0, theme.border_subtle),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(hud_rect.shrink2(egui::vec2(8.0, 2.0))),
+                        |ui| {
+                            ui.horizontal_centered(|ui| {
+                                let toast = self.active_toast().map(str::to_owned);
+                                top_bar::show_status_hud(
+                                    ui,
+                                    &self.state,
+                                    &self.io,
+                                    &theme,
+                                    self.cursor_doc_pos,
+                                    toast.as_deref(),
+                                );
+                            });
+                        },
+                    );
+                });
+            });
+
+        for action in actions {
+            self.handle_top_bar_action(&ctx, action);
+        }
+
+        if let Some(modal) = self.modal.as_mut() {
+            let outcome = dialogs::show_modal_dialog(
+                &ctx,
+                modal,
+                &mut self.state,
+                &mut self.atlas,
+                &theme,
+            );
+            self.handle_dialog_outcome(&ctx, outcome);
+        }
+
+        if self.toast.is_some() || self.io.has_in_flight_saves() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn expire_toast(&mut self) {
+        if let Some((_, at)) = &self.toast {
+            if at.elapsed() >= Duration::from_secs_f32(TOAST_SECS) {
+                self.toast = None;
+            }
+        }
+    }
+
+    fn open_pending_paths(&mut self, ctx: &egui::Context) {
+        if self.pending_open_paths.is_empty() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.pending_open_paths);
+        for path in paths {
+            self.io.spawn_load_file(ctx.clone(), path);
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let path = egui::DroppedFile::path(file.as_ref()).to_path_buf();
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            self.io.spawn_load_file(ctx.clone(), path);
+        }
+    }
+
+    fn handle_window_close(&mut self, ctx: &egui::Context) {
+        if self.allow_close {
+            return;
+        }
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        if self.io.has_in_flight_saves() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.show_toast("Waiting for save to finish…");
+            return;
+        }
+        let dirty = self.dirty_tab_ids();
+        if !dirty.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.modal = Some(ModalDialog::UnsavedChanges {
+                tab_queue: dirty,
+                quit_after: true,
+            });
+            return;
+        }
+        self.allow_close = true;
+        settings::persist(&self.state);
+    }
+
+    fn dirty_tab_ids(&self) -> Vec<u64> {
+        self.state
+            .tab_ids()
+            .into_iter()
+            .filter(|id| self.state.tab_needs_save_prompt(*id))
+            .collect()
+    }
+
+    fn poll_io(&mut self, ctx: &egui::Context) {
+        let events = self.io.poll_events();
+        let mut recorded_recent = false;
+        for event in events {
+            match event {
+                IoEvent::OpenPicked(paths) => {
+                    for path in paths {
+                        self.io.spawn_load_file(ctx.clone(), path);
+                    }
+                }
+                IoEvent::DocumentLoaded { path, result } => match result {
+                    Ok(doc) => {
+                        self.adopt_loaded_document(doc);
+                        if !recorded_recent {
+                            settings::record_recent_open(&mut self.state, path);
+                            recorded_recent = true;
+                        } else {
+                            self.state.recent_files.retain(|p| p != &path);
+                            self.state.recent_files.insert(0, path);
+                            self.state
+                                .recent_files
+                                .truncate(settings::MAX_RECENT_FILES);
+                        }
+                    }
+                    Err(err) => {
+                        self.modal = Some(ModalDialog::Alert {
+                            title: "Could not open file".into(),
+                            message: err,
+                        });
+                    }
+                },
+                IoEvent::SavePathPicked {
+                    tab_id,
+                    path,
+                    close_after,
+                    quit_after,
+                } => {
+                    self.start_save(ctx, tab_id, path, close_after, quit_after);
+                }
+                IoEvent::DocumentSaved {
+                    tab_id,
+                    path,
+                    started_save_revision,
+                    close_after,
+                    quit_after,
+                    result,
+                } => match result {
+                    Ok(()) => {
+                        let unchanged = self.state.tab_save_revision(tab_id)
+                            == Some(started_save_revision)
+                            && !(tab_id == self.state.active_tab_id
+                                && self.state.brush_stroke_in_progress);
+                        if unchanged {
+                            self.state.set_tab_saved(tab_id, Some(path.clone()));
+                        } else {
+                            self.state.set_tab_path_keep_modified(tab_id, path.clone());
+                        }
+                        let _ = self.state.tab_visual_revision(tab_id);
+                        settings::record_recent_open(&mut self.state, path);
+                        self.show_toast("Saved");
+                        if close_after {
+                            if self.state.tab_needs_save_prompt(tab_id) {
+                                self.modal = Some(ModalDialog::UnsavedChanges {
+                                    tab_queue: vec![tab_id],
+                                    quit_after,
+                                });
+                            } else {
+                                self.close_tab_now(tab_id);
+                                if quit_after {
+                                    self.try_quit(ctx);
+                                } else {
+                                    self.continue_unsaved_queue(ctx);
+                                }
+                            }
+                        } else if quit_after {
+                            self.try_quit(ctx);
+                        }
+                    }
+                    Err(err) => {
+                        self.modal = Some(ModalDialog::Alert {
+                            title: "Could not save".into(),
+                            message: err,
+                        });
+                    }
+                },
+                IoEvent::PaletteImportPicked { path, content } => match content {
+                    Ok(text) => match parse_palette_text(&text) {
+                        Ok(colors) => {
+                            let name = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("Imported");
+                            self.state.palette_book.push_palette(name, colors);
+                            settings::persist(&self.state);
+                            self.show_toast("Palette imported");
+                        }
+                        Err(err) => {
+                            self.modal = Some(ModalDialog::Alert {
+                                title: "Could not import palette".into(),
+                                message: err,
+                            });
+                        }
+                    },
+                    Err(err) => {
+                        self.modal = Some(ModalDialog::Alert {
+                            title: "Could not import palette".into(),
+                            message: err,
+                        });
+                    }
+                },
+                IoEvent::PaletteExportDone { path, result } => match result {
+                    Ok(()) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("palette");
+                        self.show_toast(format!("Palette exported ({name})"));
+                    }
+                    Err(err) => {
+                        self.modal = Some(ModalDialog::Alert {
+                            title: "Could not export palette".into(),
+                            message: err,
+                        });
+                    }
+                },
+                IoEvent::UpdateCheckDone(result) => {
+                    let next = match result {
+                        Ok(UpdateCheckResult::UpToDate { version }) => {
+                            UpdateDialogState::UpToDate {
+                                current_version: version.to_string(),
+                            }
+                        }
+                        Ok(UpdateCheckResult::UpdateAvailable(info)) => {
+                            UpdateDialogState::Available(info)
+                        }
+                        Err(err) => UpdateDialogState::Error(err),
+                    };
+                    self.modal = Some(ModalDialog::Update(next));
+                }
+                IoEvent::UpdateApplyDone(result) => match result {
+                    Ok(UpdateApplyResult::ReadyToRelaunch { exe, args }) => {
+                        settings::persist(&self.state);
+                        if let Err(err) = updater::spawn_relaunch_helper(&exe, &args) {
+                            self.modal = Some(ModalDialog::Update(UpdateDialogState::Error(
+                                err.to_string(),
+                            )));
+                        } else {
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    Ok(UpdateApplyResult::ExitForWindowsReplace) => {
+                        settings::persist(&self.state);
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(err) => {
+                        self.modal = Some(ModalDialog::Update(UpdateDialogState::Error(err)));
+                    }
+                },
+            }
+        }
+        if recorded_recent {
+            settings::persist(&self.state);
+        }
+    }
+
+    fn adopt_loaded_document(&mut self, doc: Document) {
+        if let Some(path) = doc.path.as_deref() {
+            if let Some(existing) = self.state.find_tab_by_path(path) {
+                canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+                if self.state.switch_to_tab(existing) {
+                    self.canvas.invalidate_textures();
+                }
+                return;
+            }
+        }
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        if self.state.can_reuse_active_pristine_tab() {
+            self.state.replace_active_tab_document(doc, false, false);
+        } else {
+            self.state.add_tab(doc, false, false, true);
+        }
+        self.canvas.invalidate_textures();
+        self.state.active_tab_needs_fit = true;
+    }
+
+    fn start_save(
+        &mut self,
+        ctx: &egui::Context,
+        tab_id: u64,
+        path: PathBuf,
+        close_after: bool,
+        quit_after: bool,
+    ) {
+        let Some(doc) = clone_tab_doc_with_floating_committed(&self.state, tab_id) else {
+            return;
+        };
+        let Some(started_save_revision) = self.state.tab_save_revision(tab_id) else {
+            return;
+        };
+        if !self.io.spawn_save_document(
+            ctx.clone(),
+            tab_id,
+            doc,
+            path,
+            started_save_revision,
+            close_after,
+            quit_after,
+        ) {
+            self.show_toast("Already saving…");
+        }
+    }
+
+    fn request_save(&mut self, ctx: &egui::Context, tab_id: u64, close_after: bool, quit_after: bool) {
+        if self.io.is_saving_tab(tab_id) {
+            self.show_toast("Waiting for save to finish…");
+            return;
+        }
+        let path = self.state.tab_doc(tab_id).and_then(|d| d.path.clone());
+        if let Some(path) = path {
+            self.start_save(ctx, tab_id, path, close_after, quit_after);
+        } else {
+            self.spawn_save_as(ctx, tab_id, close_after, quit_after);
+        }
+    }
+
+    fn spawn_save_as(
+        &self,
+        ctx: &egui::Context,
+        tab_id: u64,
+        close_after: bool,
+        quit_after: bool,
+    ) {
+        let default_name = self.state.tab_display_base_name(tab_id);
+        let is_multi_layer = self
+            .state
+            .tab_doc(tab_id)
+            .map(|d| d.layers.len() > 1)
+            .unwrap_or(false);
+        self.io.spawn_save_as_dialog(
+            ctx.clone(),
+            tab_id,
+            initial_dialog_dir(&self.state),
+            default_name,
+            is_multi_layer,
+            close_after,
+            quit_after,
+        );
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let (ctrl, shift, alt, command_or_ctrl) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl,
+                i.modifiers.shift,
+                i.modifiers.alt,
+                i.modifiers.command || i.modifiers.ctrl,
+            )
+        });
+        let _ = ctrl;
+
+        let consume = |key: egui::Key, modifiers: egui::Modifiers| {
+            ctx.input_mut(|i| i.consume_key(modifiers, key))
+        };
+
+        if consume(egui::Key::N, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::NewTab);
+        }
+        if consume(egui::Key::O, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::Open);
+        }
+        if consume(egui::Key::S, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT) {
+            self.handle_top_bar_action(ctx, TopBarAction::SaveAs);
+        } else if consume(egui::Key::S, egui::Modifiers::COMMAND) {
+            self.handle_top_bar_action(ctx, TopBarAction::Save);
+        }
+        if consume(egui::Key::W, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::CloseTab(self.state.active_tab_id));
+        }
+        if consume(egui::Key::Q, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::Quit);
+        }
+        if consume(egui::Key::Tab, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT) {
+            self.cycle_tab(-1);
+        } else if consume(egui::Key::Tab, egui::Modifiers::COMMAND) {
+            self.cycle_tab(1);
+        }
+
+        if consume(egui::Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)
+            || consume(egui::Key::Y, egui::Modifiers::COMMAND)
+        {
+            self.handle_top_bar_action(ctx, TopBarAction::Redo);
+        } else if consume(egui::Key::Z, egui::Modifiers::COMMAND) {
+            self.handle_top_bar_action(ctx, TopBarAction::Undo);
+        }
+        if consume(egui::Key::X, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::Cut);
+        }
+        if consume(egui::Key::C, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::Copy);
+        }
+        if consume(egui::Key::V, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::Paste);
+        }
+        if consume(egui::Key::A, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::SelectAll);
+        }
+        if consume(egui::Key::D, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::Deselect);
+        }
+        if consume(egui::Key::Delete, egui::Modifiers::NONE)
+            || consume(egui::Key::Backspace, egui::Modifiers::NONE)
+        {
+            self.handle_top_bar_action(ctx, TopBarAction::Delete);
+        }
+        if consume(egui::Key::Enter, egui::Modifiers::NONE) {
+            if self.state.floating.is_some() {
+                canvas::CanvasViewState::commit_floating(&mut self.state);
+                self.canvas.invalidate_textures();
+            }
+        }
+        if consume(egui::Key::Escape, egui::Modifiers::NONE) {
+            if self.state.floating.is_some() {
+                canvas::CanvasViewState::commit_floating(&mut self.state);
+                self.canvas.invalidate_textures();
+            } else {
+                canvas::CanvasViewState::deselect(&mut self.state);
+            }
+        }
+
+        if consume(egui::Key::Equals, egui::Modifiers::COMMAND)
+            || consume(egui::Key::Plus, egui::Modifiers::COMMAND)
+        {
+            self.handle_top_bar_action(ctx, TopBarAction::ZoomIn);
+        }
+        if consume(egui::Key::Minus, egui::Modifiers::COMMAND) {
+            self.handle_top_bar_action(ctx, TopBarAction::ZoomOut);
+        }
+        if consume(egui::Key::Num0, egui::Modifiers::COMMAND) {
+            self.handle_top_bar_action(ctx, TopBarAction::ZoomFit);
+        }
+        if consume(egui::Key::Num1, egui::Modifiers::COMMAND) {
+            self.handle_top_bar_action(ctx, TopBarAction::Zoom100);
+        }
+
+        if !command_or_ctrl && !alt {
+            if consume(egui::Key::OpenBracket, egui::Modifiers::NONE) {
+                self.nudge_brush_size(false);
+            }
+            if consume(egui::Key::CloseBracket, egui::Modifiers::NONE) {
+                self.nudge_brush_size(true);
+            }
+            if consume(egui::Key::X, egui::Modifiers::NONE) && !shift {
+                self.color_panel.swap_fg_bg(&mut self.state);
+            }
+            if consume(egui::Key::D, egui::Modifiers::NONE) && !shift {
+                self.color_panel.reset_default_colors(&mut self.state);
+            }
+            self.handle_tool_keybinds(ctx);
+        }
+    }
+
+    fn handle_tool_keybinds(&mut self, ctx: &egui::Context) {
+        let binds = self.state.tool_keybinds.clone();
+        for (tool, bound) in binds {
+            let Some(ch) = bound else {
+                continue;
+            };
+            let mut matched = false;
+            if let Some(key) = char_to_egui_key(ch) {
+                matched = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+            }
+            if !matched {
+                matched = ctx.input(|i| {
+                    i.events.iter().any(|e| match e {
+                        egui::Event::Text(t) => t
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.to_ascii_lowercase() == ch.to_ascii_lowercase()),
+                        _ => false,
+                    })
+                });
+            }
+            if matched {
+                canvas::CanvasViewState::switch_tool(&mut self.state, tool);
+                break;
+            }
+        }
+    }
+
+    fn nudge_brush_size(&mut self, grow: bool) {
+        let max = if self.state.tool == ToolKind::Pixel {
+            64.0
+        } else {
+            256.0
+        };
+        let size = self.state.brush_size;
+        let next = if grow {
+            (size + brush_size_step(size)).min(max)
+        } else {
+            (size - brush_size_step((size - 0.001).max(1.0))).max(1.0)
+        };
+        self.state.brush_size = next;
+    }
+
+    fn cycle_tab(&mut self, delta: i32) {
+        let ids = self.state.tab_ids();
+        if ids.len() < 2 {
+            return;
+        }
+        let idx = self.state.active_tab_index() as i32;
+        let next = (idx + delta).rem_euclid(ids.len() as i32) as usize;
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        if self.state.switch_to_tab(ids[next]) {
+            self.canvas.invalidate_textures();
+        }
+    }
+
+    fn handle_top_bar_action(&mut self, ctx: &egui::Context, action: TopBarAction) {
+        match action {
+            TopBarAction::NewTab => self.open_new_document_dialog(),
+            TopBarAction::Open => {
+                self.io
+                    .spawn_open_dialog(ctx.clone(), initial_dialog_dir(&self.state));
+            }
+            TopBarAction::OpenRecent(path) => {
+                self.io.spawn_load_file(ctx.clone(), path);
+            }
+            TopBarAction::ClearRecent => {
+                self.state.recent_files.clear();
+                settings::persist(&self.state);
+            }
+            TopBarAction::Save => {
+                self.request_save(ctx, self.state.active_tab_id, false, false);
+            }
+            TopBarAction::SaveAs => {
+                self.spawn_save_as(ctx, self.state.active_tab_id, false, false);
+            }
+            TopBarAction::CloseTab(id) => self.request_close_tab(ctx, id),
+            TopBarAction::CloseOthers(keep) => self.request_close_others(ctx, keep),
+            TopBarAction::DuplicateTab(id) => self.duplicate_tab(id),
+            TopBarAction::Quit => self.request_quit(ctx),
+            TopBarAction::Undo => self.undo(),
+            TopBarAction::Redo => self.redo(),
+            TopBarAction::Cut => self.cut(),
+            TopBarAction::Copy => self.copy(),
+            TopBarAction::Paste => self.paste(),
+            TopBarAction::SelectAll => canvas::CanvasViewState::select_all(&mut self.state),
+            TopBarAction::Deselect => canvas::CanvasViewState::deselect(&mut self.state),
+            TopBarAction::Delete => {
+                if canvas::CanvasViewState::delete_selection_or_floating(&mut self.state) {
+                    self.canvas.invalidate_textures();
+                }
+            }
+            TopBarAction::ResizeCanvas => self.open_resize_dialog(),
+            TopBarAction::FlipHorizontal => self.transform_canvas(|doc| doc.flip_x()),
+            TopBarAction::FlipVertical => self.transform_canvas(|doc| doc.flip_y()),
+            TopBarAction::RotateCw => self.transform_canvas(|doc| doc.rotate_90_cw()),
+            TopBarAction::RotateCcw => self.transform_canvas(|doc| doc.rotate_90_ccw()),
+            TopBarAction::Rotate180 => self.transform_canvas(|doc| doc.rotate_180()),
+            TopBarAction::TogglePixelGrid => {
+                self.state.show_pixel_grid = !self.state.show_pixel_grid;
+                settings::persist(&self.state);
+            }
+            TopBarAction::ZoomIn => {
+                canvas::CanvasViewState::zoom_step(
+                    &mut self.state,
+                    self.canvas.last_viewport_rect,
+                    1.25,
+                );
+            }
+            TopBarAction::ZoomOut => {
+                canvas::CanvasViewState::zoom_step(
+                    &mut self.state,
+                    self.canvas.last_viewport_rect,
+                    1.0 / 1.25,
+                );
+            }
+            TopBarAction::Zoom100 => {
+                canvas::CanvasViewState::zoom_100(&mut self.state, self.canvas.last_viewport_rect);
+            }
+            TopBarAction::ZoomFit => {
+                canvas::CanvasViewState::zoom_to_fit(
+                    &mut self.state,
+                    self.canvas.last_viewport_rect,
+                );
+            }
+            TopBarAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            TopBarAction::ToggleLayers => self.layers_open = !self.layers_open,
+            TopBarAction::NewPalette => {
+                self.modal = Some(ModalDialog::NewPalette {
+                    name: String::new(),
+                    error: None,
+                });
+            }
+            TopBarAction::ManagePalettes => self.open_manage_palettes(),
+            TopBarAction::ImportPalette => {
+                self.io.spawn_import_palette_dialog(
+                    ctx.clone(),
+                    initial_dialog_dir(&self.state),
+                );
+            }
+            TopBarAction::ExportPalette => self.export_active_palette(ctx),
+            TopBarAction::SetTheme(theme) => {
+                self.state.color_theme = theme;
+                self.theme_applied = false;
+                settings::persist(&self.state);
+            }
+            TopBarAction::Keybinds => {
+                self.modal = Some(ModalDialog::Keybinds {
+                    draft: self.state.tool_keybinds.clone(),
+                    capturing: None,
+                    error: None,
+                });
+            }
+            TopBarAction::CheckUpdates => {
+                self.modal = Some(ModalDialog::Update(UpdateDialogState::Checking));
+                self.io.spawn_check_updates(ctx.clone());
+            }
+            TopBarAction::SelectTab(id) => {
+                canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+                if self.state.switch_to_tab(id) {
+                    self.canvas.invalidate_textures();
+                }
+            }
+            TopBarAction::SwitchTool(tool) => {
+                canvas::CanvasViewState::switch_tool(&mut self.state, tool);
+            }
+        }
+    }
+
+    fn open_new_document_dialog(&mut self) {
+        self.modal = Some(ModalDialog::NewDocument {
+            width: 800,
+            height: 600,
+            fill: CanvasFillMode::White,
+        });
+    }
+
+    fn open_resize_dialog(&mut self) {
+        canvas::CanvasViewState::commit_floating(&mut self.state);
+        self.modal = Some(ModalDialog::ResizeCanvas {
+            width: self.state.doc.width as i32,
+            height: self.state.doc.height as i32,
+            anchor: ResizeAnchor::Center,
+            fill: CanvasFillMode::Transparent,
+        });
+    }
+
+    fn open_manage_palettes(&mut self) {
+        let selected = self.state.palette_book.active;
+        let rename_buf = self
+            .state
+            .palette_book
+            .entries
+            .get(selected)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        self.modal = Some(ModalDialog::ManagePalettes {
+            selected,
+            rename_buf,
+            new_name_buf: String::new(),
+            error: None,
+        });
+    }
+
+    fn export_active_palette(&self, ctx: &egui::Context) {
+        let palette = self.state.palette_book.active_palette();
+        let content = crate::palette::format_hex_palette(&palette.colors);
+        self.io.spawn_export_palette_dialog(
+            ctx.clone(),
+            initial_dialog_dir(&self.state),
+            format!("{}.hex", palette.name),
+            content,
+        );
+    }
+
+    fn undo(&mut self) {
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        if let Some(floating) = self.state.floating.take() {
+            self.state.floating_drag = None;
+            if floating.lifted_from_layer {
+                self.state.undo();
+            }
+            self.canvas.invalidate_textures();
+            return;
+        }
+        if self.state.undo() {
+            self.canvas.invalidate_textures();
+        }
+    }
+
+    fn redo(&mut self) {
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        if self.state.floating.is_some() {
+            canvas::CanvasViewState::commit_floating(&mut self.state);
+        }
+        if self.state.redo() {
+            self.canvas.invalidate_textures();
+        }
+    }
+
+    fn copy(&mut self) {
+        if let Some((w, h, data)) = self.copy_source_premul() {
+            copy_premul_to_clipboard(w, h, &data, &mut self.state.clipboard);
+            self.show_toast("Copied");
+        }
+    }
+
+    fn cut(&mut self) {
+        self.copy();
+        if canvas::CanvasViewState::delete_selection_or_floating(&mut self.state) {
+            self.canvas.invalidate_textures();
+        }
+    }
+
+    fn copy_source_premul(&self) -> Option<(i32, i32, Vec<u8>)> {
+        if let Some(f) = &self.state.floating {
+            return Some((f.w, f.h, f.data.clone()));
+        }
+        let layer = self.state.doc.active_layer_ref()?;
+        match &self.state.selection {
+            Some(Selection::Rect(x, y, w, h)) => {
+                Some((*w, *h, copy_rect(layer, *x, *y, *w, *h)))
+            }
+            Some(Selection::Region {
+                mask,
+                tight_bbox,
+                width,
+                height,
+                ..
+            }) => {
+                let bbox = tight_bbox.or_else(|| {
+                    crate::tools::region_tight_bbox(mask, *width, *height)
+                })?;
+                let (x, y, w, h) = bbox;
+                Some((w, h, copy_region_masked(layer, mask, x, y, w, h)))
+            }
+            None => {
+                let w = self.state.doc.width as i32;
+                let h = self.state.doc.height as i32;
+                Some((w, h, copy_rect(layer, 0, 0, w, h)))
+            }
+        }
+    }
+
+    fn paste(&mut self) {
+        let Some((w, h, premul)) = paste_premul_from_clipboard(&self.state.clipboard) else {
+            return;
+        };
+        if w > self.state.doc.width as i32 || h > self.state.doc.height as i32 {
+            self.modal = Some(ModalDialog::OversizePaste {
+                w,
+                h,
+                premul_data: premul,
+            });
+            return;
+        }
+        self.place_pasted_float(w, h, premul);
+    }
+
+    fn place_pasted_float(&mut self, w: i32, h: i32, premul: Vec<u8>) {
+        canvas::CanvasViewState::commit_floating(&mut self.state);
+        let viewport = self.canvas.last_viewport_rect;
+        let (cx, cy) = if viewport.is_positive() {
+            let center = viewport.center();
+            let lx = (center.x - viewport.min.x) as f64;
+            let ly = (center.y - viewport.min.y) as f64;
+            self.state.widget_to_doc(lx, ly)
+        } else {
+            (
+                self.state.doc.width as f64 * 0.5,
+                self.state.doc.height as f64 * 0.5,
+            )
+        };
+        let x = cx - w as f64 * 0.5;
+        let y = cy - h as f64 * 0.5;
+        self.state.floating = Some(FloatingSelection::new_pasted(w, h, premul, x, y));
+        self.state.modified = true;
+        self.state.bump_document_revision();
+        canvas::CanvasViewState::switch_tool(&mut self.state, ToolKind::Move);
+        self.canvas.invalidate_textures();
+    }
+
+    fn transform_canvas(&mut self, op: impl FnOnce(&mut Document)) {
+        canvas::CanvasViewState::commit_floating(&mut self.state);
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        self.state.selection = None;
+        op(&mut self.state.doc);
+        self.state.history.clear();
+        self.state.bump_stack_revision();
+        self.state.modified = true;
+        self.state.active_tab_needs_fit = true;
+        self.canvas.invalidate_textures();
+    }
+
+    fn request_close_tab(&mut self, ctx: &egui::Context, tab_id: u64) {
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        if self.io.is_saving_tab(tab_id) {
+            self.show_toast("Waiting for save to finish…");
+            return;
+        }
+        if self.state.tab_needs_save_prompt(tab_id) {
+            self.modal = Some(ModalDialog::UnsavedChanges {
+                tab_queue: vec![tab_id],
+                quit_after: false,
+            });
+            return;
+        }
+        self.close_tab_now(tab_id);
+        let _ = ctx;
+    }
+
+    fn request_close_others(&mut self, ctx: &egui::Context, keep: u64) {
+        let others: Vec<u64> = self
+            .state
+            .tab_ids()
+            .into_iter()
+            .filter(|id| *id != keep)
+            .collect();
+        let dirty: Vec<u64> = others
+            .iter()
+            .copied()
+            .filter(|id| self.state.tab_needs_save_prompt(*id))
+            .collect();
+        if !dirty.is_empty() {
+            self.modal = Some(ModalDialog::UnsavedChanges {
+                tab_queue: dirty,
+                quit_after: false,
+            });
+            return;
+        }
+        for id in others {
+            self.close_tab_now(id);
+        }
+        let _ = ctx;
+    }
+
+    fn close_tab_now(&mut self, tab_id: u64) {
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        if self.state.tab_count() <= 1 {
+            if tab_id == self.state.active_tab_id {
+                self.state.reset_active_tab_to_pristine_untitled();
+                self.canvas.invalidate_textures();
+            }
+            return;
+        }
+        if self.state.close_tab(tab_id, None).is_some() {
+            self.canvas.invalidate_textures();
+        }
+    }
+
+    fn duplicate_tab(&mut self, tab_id: u64) {
+        let Some(mut doc) = clone_tab_doc_with_floating_committed(&self.state, tab_id) else {
+            return;
+        };
+        doc.path = None;
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        self.state.add_tab(doc, true, false, true);
+        self.canvas.invalidate_textures();
+    }
+
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        if self.io.has_in_flight_saves() {
+            self.show_toast("Waiting for save to finish…");
+            return;
+        }
+        let dirty = self.dirty_tab_ids();
+        if !dirty.is_empty() {
+            self.modal = Some(ModalDialog::UnsavedChanges {
+                tab_queue: dirty,
+                quit_after: true,
+            });
+            return;
+        }
+        self.allow_close = true;
+        settings::persist(&self.state);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn try_quit(&mut self, ctx: &egui::Context) {
+        if self.io.has_in_flight_saves() {
+            self.show_toast("Waiting for save to finish…");
+            return;
+        }
+        let dirty = self.dirty_tab_ids();
+        if !dirty.is_empty() {
+            self.modal = Some(ModalDialog::UnsavedChanges {
+                tab_queue: dirty,
+                quit_after: true,
+            });
+            return;
+        }
+        self.allow_close = true;
+        settings::persist(&self.state);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn continue_unsaved_queue(&mut self, ctx: &egui::Context) {
+        let Some(ModalDialog::UnsavedChanges {
+            tab_queue,
+            quit_after,
+        }) = self.modal.clone()
+        else {
+            return;
+        };
+        if tab_queue.is_empty() {
+            self.modal = None;
+            if quit_after {
+                self.try_quit(ctx);
+            }
+            return;
+        }
+        self.modal = Some(ModalDialog::UnsavedChanges {
+            tab_queue,
+            quit_after,
+        });
+    }
+
+    fn handle_dialog_outcome(&mut self, ctx: &egui::Context, outcome: DialogOutcome) {
+        match outcome {
+            DialogOutcome::KeepOpen => {}
+            DialogOutcome::Closed => {
+                self.modal = None;
+            }
+            DialogOutcome::CreateNewDocument {
+                width,
+                height,
+                fill,
+            } => {
+                self.modal = None;
+                self.create_new_document(width, height, fill);
+            }
+            DialogOutcome::ResizeCanvas {
+                width,
+                height,
+                anchor,
+                fill,
+            } => {
+                self.modal = None;
+                canvas::CanvasViewState::commit_floating(&mut self.state);
+                canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+                resize_document_with_anchor(
+                    &mut self.state.doc,
+                    width,
+                    height,
+                    anchor,
+                    fill,
+                    self.state.bg,
+                );
+                self.state.selection = None;
+                self.state.history.clear();
+                self.state.bump_stack_revision();
+                self.state.modified = true;
+                self.state.active_tab_needs_fit = true;
+                self.canvas.invalidate_textures();
+            }
+            DialogOutcome::UnsavedSave {
+                tab_id,
+                remaining_queue,
+                quit_after,
+            } => {
+                self.modal = Some(ModalDialog::UnsavedChanges {
+                    tab_queue: remaining_queue,
+                    quit_after,
+                });
+                self.request_save(ctx, tab_id, true, quit_after);
+            }
+            DialogOutcome::UnsavedDiscard {
+                tab_id,
+                remaining_queue,
+                quit_after,
+            } => {
+                self.close_tab_now(tab_id);
+                if remaining_queue.is_empty() {
+                    self.modal = None;
+                    if quit_after {
+                        self.try_quit(ctx);
+                    }
+                } else {
+                    self.modal = Some(ModalDialog::UnsavedChanges {
+                        tab_queue: remaining_queue,
+                        quit_after,
+                    });
+                }
+            }
+            DialogOutcome::OversizePasteApply {
+                w,
+                h,
+                premul_data,
+                expand_canvas,
+            } => {
+                self.modal = None;
+                if expand_canvas {
+                    let new_w = self.state.doc.width.max(w as u32);
+                    let new_h = self.state.doc.height.max(h as u32);
+                    resize_document_with_anchor(
+                        &mut self.state.doc,
+                        new_w,
+                        new_h,
+                        ResizeAnchor::TopLeft,
+                        CanvasFillMode::Transparent,
+                        self.state.bg,
+                    );
+                    self.state.bump_stack_revision();
+                    self.state.modified = true;
+                    self.canvas.invalidate_textures();
+                }
+                self.place_pasted_float(w, h, premul_data);
+            }
+            DialogOutcome::CreatePalette(name) => {
+                self.modal = None;
+                self.state
+                    .palette_book
+                    .push_palette(name, vec![self.state.fg]);
+                settings::persist(&self.state);
+            }
+            DialogOutcome::ImportPalette => {
+                self.modal = None;
+                self.io.spawn_import_palette_dialog(
+                    ctx.clone(),
+                    initial_dialog_dir(&self.state),
+                );
+            }
+            DialogOutcome::ExportPalette => {
+                self.modal = None;
+                self.export_active_palette(ctx);
+            }
+            DialogOutcome::SaveKeybinds(binds) => {
+                self.modal = None;
+                self.state.tool_keybinds = binds;
+                settings::persist(&self.state);
+            }
+            DialogOutcome::ConfirmDeleteLayer {
+                owner_tab_id,
+                layer_idx,
+            } => {
+                self.modal = None;
+                if execute_delete_layer(&mut self.state, owner_tab_id, layer_idx) {
+                    self.canvas.invalidate_textures();
+                }
+            }
+            DialogOutcome::DownloadUpdate(info) => {
+                self.modal = Some(ModalDialog::Update(UpdateDialogState::Downloading {
+                    version: info.version.to_string(),
+                }));
+                if self.dirty_tab_ids().is_empty() && !self.io.has_in_flight_saves() {
+                    self.io.spawn_download_and_apply_update(ctx.clone(), info);
+                } else {
+                    self.pending_close_after_update = true;
+                    self.modal = Some(ModalDialog::UnsavedChanges {
+                        tab_queue: self.dirty_tab_ids(),
+                        quit_after: true,
+                    });
+                }
+            }
+            DialogOutcome::OpenUrl(url) => {
+                open_url(&url);
+            }
+        }
+    }
+
+    fn create_new_document(&mut self, width: u32, height: u32, fill: CanvasFillMode) {
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        let mut doc = Document::new(width.max(1), height.max(1));
+        apply_canvas_fill(&mut doc, fill, self.state.bg);
+        if self.state.can_reuse_active_pristine_tab() {
+            self.state.replace_active_tab_document(doc, false, false);
+        } else {
+            self.state.add_tab(doc, false, false, true);
+        }
+        self.canvas.invalidate_textures();
+        self.state.active_tab_needs_fit = true;
+    }
+}
+
+fn apply_canvas_fill(doc: &mut Document, fill: CanvasFillMode, bg: [u8; 4]) {
+    let px = match fill {
+        CanvasFillMode::White => [255, 255, 255, 255],
+        CanvasFillMode::Transparent => [0, 0, 0, 0],
+        CanvasFillMode::BgColor => {
+            let p = straight_to_premul(&bg);
+            [p[0], p[1], p[2], p[3]]
+        }
+    };
+    if let Some(layer) = doc.layers.get_mut(0) {
+        for chunk in layer.pixels.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&px);
+        }
+    }
+}
+
+fn char_to_egui_key(ch: char) -> Option<egui::Key> {
+    Some(match ch.to_ascii_lowercase() {
+        'a' => egui::Key::A,
+        'b' => egui::Key::B,
+        'c' => egui::Key::C,
+        'd' => egui::Key::D,
+        'e' => egui::Key::E,
+        'f' => egui::Key::F,
+        'g' => egui::Key::G,
+        'h' => egui::Key::H,
+        'i' => egui::Key::I,
+        'j' => egui::Key::J,
+        'k' => egui::Key::K,
+        'l' => egui::Key::L,
+        'm' => egui::Key::M,
+        'n' => egui::Key::N,
+        'o' => egui::Key::O,
+        'p' => egui::Key::P,
+        'q' => egui::Key::Q,
+        'r' => egui::Key::R,
+        's' => egui::Key::S,
+        't' => egui::Key::T,
+        'u' => egui::Key::U,
+        'v' => egui::Key::V,
+        'w' => egui::Key::W,
+        'x' => egui::Key::X,
+        'y' => egui::Key::Y,
+        'z' => egui::Key::Z,
+        '0' => egui::Key::Num0,
+        '1' => egui::Key::Num1,
+        '2' => egui::Key::Num2,
+        '3' => egui::Key::Num3,
+        '4' => egui::Key::Num4,
+        '5' => egui::Key::Num5,
+        '6' => egui::Key::Num6,
+        '7' => egui::Key::Num7,
+        '8' => egui::Key::Num8,
+        '9' => egui::Key::Num9,
+        _ => return None,
+    })
+}
+
+fn brush_size_step(size: f64) -> f64 {
+    if size < 10.0 {
+        1.0
+    } else if size < 32.0 {
+        2.0
+    } else if size < 64.0 {
+        4.0
+    } else {
+        8.0
+    }
+}
+
+fn open_url(url: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
     }
 }
 
@@ -106,310 +1480,180 @@ fn resolve_theme(ctx: &egui::Context, pref: ColorTheme) -> ThemeColors {
 
 impl eframe::App for WoolyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.sync_theme(ui.ctx());
-        let theme = self.theme;
-
-        egui::Panel::top("tab_strip")
-            .exact_size(36.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.bg_base)
-                    .inner_margin(egui::Margin::symmetric(8, 4)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    widgets::icon_button(
-                        ui,
-                        &mut self.atlas,
-                        &theme,
-                        UiIcon::Menu,
-                        false,
-                        "Menu",
-                    );
-                    let ids = self.state.tab_ids();
-                    for id in ids {
-                        let title = self.state.tab_display_base_name(id);
-                        let active = id == self.state.active_tab_id;
-                        let modified = self.state.tab_modified(id).unwrap_or(false);
-                        let resp = widgets::tab_pill(
-                            ui,
-                            &mut self.atlas,
-                            &theme,
-                            &title,
-                            active,
-                            modified,
-                        );
-                        if resp.clicked() {
-                            canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
-                            if self.state.switch_to_tab(id) {
-                                self.canvas.invalidate_textures();
-                            }
-                        }
-                    }
-                    if widgets::icon_button(
-                        ui,
-                        &mut self.atlas,
-                        &theme,
-                        UiIcon::Plus,
-                        false,
-                        "New tab",
-                    )
-                    .clicked()
-                    {
-                        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
-                        self.state.add_tab(
-                            crate::document::Document::new(800, 600),
-                            false,
-                            false,
-                            true,
-                        );
-                        self.canvas.invalidate_textures();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::icon_button(
-                            ui,
-                            &mut self.atlas,
-                            &theme,
-                            UiIcon::Layers,
-                            self.layers_open,
-                            "Layers",
-                        )
-                        .clicked()
-                        {
-                            self.layers_open = !self.layers_open;
-                        }
-                    });
-                });
-            });
-
-        if self.sidebar_open {
-            egui::Panel::left("sidebar")
-                .default_size(212.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme.bg_base)
-                        .inner_margin(egui::Margin::same(8)),
-                )
-                .show(ui, |ui| {
-                    widgets::section_label(ui, &theme, "TOOLS");
-                    ui.add_space(4.0);
-                    egui::Grid::new("tool_grid")
-                        .num_columns(4)
-                        .spacing(egui::vec2(4.0, 4.0))
-                        .show(ui, |ui| {
-                            for (i, tool) in TOOLS.iter().copied().enumerate() {
-                                let active = self.state.tool == tool;
-                                if widgets::icon_button(
-                                    ui,
-                                    &mut self.atlas,
-                                    &theme,
-                                    UiIcon::Tool(tool),
-                                    active,
-                                    tool.display_name(),
-                                )
-                                .clicked()
-                                {
-                                    canvas::CanvasViewState::switch_tool(&mut self.state, tool);
-                                }
-                                if i % 4 == 3 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
-                    ui.add_space(12.0);
-                    widgets::section_label(ui, &theme, "COLOR");
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let fg = egui::Color32::from_rgba_unmultiplied(
-                            self.state.fg[0],
-                            self.state.fg[1],
-                            self.state.fg[2],
-                            self.state.fg[3],
-                        );
-                        let bg = egui::Color32::from_rgba_unmultiplied(
-                            self.state.bg[0],
-                            self.state.bg[1],
-                            self.state.bg[2],
-                            self.state.bg[3],
-                        );
-                        let (fg_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                        ui.painter().rect_filled(fg_rect, 4.0, fg);
-                        let (bg_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                        ui.painter().rect_filled(bg_rect, 4.0, bg);
-                    });
-                    ui.add_space(12.0);
-                    widgets::section_label(ui, &theme, "BRUSH");
-                    widgets::stepper_f64(
-                        ui,
-                        &mut self.atlas,
-                        &theme,
-                        &mut self.state.brush_size,
-                        1.0,
-                        1.0,
-                        256.0,
-                    );
-                });
-        }
-
-        if self.layers_open {
-            egui::Panel::right("layers")
-                .default_size(220.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme.bg_base)
-                        .inner_margin(egui::Margin::same(8)),
-                )
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        widgets::section_label(ui, &theme, "LAYERS");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let _ = widgets::icon_button(
-                                ui,
-                                &mut self.atlas,
-                                &theme,
-                                UiIcon::Plus,
-                                false,
-                                "Add layer",
-                            );
-                        });
-                    });
-                    ui.add_space(6.0);
-                    // Top of the list is the top of the stack (highest index).
-                    for i in (0..self.state.doc.layers.len()).rev() {
-                        let layer = &self.state.doc.layers[i];
-                        let active = i == self.state.doc.active_layer;
-                        let name = if layer.name.is_empty() {
-                            format!("Layer {}", i + 1)
-                        } else {
-                            layer.name.clone()
-                        };
-                        widgets::hairline_frame(&theme).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let eye = if layer.visible {
-                                    UiIcon::Eye
-                                } else {
-                                    UiIcon::EyeOff
-                                };
-                                let _ = widgets::icon_button(
-                                    ui,
-                                    &mut self.atlas,
-                                    &theme,
-                                    eye,
-                                    false,
-                                    "Visibility",
-                                );
-                                let label = if active {
-                                    egui::RichText::new(name).color(theme.text_primary)
-                                } else {
-                                    egui::RichText::new(name).color(theme.text_secondary)
-                                };
-                                if ui.selectable_label(active, label).clicked() {
-                                    self.state.doc.active_layer = i;
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                    }
-                });
-        }
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.bg_base)
-                    .inner_margin(egui::Margin::same(8)),
-            )
-            .show(ui, |ui| {
-                widgets::workspace_card_frame(&theme).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        widgets::labeled_icon_button(
-                            ui,
-                            &mut self.atlas,
-                            &theme,
-                            UiIcon::Undo,
-                            "Undo",
-                            false,
-                        );
-                        widgets::labeled_icon_button(
-                            ui,
-                            &mut self.atlas,
-                            &theme,
-                            UiIcon::Redo,
-                            "Redo",
-                            false,
-                        );
-                        ui.separator();
-                        if widgets::icon_button(
-                            ui,
-                            &mut self.atlas,
-                            &theme,
-                            UiIcon::ZoomOut,
-                            false,
-                            "Zoom out",
-                        )
-                        .clicked()
-                        {
-                            canvas::CanvasViewState::zoom_step(
-                                &mut self.state,
-                                self.canvas.last_viewport_rect,
-                                1.0 / 1.25,
-                            );
-                        }
-                        ui.label(
-                            egui::RichText::new(format!("{:.0}%", self.state.zoom * 100.0))
-                                .color(theme.text_secondary)
-                                .monospace(),
-                        );
-                        if widgets::icon_button(
-                            ui,
-                            &mut self.atlas,
-                            &theme,
-                            UiIcon::ZoomIn,
-                            false,
-                            "Zoom in",
-                        )
-                        .clicked()
-                        {
-                            canvas::CanvasViewState::zoom_step(
-                                &mut self.state,
-                                self.canvas.last_viewport_rect,
-                                1.25,
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if widgets::icon_button(
-                                ui,
-                                &mut self.atlas,
-                                &theme,
-                                UiIcon::PanelLeft,
-                                self.sidebar_open,
-                                "Sidebar",
-                            )
-                            .clicked()
-                            {
-                                self.sidebar_open = !self.sidebar_open;
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    let space_held = ui.input(|i| i.key_down(egui::Key::Space));
-                    let _outcome = self.canvas.show_canvas(
-                        ui,
-                        &mut self.state,
-                        &mut self.atlas,
-                        &theme,
-                        false,
-                        space_held,
-                    );
-                });
-            });
-
-        let _ = &self.pending_open_paths;
+        self.show(ui);
     }
 
     fn on_exit(&mut self) {
         settings::persist(&self.state);
+    }
+}
+
+#[cfg(test)]
+mod visual_tests {
+    use super::*;
+    use crate::assets_embed::install_fonts;
+    use crate::settings::ColorTheme;
+    use egui_kittest::Harness;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn screenshot_dir() -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-screenshots");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn paint_sample(state: &mut AppState) {
+        state.doc = Document::new(640, 480);
+        state.doc.layers[0].pixels.fill(255);
+        // Colorful sample painting.
+        for y in 40..200 {
+            for x in 40..280 {
+                let i = state.doc.layers[0].idx(x, y);
+                state.doc.layers[0].pixels[i..i + 4].copy_from_slice(&[220, 70, 70, 255]);
+            }
+        }
+        for y in 120..320 {
+            for x in 200..420 {
+                let i = state.doc.layers[0].idx(x, y);
+                state.doc.layers[0].pixels[i..i + 4].copy_from_slice(&[50, 140, 220, 255]);
+            }
+        }
+        state.doc.add_layer();
+        for y in 220..400 {
+            for x in 300..560 {
+                let i = state.doc.layers[1].idx(x, y);
+                state.doc.layers[1].pixels[i..i + 4].copy_from_slice(&[240, 190, 40, 180]);
+            }
+        }
+        state.doc.active_layer = 1;
+        state.bump_stack_revision();
+        let mut second = Document::new(320, 240);
+        second.layers[0].pixels.fill(255);
+        state.add_tab(second, false, false, false);
+        state.active_tab_needs_fit = true;
+        state.color_theme = ColorTheme::Dark;
+    }
+
+    fn harness_for(app: WoolyApp) -> Harness<'static, WoolyApp> {
+        Harness::builder()
+            .wgpu()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .with_max_steps(8)
+            .with_context_setup(|ctx| {
+                install_fonts(ctx);
+            })
+            .build_ui_state(|ui, app| app.show(ui), app)
+    }
+
+    fn save_png(image: &image::RgbaImage, name: &str) {
+        let path = screenshot_dir().join(name);
+        image.save(&path).unwrap();
+        assert!(path.is_file(), "missing screenshot {}", path.display());
+    }
+
+    fn assert_frame(image: &image::RgbaImage) {
+        assert_eq!(image.width(), 1280);
+        assert_eq!(image.height(), 800);
+        let mut unique = std::collections::HashSet::new();
+        for px in image.pixels().step_by(97) {
+            unique.insert(px.0);
+        }
+        assert!(unique.len() > 4, "screenshot looks blank");
+    }
+
+    #[test]
+    fn visual_dark_workspace() {
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+        let image = harness.render().expect("wgpu render dark");
+        assert_frame(&image);
+        let corner = image.get_pixel(4, 4).0;
+        assert!(
+            corner[0] < 40 && corner[1] < 40 && corner[2] < 40,
+            "expected OLED-dark background, got {corner:?}"
+        );
+        save_png(&image, "wooly_dark.png");
+    }
+
+    #[test]
+    fn visual_light_workspace() {
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        state.color_theme = ColorTheme::Light;
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+        let image = harness.render().expect("wgpu render light");
+        assert_frame(&image);
+        save_png(&image, "wooly_light.png");
+    }
+
+    #[test]
+    fn visual_resize_dialog() {
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        let mut app = WoolyApp::new_for_test(state);
+        app.modal = Some(ModalDialog::ResizeCanvas {
+            width: 640,
+            height: 480,
+            anchor: ResizeAnchor::Center,
+            fill: CanvasFillMode::Transparent,
+        });
+        let mut harness = harness_for(app);
+        harness.run_steps(3);
+        let image = harness.render().expect("wgpu render dialog");
+        assert_frame(&image);
+        save_png(&image, "wooly_dialog_resize.png");
+    }
+
+    #[test]
+    fn interactive_tools_layers_modal_and_blocked_shortcuts() {
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(2);
+
+        harness.key_press(egui::Key::P);
+        harness.run_steps(2);
+        assert_eq!(harness.state().state.tool, ToolKind::Pixel);
+
+        harness.state_mut().state.zoom = 2.5;
+        harness.state_mut().state.pan_x = 33.0;
+        harness.state_mut().state.pan_y = -12.0;
+        harness.state_mut().state.active_tab_needs_fit = false;
+        let zoom_before = harness.state().state.zoom;
+        let pan_before = (harness.state().state.pan_x, harness.state().state.pan_y);
+        harness.state_mut().layers_open = !harness.state().layers_open;
+        harness.run_steps(2);
+        assert!((harness.state().state.zoom - zoom_before).abs() < 1e-9);
+        assert_eq!(
+            (harness.state().state.pan_x, harness.state().state.pan_y),
+            pan_before
+        );
+
+        harness.state_mut().modal = Some(ModalDialog::ResizeCanvas {
+            width: 640,
+            height: 480,
+            anchor: ResizeAnchor::Center,
+            fill: CanvasFillMode::Transparent,
+        });
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_some());
+
+        let tool_before = harness.state().state.tool;
+        harness.key_press(egui::Key::B);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().state.tool,
+            tool_before,
+            "shortcuts must be blocked while a modal is open"
+        );
+
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_none());
     }
 }

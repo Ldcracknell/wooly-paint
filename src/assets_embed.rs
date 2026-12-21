@@ -4,7 +4,11 @@ use crate::tools::ToolKind;
 use egui::{Color32, ColorImage, Context, IconData, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 
-include!(concat!(env!("OUT_DIR"), "/cursor_hotspots.rs"));
+#[allow(dead_code)]
+mod cursor_hotspots {
+    include!(concat!(env!("OUT_DIR"), "/cursor_hotspots.rs"));
+}
+use cursor_hotspots::*;
 
 const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/AdwaitaSans-Regular.ttf");
 const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/AdwaitaMono-Regular.ttf");
@@ -46,6 +50,7 @@ pub fn load_app_icon() -> Option<IconData> {
 }
 
 /// Monochrome UI icons rasterized as white 48×48 PNGs and tinted at draw time.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiIcon {
     File,
@@ -252,6 +257,7 @@ impl IconAtlas {
 }
 
 /// Canvas cursor PNG (white-halo 24×24) and hotspot for `tool`.
+#[allow(dead_code)]
 pub fn tool_cursor_image(tool: ToolKind) -> (&'static [u8], (i32, i32)) {
     match tool {
         ToolKind::Brush => (

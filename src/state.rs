@@ -757,6 +757,23 @@ impl AppState {
         }
     }
 
+    pub fn tab_save_revision(&self, id: u64) -> Option<u64> {
+        if id == self.active_tab_id {
+            Some(self.save_revision)
+        } else {
+            self.tabs
+                .iter()
+                .find(|t| t.id == id)?
+                .inactive
+                .as_ref()
+                .map(|d| d.save_revision)
+        }
+    }
+
+    pub fn tab_needs_save_prompt(&self, id: u64) -> bool {
+        self.tab_modified(id).unwrap_or(false) || self.tab_has_floating(id)
+    }
+
     #[cfg(test)]
     pub fn any_tab_modified(&self) -> bool {
         self.tabs
