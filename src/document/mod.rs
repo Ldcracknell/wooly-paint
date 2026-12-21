@@ -11,10 +11,15 @@ pub use composite::{
 pub use history::{History, UndoTile, UNDO_TILE_SIZE};
 pub use layer::{BlendMode, Layer};
 
-use anyhow::{Context, Result};
-use image::{ImageBuffer, RgbImage, RgbaImage};
+use anyhow::{bail, Context, Result};
+use image::{ImageBuffer, ImageFormat, RgbImage, RgbaImage};
+use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAX_ORA_DIMENSION: u32 = 16384;
+static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub struct Document {
@@ -70,107 +75,55 @@ impl Document {
 
     /// Save flattened composite to PNG, JPEG (flattened onto white RGB), WebP, BMP, or GIF.
     pub fn save_raster_image(&self, path: &Path) -> Result<()> {
+        let format = raster_format_from_path(path)?;
         let comp = self.composite();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if matches!(ext.as_deref(), Some("jpg" | "jpeg" | "jpe")) {
-            // JPEG has no alpha channel; composite premultiplied RGBA over opaque white.
-            let mut rgb = Vec::with_capacity((self.width * self.height * 3) as usize);
-            for px in comp.chunks_exact(4) {
-                let inv_a = 255u32 - px[3] as u32;
-                rgb.push((px[0] as u32 + inv_a).min(255) as u8);
-                rgb.push((px[1] as u32 + inv_a).min(255) as u8);
-                rgb.push((px[2] as u32 + inv_a).min(255) as u8);
+        atomic_write_with(path, |tmp| {
+            let file = File::create(tmp).with_context(|| format!("create {}", tmp.display()))?;
+            let mut writer = std::io::BufWriter::new(file);
+            if format == ImageFormat::Jpeg {
+                // JPEG has no alpha channel; composite premultiplied RGBA over opaque white.
+                let rgb_len = (self.width as usize)
+                    .checked_mul(self.height as usize)
+                    .and_then(|n| n.checked_mul(3))
+                    .context("JPEG buffer size overflow")?;
+                let mut rgb = Vec::with_capacity(rgb_len);
+                for px in comp.chunks_exact(4) {
+                    let inv_a = 255u32 - px[3] as u32;
+                    rgb.push((px[0] as u32 + inv_a).min(255) as u8);
+                    rgb.push((px[1] as u32 + inv_a).min(255) as u8);
+                    rgb.push((px[2] as u32 + inv_a).min(255) as u8);
+                }
+                let buf: RgbImage = ImageBuffer::from_raw(self.width, self.height, rgb)
+                    .context("buffer size mismatch")?;
+                buf.write_to(&mut writer, ImageFormat::Jpeg)
+                    .with_context(|| format!("encode JPEG {}", path.display()))?;
+            } else {
+                let straight = premul_to_straight_rgba(&comp);
+                let buf: RgbaImage = ImageBuffer::from_raw(self.width, self.height, straight)
+                    .context("buffer size mismatch")?;
+                buf.write_to(&mut writer, format).with_context(|| {
+                    format!("encode {} {}", format_label(format), path.display())
+                })?;
             }
-            let buf: RgbImage = ImageBuffer::from_raw(self.width, self.height, rgb)
-                .context("buffer size mismatch")?;
-            buf.save(path)
-                .with_context(|| format!("save {}", path.display()))?;
-            return Ok(());
-        }
-        let straight = premul_to_straight_rgba(&comp);
-        let buf: RgbaImage = ImageBuffer::from_raw(self.width, self.height, straight)
-            .context("buffer size mismatch")?;
-        buf.save(path)
-            .with_context(|| format!("save {}", path.display()))?;
-        Ok(())
+            writer.flush().context("flush raster image")?;
+            writer
+                .into_inner()
+                .map_err(|e| e.into_error())
+                .context("finish raster image")?
+                .sync_all()
+                .context("sync raster image")?;
+            Ok(())
+        })
     }
 
     pub fn save_ora(&self, path: &Path) -> Result<()> {
-        use zip::write::{SimpleFileOptions, ZipWriter};
-        use zip::CompressionMethod;
-
-        let file = std::fs::File::create(path)
-            .with_context(|| format!("create {}", path.display()))?;
-        let mut zip = ZipWriter::new(file);
-        let stored = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Stored);
-        let deflated = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated);
-
-        zip.start_file("mimetype", stored)?;
-        zip.write_all(b"image/openraster")?;
-
-        for (i, layer) in self.layers.iter().enumerate() {
-            let straight = premul_to_straight_rgba(&layer.pixels);
-            let img: RgbaImage =
-                ImageBuffer::from_raw(layer.width, layer.height, straight)
-                    .context("layer buffer mismatch")?;
-            let mut buf = Cursor::new(Vec::new());
-            img.write_to(&mut buf, image::ImageFormat::Png)?;
-            zip.start_file(format!("data/layer{i}.png"), deflated)?;
-            zip.write_all(&buf.into_inner())?;
-        }
-
-        let mut xml = format!(
-            "<?xml version='1.0' encoding='UTF-8'?>\n\
-             <image version=\"0.0.3\" w=\"{}\" h=\"{}\">\n  <stack>\n",
-            self.width, self.height
-        );
-        for i in (0..self.layers.len()).rev() {
-            let l = &self.layers[i];
-            let vis = if l.visible { "visible" } else { "hidden" };
-            xml.push_str(&format!(
-                "    <layer name=\"{}\" src=\"data/layer{}.png\" \
-                 opacity=\"{}\" visibility=\"{}\" composite-op=\"{}\"/>\n",
-                xml_escape(&l.name),
-                i,
-                l.opacity,
-                vis,
-                l.blend.ora_composite_op(),
-            ));
-        }
-        xml.push_str("  </stack>\n</image>\n");
-        zip.start_file("stack.xml", deflated)?;
-        zip.write_all(xml.as_bytes())?;
-
-        let comp = self.composite();
-        let straight = premul_to_straight_rgba(&comp);
-        let merged: RgbaImage =
-            ImageBuffer::from_raw(self.width, self.height, straight)
-                .context("merged buffer mismatch")?;
-        let mut buf = Cursor::new(Vec::new());
-        merged.write_to(&mut buf, image::ImageFormat::Png)?;
-        zip.start_file("mergedimage.png", deflated)?;
-        zip.write_all(&buf.into_inner())?;
-
-        let thumb = make_thumbnail(&merged, 256);
-        let mut buf = Cursor::new(Vec::new());
-        thumb.write_to(&mut buf, image::ImageFormat::Png)?;
-        zip.start_file("Thumbnails/thumbnail.png", deflated)?;
-        zip.write_all(&buf.into_inner())?;
-
-        zip.finish()?;
-        Ok(())
+        atomic_write_with(path, |tmp| write_ora_archive(self, tmp))
     }
 
     pub fn load_ora(path: &Path) -> Result<Self> {
         use zip::ZipArchive;
 
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("open {}", path.display()))?;
+        let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mut zip = ZipArchive::new(file).context("invalid zip/ora file")?;
 
         let mut stack_xml = String::new();
@@ -179,6 +132,7 @@ impl Document {
             .read_to_string(&mut stack_xml)?;
 
         let (width, height) = parse_image_dims(&stack_xml)?;
+        validate_ora_dimensions(width, height)?;
         let entries = parse_layer_entries(&stack_xml);
 
         let mut layers = Vec::new();
@@ -206,19 +160,18 @@ impl Document {
                 layer.visible = entry.visible;
                 layer.blend = entry.blend;
                 for y in 0..lh {
-                    let dst_y = entry.y + y as i32;
-                    if dst_y < 0 || dst_y >= height as i32 {
+                    let dst_y = entry.y as i64 + y as i64;
+                    if dst_y < 0 || dst_y >= height as i64 {
                         continue;
                     }
                     for x in 0..lw {
-                        let dst_x = entry.x + x as i32;
-                        if dst_x < 0 || dst_x >= width as i32 {
+                        let dst_x = entry.x as i64 + x as i64;
+                        if dst_x < 0 || dst_x >= width as i64 {
                             continue;
                         }
                         let si = ((y * lw + x) * 4) as usize;
                         let di = ((dst_y as u32 * width + dst_x as u32) * 4) as usize;
-                        layer.pixels[di..di + 4]
-                            .copy_from_slice(&premul[si..si + 4]);
+                        layer.pixels[di..di + 4].copy_from_slice(&premul[si..si + 4]);
                     }
                 }
                 layers.push(layer);
@@ -227,18 +180,24 @@ impl Document {
 
         anyhow::ensure!(!layers.is_empty(), "no layers found in ORA file");
 
+        let active_layer = layers
+            .iter()
+            .rposition(|layer| layer.visible)
+            .unwrap_or(layers.len() - 1);
+
         Ok(Self {
             width,
             height,
             layers,
-            active_layer: 0,
+            active_layer,
             path: Some(path.to_path_buf()),
         })
     }
 
     pub fn add_layer(&mut self) {
         let n = self.layers.len() + 1;
-        self.layers.push(Layer::new(self.width, self.height, format!("Layer {n}")));
+        self.layers
+            .push(Layer::new(self.width, self.height, format!("Layer {n}")));
         self.active_layer = self.layers.len() - 1;
     }
 
@@ -375,6 +334,185 @@ impl Document {
     }
 }
 
+fn raster_format_from_path(path: &Path) -> Result<ImageFormat> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => Ok(ImageFormat::Png),
+        Some("jpg" | "jpeg" | "jpe") => Ok(ImageFormat::Jpeg),
+        Some("webp") => Ok(ImageFormat::WebP),
+        Some("bmp") => Ok(ImageFormat::Bmp),
+        Some("gif") => Ok(ImageFormat::Gif),
+        other => bail!(
+            "unsupported raster export extension {:?}; expected png, jpeg, webp, bmp, or gif",
+            other
+        ),
+    }
+}
+
+fn format_label(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "PNG",
+        ImageFormat::Jpeg => "JPEG",
+        ImageFormat::WebP => "WebP",
+        ImageFormat::Bmp => "BMP",
+        ImageFormat::Gif => "GIF",
+        _ => "image",
+    }
+}
+
+fn sibling_temp_path(path: &Path) -> Result<PathBuf> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let filename = path
+        .file_name()
+        .context("save path has no file name")?
+        .to_string_lossy();
+    let n = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    Ok(dir.join(format!(".{filename}.wooly-tmp-{}-{n}", std::process::id())))
+}
+
+fn atomic_rename_replace(tmp: &Path, dest: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        if dest.exists() {
+            let backup = sibling_temp_path(dest)?;
+            fs::rename(dest, &backup).with_context(|| {
+                format!("move existing {} aside before replace", dest.display())
+            })?;
+            match fs::rename(tmp, dest) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = fs::rename(&backup, dest);
+                    Err(err).with_context(|| format!("replace {}", dest.display()))
+                }
+            }
+        } else {
+            fs::rename(tmp, dest).with_context(|| format!("rename onto {}", dest.display()))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, dest).with_context(|| format!("rename onto {}", dest.display()))
+    }
+}
+
+fn atomic_write_with<F>(path: &Path, write_tmp: F) -> Result<()>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    let tmp = sibling_temp_path(path)?;
+    let result = (|| {
+        write_tmp(&tmp)?;
+        if let Ok(file) = File::open(&tmp) {
+            file.sync_all()
+                .with_context(|| format!("sync {}", tmp.display()))?;
+        }
+        atomic_rename_replace(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_ora_archive(doc: &Document, path: &Path) -> Result<()> {
+    use zip::write::{SimpleFileOptions, ZipWriter};
+    use zip::CompressionMethod;
+
+    let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
+    let mut zip = ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip.start_file("mimetype", stored)?;
+    zip.write_all(b"image/openraster")?;
+
+    for (i, layer) in doc.layers.iter().enumerate() {
+        let straight = premul_to_straight_rgba(&layer.pixels);
+        let img: RgbaImage = ImageBuffer::from_raw(layer.width, layer.height, straight)
+            .context("layer buffer mismatch")?;
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Png)?;
+        zip.start_file(format!("data/layer{i}.png"), deflated)?;
+        zip.write_all(&buf.into_inner())?;
+    }
+
+    let mut xml = format!(
+        "<?xml version='1.0' encoding='UTF-8'?>\n\
+         <image version=\"0.0.3\" w=\"{}\" h=\"{}\">\n  <stack>\n",
+        doc.width, doc.height
+    );
+    for i in (0..doc.layers.len()).rev() {
+        let l = &doc.layers[i];
+        let vis = if l.visible { "visible" } else { "hidden" };
+        xml.push_str(&format!(
+            "    <layer name=\"{}\" src=\"data/layer{}.png\" \
+             opacity=\"{}\" visibility=\"{}\" composite-op=\"{}\"/>\n",
+            xml_escape(&l.name),
+            i,
+            l.opacity,
+            vis,
+            l.blend.ora_composite_op(),
+        ));
+    }
+    xml.push_str("  </stack>\n</image>\n");
+    zip.start_file("stack.xml", deflated)?;
+    zip.write_all(xml.as_bytes())?;
+
+    let comp = doc.composite();
+    let straight = premul_to_straight_rgba(&comp);
+    let merged: RgbaImage =
+        ImageBuffer::from_raw(doc.width, doc.height, straight).context("merged buffer mismatch")?;
+    let mut buf = Cursor::new(Vec::new());
+    merged.write_to(&mut buf, ImageFormat::Png)?;
+    zip.start_file("mergedimage.png", deflated)?;
+    zip.write_all(&buf.into_inner())?;
+
+    let thumb = make_thumbnail(&merged, 256);
+    let mut buf = Cursor::new(Vec::new());
+    thumb.write_to(&mut buf, ImageFormat::Png)?;
+    zip.start_file("Thumbnails/thumbnail.png", deflated)?;
+    zip.write_all(&buf.into_inner())?;
+
+    let mut file = zip.finish().context("finish ORA zip")?;
+    file.flush().context("flush ORA zip")?;
+    file.sync_all().context("sync ORA zip")?;
+    Ok(())
+}
+
+fn validate_ora_dimensions(width: u32, height: u32) -> Result<()> {
+    if width == 0 || height == 0 {
+        bail!("ORA image dimensions must be non-zero (got {width}x{height})");
+    }
+    if width > MAX_ORA_DIMENSION || height > MAX_ORA_DIMENSION {
+        bail!(
+            "ORA image dimensions {width}x{height} exceed maximum {MAX_ORA_DIMENSION}x{MAX_ORA_DIMENSION}"
+        );
+    }
+    let pixels = (width as u64).saturating_mul(height as u64);
+    let max_pixels = (MAX_ORA_DIMENSION as u64) * (MAX_ORA_DIMENSION as u64);
+    if pixels > max_pixels {
+        bail!("ORA image pixel count {pixels} exceeds maximum {max_pixels}");
+    }
+    Ok(())
+}
+
+fn clamp_opacity(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -411,9 +549,33 @@ struct OraLayerEntry {
     y: i32,
 }
 
+fn find_tag_end(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn tag_is_self_closing(tag: &str) -> bool {
+    tag.trim_end().ends_with("/>")
+}
+
 fn parse_image_dims(xml: &str) -> Result<(u32, u32)> {
     let start = xml.find("<image").context("missing <image> tag")?;
-    let end = start + xml[start..].find('>').context("unterminated <image> tag")? + 1;
+    let end = find_tag_end(xml, start).context("unterminated <image> tag")? + 1;
     let tag = &xml[start..end];
     let w: u32 = extract_attr(tag, "w")
         .context("missing image width")?
@@ -449,43 +611,128 @@ fn extract_attr(tag_region: &str, attr: &str) -> Option<String> {
     None
 }
 
-fn parse_layer_entries(xml: &str) -> Vec<OraLayerEntry> {
-    let mut entries = Vec::new();
-    let mut pos = 0;
-    while let Some(idx) = xml[pos..].find("<layer") {
-        let start = pos + idx;
-        let after_name = start + 6;
-        if after_name >= xml.len()
-            || !xml.as_bytes()[after_name].is_ascii_whitespace()
-        {
-            pos = after_name;
-            continue;
-        }
-        let Some(close) = xml[start..].find('>') else {
-            break;
-        };
-        let tag = &xml[start..start + close + 1];
+#[derive(Clone, Copy)]
+struct OraGroupCtx {
+    x: i32,
+    y: i32,
+    opacity: f32,
+    visible: bool,
+}
 
-        let src = extract_attr(tag, "src").unwrap_or_default();
-        let name = extract_attr(tag, "name").unwrap_or_else(|| "Layer".into());
-        let opacity: f32 = extract_attr(tag, "opacity")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1.0);
-        let visible = extract_attr(tag, "visibility")
-            .map(|s| s != "hidden")
-            .unwrap_or(true);
-        let blend = extract_attr(tag, "composite-op")
-            .map(|s| BlendMode::from_ora(&s))
-            .unwrap_or(BlendMode::Normal);
+impl OraGroupCtx {
+    fn identity() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            opacity: 1.0,
+            visible: true,
+        }
+    }
+
+    fn push_stack(self, tag: &str) -> Self {
         let x: i32 = extract_attr(tag, "x")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let y: i32 = extract_attr(tag, "y")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
+        let opacity = extract_attr(tag, "opacity")
+            .and_then(|s| s.parse().ok())
+            .map(clamp_opacity)
+            .unwrap_or(1.0);
+        let visible = extract_attr(tag, "visibility")
+            .map(|s| s != "hidden")
+            .unwrap_or(true);
+        Self {
+            x: self.x.saturating_add(x),
+            y: self.y.saturating_add(y),
+            opacity: clamp_opacity(self.opacity * opacity),
+            visible: self.visible && visible,
+        }
+    }
+}
 
-        entries.push(OraLayerEntry { name, src, opacity, visible, blend, x, y });
-        pos = start + close + 1;
+fn tag_name_boundary(xml: &str, start: usize, name_len: usize) -> bool {
+    let after = start + 1 + name_len;
+    after >= xml.len() || {
+        let b = xml.as_bytes()[after];
+        b.is_ascii_whitespace() || b == b'>' || b == b'/'
+    }
+}
+
+fn parse_layer_tag(tag: &str, group: OraGroupCtx) -> OraLayerEntry {
+    let src = extract_attr(tag, "src").unwrap_or_default();
+    let name = extract_attr(tag, "name").unwrap_or_else(|| "Layer".into());
+    let opacity = extract_attr(tag, "opacity")
+        .and_then(|s| s.parse().ok())
+        .map(clamp_opacity)
+        .unwrap_or(1.0);
+    let visible = extract_attr(tag, "visibility")
+        .map(|s| s != "hidden")
+        .unwrap_or(true);
+    let blend = extract_attr(tag, "composite-op")
+        .map(|s| BlendMode::from_ora(&s))
+        .unwrap_or(BlendMode::Normal);
+    let x: i32 = extract_attr(tag, "x")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let y: i32 = extract_attr(tag, "y")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    OraLayerEntry {
+        name,
+        src,
+        opacity: clamp_opacity(opacity * group.opacity),
+        visible: visible && group.visible,
+        blend,
+        x: group.x.saturating_add(x),
+        y: group.y.saturating_add(y),
+    }
+}
+
+fn parse_layer_entries(xml: &str) -> Vec<OraLayerEntry> {
+    let mut entries = Vec::new();
+    let mut groups = vec![OraGroupCtx::identity()];
+    let mut pos = 0;
+    let bytes = xml.as_bytes();
+
+    while pos < xml.len() {
+        let Some(rel) = xml[pos..].find('<') else {
+            break;
+        };
+        let start = pos + rel;
+        if xml[start..].starts_with("</stack") {
+            if groups.len() > 1 {
+                groups.pop();
+            }
+            pos = find_tag_end(xml, start).map(|e| e + 1).unwrap_or(xml.len());
+            continue;
+        }
+        if xml[start..].starts_with("<stack") && tag_name_boundary(xml, start, 5) {
+            let Some(end) = find_tag_end(xml, start) else {
+                break;
+            };
+            let tag = &xml[start..=end];
+            let parent = *groups.last().unwrap_or(&OraGroupCtx::identity());
+            let next = parent.push_stack(tag);
+            if !tag_is_self_closing(tag) {
+                groups.push(next);
+            }
+            pos = end + 1;
+            continue;
+        }
+        if xml[start..].starts_with("<layer") && tag_name_boundary(xml, start, 5) {
+            let Some(end) = find_tag_end(xml, start) else {
+                break;
+            };
+            let tag = &xml[start..=end];
+            let group = *groups.last().unwrap_or(&OraGroupCtx::identity());
+            entries.push(parse_layer_tag(tag, group));
+            pos = end + 1;
+            continue;
+        }
+        pos = start + 1;
+        let _ = bytes;
     }
     entries
 }
@@ -498,7 +745,9 @@ mod tests {
     fn merge_down_respects_hidden_layer() {
         let mut doc = Document::new(2, 2);
         doc.add_layer();
-        doc.layers[1].pixels.copy_from_slice(&[0, 0, 0, 255].repeat(4));
+        doc.layers[1]
+            .pixels
+            .copy_from_slice(&[0, 0, 0, 255].repeat(4));
         doc.layers[1].visible = false;
         assert!(doc.merge_down(1));
         assert_eq!(doc.layers.len(), 1);
@@ -557,7 +806,10 @@ mod tests {
         doc.move_layer(5, 0);
         doc.move_layer(0, 5);
         assert_eq!(
-            doc.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>(),
+            doc.layers
+                .iter()
+                .map(|l| l.name.clone())
+                .collect::<Vec<_>>(),
             ids
         );
 
@@ -584,7 +836,9 @@ mod tests {
         assert!(!doc.merge_down(1));
 
         doc.add_layer();
-        doc.layers[1].pixels.copy_from_slice(&[255, 0, 0, 255].repeat(4));
+        doc.layers[1]
+            .pixels
+            .copy_from_slice(&[255, 0, 0, 255].repeat(4));
         doc.active_layer = 1;
         assert!(doc.merge_down(1));
         assert_eq!(doc.layers.len(), 1);
@@ -692,6 +946,15 @@ mod tests {
         assert_eq!(loaded.layers[1].pixels, doc.layers[1].pixels);
         assert_eq!(loaded.layers[2].blend, BlendMode::Add);
         assert_eq!(loaded.layers[2].pixels, doc.layers[2].pixels);
+        // Topmost visible layer is index 2 ("Additive"); index 1 is hidden.
+        assert_eq!(loaded.active_layer, 2);
+
+        let leftovers: Vec<_> = std::fs::read_dir(&temp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".wooly-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic save left temp files");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -766,7 +1029,9 @@ mod tests {
         doc.save_raster_image(&jpg_path).unwrap();
         let loaded_jpg = Document::load_raster_image(&jpg_path).unwrap();
         let white_px = loaded_jpg.layers[0].pixel_premul(15, 15);
-        assert!(white_px[0] >= 250 && white_px[1] >= 250 && white_px[2] >= 250 && white_px[3] == 255);
+        assert!(
+            white_px[0] >= 250 && white_px[1] >= 250 && white_px[2] >= 250 && white_px[3] == 255
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -790,7 +1055,10 @@ mod tests {
 
     #[test]
     fn t17_parse_image_dims_cases() {
-        assert_eq!(parse_image_dims(r#"<image w='100' h='200' />"#).unwrap(), (100, 200));
+        assert_eq!(
+            parse_image_dims(r#"<image w='100' h='200' />"#).unwrap(),
+            (100, 200)
+        );
         assert!(parse_image_dims(r#"<other>content</other>"#).is_err());
         assert!(parse_image_dims(r#"<image h='200' />"#).is_err());
         assert!(parse_image_dims(r#"<image w='abc' h='200' />"#).is_err());
@@ -808,5 +1076,188 @@ mod tests {
         assert_eq!((entries[0].x, entries[0].y), (0, 0));
         assert!(!entries[1].visible);
         assert_eq!(entries[1].blend, BlendMode::Add);
+    }
+
+    fn write_minimal_ora(path: &Path, xml: &str, png_bytes: &[u8]) {
+        use zip::write::{SimpleFileOptions, ZipWriter};
+        use zip::CompressionMethod;
+
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("stack.xml", opts).unwrap();
+        zip.write_all(xml.as_bytes()).unwrap();
+        zip.start_file("data/l.png", opts).unwrap();
+        zip.write_all(png_bytes).unwrap();
+        zip.finish().unwrap();
+    }
+
+    fn solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img: RgbaImage = ImageBuffer::from_raw(w, h, rgba.repeat((w * h) as usize)).unwrap();
+        let mut png_buf = Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
+        png_buf.into_inner()
+    }
+
+    #[test]
+    fn t18_atomic_save_does_not_truncate_destination_on_failure() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t18_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let dest = temp_dir.join("keep.ora");
+        std::fs::create_dir(&dest).unwrap();
+        let doc = Document::new(2, 2);
+        assert!(doc.save_ora(&dest).is_err());
+        assert!(
+            dest.is_dir(),
+            "failed save must leave the original destination intact"
+        );
+
+        let png_dest = temp_dir.join("keep.png");
+        std::fs::write(&png_dest, b"ORIGINAL_PNG_BYTES").unwrap();
+        let nested = png_dest.join("not-a-file");
+        // Saving onto an existing regular file succeeds and replaces contents.
+        doc.save_raster_image(&png_dest).unwrap();
+        let saved = std::fs::read(&png_dest).unwrap();
+        assert_ne!(saved, b"ORIGINAL_PNG_BYTES");
+        assert!(saved.starts_with(&[0x89, b'P', b'N', b'G']));
+        let _ = nested;
+
+        let leftovers: Vec<_> = std::fs::read_dir(&temp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".wooly-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t18_ora_rejects_invalid_dimensions() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t18_dims_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let png = solid_png(1, 1, [255, 0, 0, 255]);
+
+        for (name, w, h) in [
+            ("zero_w.ora", 0, 8),
+            ("zero_h.ora", 8, 0),
+            ("too_wide.ora", 16385, 1),
+            ("too_tall.ora", 1, 16385),
+        ] {
+            let path = temp_dir.join(name);
+            let xml = format!(
+                r#"<image w="{w}" h="{h}"><stack><layer name="L" src="data/l.png"/></stack></image>"#
+            );
+            write_minimal_ora(&path, &xml, &png);
+            let err = match Document::load_ora(&path) {
+                Ok(_) => panic!("expected dimension error for {name}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("non-zero") || err.contains("exceed"),
+                "unexpected error for {name}: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t18_ora_clamps_opacity_and_activates_top_visible() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t18_opacity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("opacity.ora");
+        let png = solid_png(2, 2, [0, 255, 0, 255]);
+        let xml = r#"<image w="2" h="2"><stack>
+            <layer name="TopHidden" src="data/l.png" opacity="4.2" visibility="hidden"/>
+            <layer name="Mid" src="data/l.png" opacity="-3" visibility="visible"/>
+            <layer name="Bottom" src="data/l.png" opacity="nan" visibility="visible"/>
+        </stack></image>"#;
+        write_minimal_ora(&path, xml, &png);
+        let loaded = Document::load_ora(&path).unwrap();
+        assert_eq!(loaded.layers.len(), 3);
+        assert_eq!(loaded.layers[2].opacity, 1.0);
+        assert!(!loaded.layers[2].visible);
+        assert_eq!(loaded.layers[1].opacity, 0.0);
+        assert_eq!(loaded.layers[0].opacity, 1.0);
+        assert_eq!(loaded.active_layer, 1);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t18_ora_nested_stack_propagates_offset_visibility_opacity() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t18_nested_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("nested.ora");
+        let png = solid_png(1, 1, [255, 0, 0, 255]);
+        let xml = r#"<image w="4" h="4"><stack>
+            <stack name="Group" x="2" y="1" opacity="0.5" visibility="visible">
+                <layer name="Child" src="data/l.png" x="1" y="1" opacity="0.5" visibility="visible"/>
+            </stack>
+            <stack name="HiddenGroup" visibility="hidden">
+                <layer name="HiddenChild" src="data/l.png" x="0" y="0"/>
+            </stack>
+        </stack></image>"#;
+        write_minimal_ora(&path, xml, &png);
+        let loaded = Document::load_ora(&path).unwrap();
+        assert_eq!(loaded.layers.len(), 2);
+        // XML order is top-first; after reverse, HiddenChild is bottom (index 0).
+        assert_eq!(loaded.layers[0].name, "HiddenChild");
+        assert!(!loaded.layers[0].visible);
+        assert_eq!(loaded.layers[1].name, "Child");
+        assert!((loaded.layers[1].opacity - 0.25).abs() < 1e-6);
+        assert!(loaded.layers[1].visible);
+        // Group (2,1) + child (1,1) => pixel at (3,2)
+        assert_eq!(loaded.layers[1].pixel_premul(3, 2), [255, 0, 0, 255]);
+        assert_eq!(loaded.layers[1].pixel_premul(0, 0), [0, 0, 0, 0]);
+        assert_eq!(loaded.active_layer, 1);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn t18_xml_tag_scan_allows_gt_inside_quotes() {
+        let xml = r#"<image w="8" h="6" note="a>b"><stack><layer name="A>B" src="data/l.png" opacity="0.5"/></stack></image>"#;
+        assert_eq!(parse_image_dims(xml).unwrap(), (8, 6));
+        let entries = parse_layer_entries(xml);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "A>B");
+        assert!((entries[0].opacity - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn t18_raster_webp_bmp_gif_roundtrip() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t18_raster_fmt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut doc = Document::new(8, 8);
+        doc.layers[0].pixels.fill(0);
+        let i = doc.layers[0].idx(1, 1);
+        doc.layers[0].pixels[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+
+        for name in ["out.webp", "out.bmp", "out.gif"] {
+            let path = temp_dir.join(name);
+            doc.save_raster_image(&path).unwrap();
+            let loaded = Document::load_raster_image(&path).unwrap();
+            assert_eq!(loaded.layers[0].pixel_premul(1, 1)[3], 255, "{name}");
+            assert!(loaded.layers[0].pixel_premul(1, 1)[2] >= 250, "{name}");
+        }
+
+        let bad = temp_dir.join("out.tiff");
+        assert!(doc.save_raster_image(&bad).is_err());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

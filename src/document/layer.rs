@@ -61,7 +61,10 @@ pub struct Layer {
 
 impl Layer {
     pub fn new(width: u32, height: u32, name: impl Into<String>) -> Self {
-        let len = (width * height * 4) as usize;
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .expect("layer dimensions overflow pixel buffer size");
         Self {
             width,
             height,
@@ -143,5 +146,17 @@ mod tests {
         layer.pixels[16..20].copy_from_slice(&[10, 20, 30, 40]);
         assert_eq!(layer.pixel_premul(0, 0), [0, 0, 0, 0]);
         assert_eq!(layer.pixel_premul(1, 1), [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn t01_layer_new_uses_checked_byte_length() {
+        let layer = Layer::new(5, 7, "checked");
+        assert_eq!(layer.pixels.len(), 5 * 7 * 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "layer dimensions overflow pixel buffer size")]
+    fn t01_layer_new_panics_on_usize_overflow() {
+        let _ = Layer::new(u32::MAX, u32::MAX, "overflow");
     }
 }
