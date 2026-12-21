@@ -172,32 +172,25 @@ impl WoolyApp {
                         .inner_margin(egui::Margin::same(8)),
                 )
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("color_sidebar_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            match self.color_panel.show_color_panel(
-                                ui,
-                                &mut self.state,
-                                &mut self.atlas,
-                                &theme,
-                            ) {
-                                ColorPanelAction::None => {}
-                                ColorPanelAction::OpenNewPaletteDialog => {
-                                    self.modal = Some(ModalDialog::NewPalette {
-                                        name: String::new(),
-                                        error: None,
-                                        focus_requested: false,
-                                    });
-                                }
-                                ColorPanelAction::OpenManagePalettesDialog => {
-                                    self.open_manage_palettes();
-                                }
-                                ColorPanelAction::PersistSettings => {
-                                    settings::persist(&self.state)
-                                }
-                            }
-                        });
+                    match self.color_panel.show_color_panel(
+                        ui,
+                        &mut self.state,
+                        &mut self.atlas,
+                        &theme,
+                    ) {
+                        ColorPanelAction::None => {}
+                        ColorPanelAction::OpenNewPaletteDialog => {
+                            self.modal = Some(ModalDialog::NewPalette {
+                                name: String::new(),
+                                error: None,
+                                focus_requested: false,
+                            });
+                        }
+                        ColorPanelAction::OpenManagePalettesDialog => {
+                            self.open_manage_palettes();
+                        }
+                        ColorPanelAction::PersistSettings => settings::persist(&self.state),
+                    }
                 });
         }
 
@@ -1694,10 +1687,14 @@ mod visual_tests {
         harness.output().platform_output.cursor_icon
     }
 
-    fn panel_width(harness: &Harness<'static, WoolyApp>, salt: &str) -> f32 {
+    fn panel_outer_rect(harness: &Harness<'static, WoolyApp>, salt: &str) -> egui::Rect {
         egui::PanelState::load(&harness.ctx, harness.ui_id().with(salt))
-            .map(|s| s.outer_rect.width())
-            .unwrap_or(0.0)
+            .map(|s| s.outer_rect)
+            .unwrap_or(egui::Rect::NOTHING)
+    }
+
+    fn panel_width(harness: &Harness<'static, WoolyApp>, salt: &str) -> f32 {
+        panel_outer_rect(harness, salt).width()
     }
 
     fn save_png(image: &image::RgbaImage, name: &str) {
@@ -2227,5 +2224,154 @@ mod visual_tests {
             harness.state().modal.is_none(),
             "NewPalette Cancel must work without the name field stealing focus every frame"
         );
+    }
+
+    fn assert_rect_close(a: egui::Rect, b: egui::Rect, label: &str) {
+        assert!(
+            (a.min.x - b.min.x).abs() < 0.5
+                && (a.min.y - b.min.y).abs() < 0.5
+                && (a.max.x - b.max.x).abs() < 0.5
+                && (a.max.y - b.max.y).abs() < 0.5,
+            "{label} shifted: {a:?} -> {b:?}"
+        );
+    }
+
+    #[test]
+    fn qa_palette_switch_does_not_shift_color_picker() {
+        for size in [egui::vec2(1280.0, 800.0), egui::vec2(900.0, 600.0)] {
+            let mut state = AppState::new();
+            paint_sample(&mut state);
+            let big_colors: Vec<[u8; 4]> = (0..120u8)
+                .map(|i| [i.wrapping_mul(2), i.wrapping_mul(5), i.wrapping_mul(9), 255])
+                .collect();
+            let big_idx = state.palette_book.entries.len();
+            state
+                .palette_book
+                .entries
+                .push(crate::palette::NamedPalette::new("Stress 120", big_colors));
+            let default_idx = state
+                .palette_book
+                .entries
+                .iter()
+                .position(|p| p.colors.len() == 14)
+                .expect("built-in Default 14-color palette");
+            let endesga_idx = state
+                .palette_book
+                .entries
+                .iter()
+                .position(|p| p.name.to_ascii_lowercase().contains("endesga"))
+                .expect("built-in Endesga 32 palette");
+            state.palette_book.active = default_idx;
+
+            let mut harness = harness_for_size(WoolyApp::new_for_test(state), size);
+            harness.run_steps(3);
+
+            let base_sv = harness.state().color_panel.last_sv_rect();
+            let base_hex = harness.state().color_panel.last_hex_rect();
+            let base_header = harness.state().color_panel.last_palette_header_rect();
+            let base_used = harness.state().color_panel.last_used_rect();
+            let base_sidebar = panel_outer_rect(&harness, "sidebar");
+
+            assert!(base_sv.is_positive(), "sv rect missing at {size:?}");
+            assert!(base_hex.is_positive(), "hex rect missing at {size:?}");
+            assert!(
+                base_header.is_positive(),
+                "palette header rect missing at {size:?}"
+            );
+            assert!(base_used.is_positive(), "last used rect missing at {size:?}");
+            assert!(
+                base_sv.top() < base_sv.bottom()
+                    && base_sv.bottom() < base_hex.top()
+                    && base_hex.top() < base_header.top()
+                    && base_header.top() < base_used.top(),
+                "unexpected vertical order at {size:?}: sv={base_sv:?} hex={base_hex:?} header={base_header:?} used={base_used:?}"
+            );
+            assert!(
+                base_used.bottom() <= base_sidebar.bottom(),
+                "LAST USED clipped past sidebar bottom at {size:?}: used={base_used:?} sidebar={base_sidebar:?}"
+            );
+
+            for (name, idx) in [
+                ("Endesga 32", endesga_idx),
+                ("Stress 120", big_idx),
+                ("Default 14", default_idx),
+            ] {
+                harness.state_mut().state.palette_book.active = idx;
+                harness.run_steps(3);
+                assert_rect_close(
+                    base_sv,
+                    harness.state().color_panel.last_sv_rect(),
+                    &format!("sv on {name} @ {size:?}"),
+                );
+                assert_rect_close(
+                    base_hex,
+                    harness.state().color_panel.last_hex_rect(),
+                    &format!("hex on {name} @ {size:?}"),
+                );
+                assert_rect_close(
+                    base_header,
+                    harness.state().color_panel.last_palette_header_rect(),
+                    &format!("palette header on {name} @ {size:?}"),
+                );
+                assert_rect_close(
+                    base_used,
+                    harness.state().color_panel.last_used_rect(),
+                    &format!("last used on {name} @ {size:?}"),
+                );
+                let sidebar = panel_outer_rect(&harness, "sidebar");
+                assert!(
+                    (sidebar.width() - base_sidebar.width()).abs() < 0.5,
+                    "sidebar width drifted on {name} @ {size:?}: {} -> {}",
+                    base_sidebar.width(),
+                    sidebar.width()
+                );
+                assert!(
+                    harness.state().color_panel.last_used_rect().bottom() <= sidebar.bottom(),
+                    "LAST USED clipped on {name} @ {size:?}"
+                );
+            }
+
+            // Toggling recent_colors empty <-> populated must not shift the top controls or palette header.
+            let saved_recents = std::mem::take(&mut harness.state_mut().state.recent_colors);
+            harness.run_steps(3);
+            assert_rect_close(
+                base_sv,
+                harness.state().color_panel.last_sv_rect(),
+                &format!("sv with empty recents @ {size:?}"),
+            );
+            assert_rect_close(
+                base_hex,
+                harness.state().color_panel.last_hex_rect(),
+                &format!("hex with empty recents @ {size:?}"),
+            );
+            assert_rect_close(
+                base_header,
+                harness.state().color_panel.last_palette_header_rect(),
+                &format!("palette header with empty recents @ {size:?}"),
+            );
+
+            harness.state_mut().state.recent_colors = saved_recents;
+            harness.run_steps(3);
+            assert_rect_close(
+                base_sv,
+                harness.state().color_panel.last_sv_rect(),
+                &format!("sv with restored recents @ {size:?}"),
+            );
+            assert_rect_close(
+                base_hex,
+                harness.state().color_panel.last_hex_rect(),
+                &format!("hex with restored recents @ {size:?}"),
+            );
+            assert_rect_close(
+                base_header,
+                harness.state().color_panel.last_palette_header_rect(),
+                &format!("palette header with restored recents @ {size:?}"),
+            );
+            assert_rect_close(
+                base_used,
+                harness.state().color_panel.last_used_rect(),
+                &format!("last used restored @ {size:?}"),
+            );
+        }
     }
 }

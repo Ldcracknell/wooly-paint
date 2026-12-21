@@ -15,7 +15,7 @@ const PALETTE_SWATCH: f32 = 18.0;
 const PALETTE_GAP: f32 = 4.0;
 const SLIDER_H: f32 = 20.0;
 const SLIDER_RADIUS: u8 = 4;
-const SV_HEIGHT: f32 = 148.0;
+const SV_HEIGHT: f32 = 144.0;
 const SV_TEX: usize = 128;
 const BAR_TEX_W: usize = 128;
 const BAR_TEX_H: usize = 8;
@@ -53,6 +53,14 @@ pub struct ColorPanelState {
     sv_texture: Option<egui::TextureHandle>,
     sv_hue: f64,
     bar_textures: [Option<egui::TextureHandle>; 4],
+    #[cfg(test)]
+    last_sv_rect: egui::Rect,
+    #[cfg(test)]
+    last_hex_rect: egui::Rect,
+    #[cfg(test)]
+    last_palette_header_rect: egui::Rect,
+    #[cfg(test)]
+    last_used_rect: egui::Rect,
 }
 
 impl Default for ColorPanelState {
@@ -76,7 +84,35 @@ impl ColorPanelState {
             sv_texture: None,
             sv_hue: f64::NAN,
             bar_textures: [None, None, None, None],
+            #[cfg(test)]
+            last_sv_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_hex_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_palette_header_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            last_used_rect: egui::Rect::NOTHING,
         }
+    }
+
+    #[cfg(test)]
+    pub fn last_sv_rect(&self) -> egui::Rect {
+        self.last_sv_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_hex_rect(&self) -> egui::Rect {
+        self.last_hex_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_palette_header_rect(&self) -> egui::Rect {
+        self.last_palette_header_rect
+    }
+
+    #[cfg(test)]
+    pub fn last_used_rect(&self) -> egui::Rect {
+        self.last_used_rect
     }
 
     #[cfg(test)]
@@ -220,17 +256,17 @@ impl ColorPanelState {
         let content_w = ui.available_width().floor().max(120.0);
         ui.set_max_width(content_w);
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-        ui.add_space(2.0);
 
-        action = merge_action(
-            action,
-            self.fg_bg_and_palette_row(ui, state, atlas, theme, content_w),
-        );
+        // 1. 2D SV Square at the very top (panel's 8px margin + 2px = 10px > 6.75px crosshair radius).
         ui.add_space(2.0);
-        let (pal_action, swatch_size) = self.palette_swatch_grid(ui, state, theme, content_w);
-        action = merge_action(action, pal_action);
-        ui.add_space(4.0);
+        self.sv_square(ui, state, theme, content_w);
 
+        // 2. FG/BG swatches + Swap + Hex compact row.
+        ui.add_space(2.0);
+        self.fg_bg_and_hex_row(ui, state, atlas, theme, content_w);
+
+        // 3. Full-width HSV | RGB segmented pill.
+        ui.add_space(2.0);
         let mut mode_idx = match self.mode {
             ColorMode::Hsv => 0,
             ColorMode::Rgb => 1,
@@ -242,29 +278,77 @@ impl ColorPanelState {
             ColorMode::Rgb
         };
 
+        // 4. Channel sliders (H/S/V/A or R/G/B/A).
         ui.add_space(2.0);
         self.channel_sliders(ui, state, theme, content_w);
-        ui.add_space(2.0);
-        self.hex_row(ui, state, theme, content_w);
-        ui.add_space(8.0);
-        self.sv_square(ui, state, theme, content_w);
+
+        // 5. 1px horizontal hairline divider.
+        ui.add_space(4.0);
+        let (sep_rect, _) =
+            ui.allocate_exact_size(Vec2::new(content_w, 1.0), Sense::hover());
+        ui.painter().hline(
+            sep_rect.x_range(),
+            sep_rect.center().y,
+            Stroke::new(1.0, theme.border_subtle),
+        );
+        ui.add_space(4.0);
+
+        // 6. Palette header row (dropdown + manage button).
+        action = merge_action(
+            action,
+            self.palette_header_row(ui, state, atlas, theme, content_w),
+        );
+
+        // 7. Scrollable palette swatch grid filling all remaining vertical height.
+        let (cols, swatch) = palette_grid_metrics(content_w);
+        let recent_reserve = if state.recent_colors.is_empty() {
+            0.0
+        } else {
+            let recent_rows = state.recent_colors.len().div_ceil(cols);
+            let recent_grid_h = recent_rows as f32 * swatch
+                + recent_rows.saturating_sub(1) as f32 * PALETTE_GAP;
+            38.0 + recent_grid_h
+        };
+        let scroll_h = (ui.available_height() - recent_reserve).max(48.0);
+        egui::ScrollArea::vertical()
+            .id_salt("palette_swatch_scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let grid_w = ui.available_width().floor().max(120.0);
+                ui.set_max_width(grid_w);
+                let (pal_action, _) = self.palette_swatch_grid(ui, state, theme, grid_w);
+                action = merge_action(action, pal_action);
+            });
+
+        // 8. Pinned LAST USED footer (only shown when populated).
         if !state.recent_colors.is_empty() {
-            ui.add_space(6.0);
-            self.last_used_row(ui, state, theme, content_w, swatch_size);
+            let (sep_rect, _) =
+                ui.allocate_exact_size(Vec2::new(content_w, 1.0), Sense::hover());
+            ui.painter().hline(
+                sep_rect.x_range(),
+                sep_rect.center().y,
+                Stroke::new(1.0, theme.border_subtle),
+            );
+            self.last_used_row(ui, state, theme, content_w, swatch);
+        } else {
+            #[cfg(test)]
+            {
+                self.last_used_rect = egui::Rect::NOTHING;
+            }
         }
 
         action
     }
 
-    fn fg_bg_and_palette_row(
+    fn fg_bg_and_hex_row(
         &mut self,
         ui: &mut egui::Ui,
         state: &mut AppState,
         atlas: &mut IconAtlas,
         theme: &ThemeColors,
         content_w: f32,
-    ) -> ColorPanelAction {
-        let mut action = ColorPanelAction::None;
+    ) {
         ui.allocate_ui_with_layout(
             Vec2::new(content_w, FG_BG_BOX + 4.0),
             egui::Layout::left_to_right(egui::Align::Center),
@@ -345,6 +429,72 @@ impl ColorPanelState {
                     self.swap_fg_bg(state);
                 }
 
+                let (label_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
+                ui.painter().text(
+                    egui::pos2(label_rect.left(), label_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Hex",
+                    egui::FontId::proportional(11.0),
+                    theme.text_muted,
+                );
+                let edit_w = ui.available_width().floor().max(64.0);
+                let edit = ui.add_sized(
+                    Vec2::new(edit_w, 24.0),
+                    egui::TextEdit::singleline(&mut self.hex_buf)
+                        .font(egui::FontId::monospace(12.0))
+                        .background_color(theme.bg_elevated)
+                        .text_color(theme.text_primary),
+                );
+                #[cfg(test)]
+                {
+                    self.last_hex_rect = edit.rect;
+                }
+                ui.painter().rect_stroke(
+                    edit.rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, theme.border_subtle),
+                    StrokeKind::Inside,
+                );
+
+                if edit.has_focus() {
+                    self.hex_editing = true;
+                    if edit.changed() {
+                        let current_alpha = active_rgba(state)[3];
+                        if let Some(parsed) = parse_hex_color(&self.hex_buf, current_alpha) {
+                            self.apply_rgba_to_slot(state, state.picker_target, parsed);
+                        }
+                    }
+                }
+
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if edit.lost_focus() || (edit.has_focus() && enter) {
+                    let text = self.hex_buf.clone();
+                    if self.apply_hex_input(state, &text) {
+                        Self::push_recent_color(state, active_rgba(state));
+                    }
+                    self.hex_buf = format_hex(active_rgba(state));
+                    self.hex_editing = false;
+                }
+                edit.on_hover_text("Hex color (#RRGGBB or #RRGGBBAA)");
+            },
+        );
+    }
+
+    fn palette_header_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut AppState,
+        atlas: &mut IconAtlas,
+        theme: &ThemeColors,
+        content_w: f32,
+    ) -> ColorPanelAction {
+        let mut action = ColorPanelAction::None;
+        let row_resp = ui.allocate_ui_with_layout(
+            Vec2::new(content_w, 28.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = ROW_GAP;
                 state.palette_book.clamp_active();
                 let active_name = state.palette_book.active_palette().name.clone();
                 let combo_w = (ui.available_width() - 28.0 - ROW_GAP).max(48.0);
@@ -385,6 +535,11 @@ impl ColorPanelState {
                 }
             },
         );
+        #[cfg(test)]
+        {
+            self.last_palette_header_rect = row_resp.response.rect;
+        }
+        let _ = row_resp;
         action
     }
 
@@ -398,11 +553,7 @@ impl ColorPanelState {
         let mut action = ColorPanelAction::None;
         state.palette_book.clamp_active();
         let colors = state.palette_book.active_colors().to_vec();
-        let cols = ((content_w + PALETTE_GAP) / (PALETTE_SWATCH + PALETTE_GAP))
-            .floor()
-            .max(1.0) as usize;
-        let total_gaps = PALETTE_GAP * cols.saturating_sub(1) as f32;
-        let swatch = ((content_w - total_gaps) / cols as f32).max(14.0);
+        let (cols, swatch) = palette_grid_metrics(content_w);
         let total_items = colors.len() + 1;
         let rows = total_items.div_ceil(cols);
 
@@ -684,65 +835,6 @@ impl ColorPanelState {
         edited
     }
 
-    fn hex_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        state: &mut AppState,
-        theme: &ThemeColors,
-        content_w: f32,
-    ) {
-        let edit_w = (content_w - LABEL_W - ROW_GAP).max(48.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(content_w, 24.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = ROW_GAP;
-                let (label_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(LABEL_W, 24.0), Sense::hover());
-                ui.painter().text(
-                    egui::pos2(label_rect.left(), label_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "Hex",
-                    egui::FontId::proportional(11.0),
-                    theme.text_muted,
-                );
-                let edit = ui.add_sized(
-                    Vec2::new(edit_w, 24.0),
-                    egui::TextEdit::singleline(&mut self.hex_buf)
-                        .font(egui::FontId::monospace(12.0))
-                        .background_color(theme.bg_elevated)
-                        .text_color(theme.text_primary),
-                );
-                ui.painter().rect_stroke(
-                    edit.rect,
-                    CornerRadius::same(6),
-                    Stroke::new(1.0, theme.border_subtle),
-                    StrokeKind::Inside,
-                );
-
-                if edit.has_focus() {
-                    self.hex_editing = true;
-                    if edit.changed() {
-                        let current_alpha = active_rgba(state)[3];
-                        if let Some(parsed) = parse_hex_color(&self.hex_buf, current_alpha) {
-                            self.apply_rgba_to_slot(state, state.picker_target, parsed);
-                        }
-                    }
-                }
-
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if edit.lost_focus() || (edit.has_focus() && enter) {
-                    let text = self.hex_buf.clone();
-                    if self.apply_hex_input(state, &text) {
-                        Self::push_recent_color(state, active_rgba(state));
-                    }
-                    self.hex_buf = format_hex(active_rgba(state));
-                    self.hex_editing = false;
-                }
-            },
-        );
-    }
-
     fn sv_square(
         &mut self,
         ui: &mut egui::Ui,
@@ -755,6 +847,10 @@ impl ColorPanelState {
 
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(content_w, SV_HEIGHT), Sense::click_and_drag());
+        #[cfg(test)]
+        {
+            self.last_sv_rect = rect;
+        }
         if let Some(tex) = self.sv_texture.as_ref() {
             egui::Image::from_texture(tex)
                 .fit_to_exact_size(rect.size())
@@ -877,14 +973,15 @@ impl ColorPanelState {
         content_w: f32,
         swatch: f32,
     ) {
+        #[cfg(test)]
+        let top_y = ui.next_widget_position().y;
         widgets::section_label(ui, theme, "LAST USED");
-        ui.add_space(4.0);
         let recents = state.recent_colors.clone();
         let cols = ((content_w + PALETTE_GAP) / (swatch + PALETTE_GAP))
             .floor()
             .max(1.0) as usize;
         let rows = recents.len().div_ceil(cols);
-        ui.vertical(|ui| {
+        let grid_resp = ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = PALETTE_GAP;
             for r in 0..rows {
                 let (row_rect, _) =
@@ -919,6 +1016,13 @@ impl ColorPanelState {
                 }
             }
         });
+        #[cfg(test)]
+        {
+            let r = grid_resp.response.rect;
+            self.last_used_rect =
+                egui::Rect::from_min_max(egui::pos2(r.left(), top_y), r.max);
+        }
+        let _ = grid_resp;
     }
 }
 
@@ -931,6 +1035,15 @@ enum SliderKind {
     Green,
     Blue,
     Alpha,
+}
+
+fn palette_grid_metrics(width: f32) -> (usize, f32) {
+    let cols = ((width + PALETTE_GAP) / (PALETTE_SWATCH + PALETTE_GAP))
+        .floor()
+        .max(1.0) as usize;
+    let total_gaps = PALETTE_GAP * cols.saturating_sub(1) as f32;
+    let swatch = ((width - total_gaps) / cols as f32).max(14.0);
+    (cols, swatch)
 }
 
 fn merge_action(current: ColorPanelAction, next: ColorPanelAction) -> ColorPanelAction {
