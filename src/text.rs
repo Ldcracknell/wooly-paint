@@ -494,11 +494,12 @@ pub fn stamp_text_onto_layer_checked(
             let dx1 = x + last;
             let di = layer.idx(dx0 as u32, dy as u32);
             let range = di..di + (dx1 - dx0 + 1) as usize * 4;
-            layer.pixels.edit(range, |_, dst| {
-                for (i, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let col = first + i as i32;
-                    let si = ((row * rw + col) * 4) as usize;
+            let base_si = ((row * rw + first) * 4) as usize;
+            layer.pixels.edit(range, |at, dst| {
+                let mut si = base_si + (at - di);
+                for px in dst.as_chunks_mut::<4>().0.iter_mut() {
                     let src = [data[si], data[si + 1], data[si + 2], data[si + 3]];
+                    si += 4;
                     if src[3] == 0 {
                         continue;
                     }
@@ -812,5 +813,75 @@ mod tests {
         assert!(dirty.0 >= 4 && dirty.0 + dirty.2 <= 12);
         assert_eq!(layer.pixel_premul(2, 10)[3], 0);
         assert!(layer.pixel_premul(5, 10)[3] > 0);
+    }
+
+    #[test]
+    fn stamp_text_across_tile_boundary_matches_per_pixel_reference() {
+        let style = TextStyle::default();
+        let text = "Tile boundary corruption";
+        let color = [255, 200, 0, 255];
+        let bg = [20, 40, 60, 128];
+        let (rw, rh, data) = rasterize_text_to_premul(text, &style, color).unwrap();
+        let (ink_x0, _, ink_x1, _) = ink_bbox(&data, rw, rh);
+        assert!(
+            ink_x1 - ink_x0 >= 64,
+            "test text must span a 64 px tile boundary"
+        );
+
+        for alpha_lock in [false, true] {
+            let mut layer = Layer::new(200, 64, "stamped");
+            layer.pixels.fill_color(bg);
+            let dirty = stamp_text_onto_layer_checked(
+                &mut layer,
+                10,
+                4,
+                text,
+                &style,
+                color,
+                None,
+                alpha_lock,
+            )
+            .unwrap();
+            assert!(dirty.0 < 64 && dirty.0 + dirty.2 > 64);
+            assert!(dirty.0 + dirty.2 > 128);
+
+            let mut reference = Layer::new(200, 64, "reference");
+            reference.pixels.fill_color(bg);
+            for row in 0..rh {
+                let dy = 4 + row;
+                if !(0..64).contains(&dy) {
+                    continue;
+                }
+                for col in 0..rw {
+                    let dx = 10 + col;
+                    if !(0..200).contains(&dx) {
+                        continue;
+                    }
+                    let si = ((row * rw + col) * 4) as usize;
+                    let src = [data[si], data[si + 1], data[si + 2], data[si + 3]];
+                    if src[3] == 0 {
+                        continue;
+                    }
+                    let di = reference.idx(dx as u32, dy as u32);
+                    reference.pixels.edit(di..di + 4, |_, px| {
+                        if alpha_lock {
+                            blend_alpha_lock(px, src);
+                        } else {
+                            blend_premul(px, src);
+                        }
+                    });
+                }
+            }
+
+            for y in 0..64 {
+                for x in 0..200 {
+                    assert_eq!(
+                        layer.pixel_premul(x, y),
+                        reference.pixel_premul(x, y),
+                        "pixel ({x}, {y}) differs (alpha_lock={alpha_lock})"
+                    );
+                }
+            }
+        }
     }
 }
