@@ -238,6 +238,32 @@ pub fn show_tab_strip(
     });
 }
 
+/// Enablement for Delete, Merge Down, Merge Visible, and Flatten Image.
+fn layer_menu_flags(state: &AppState) -> (bool, bool, bool, bool) {
+    let locked = state.active_layer_locked();
+    let layer_count = state.doc.layers.len();
+    let visible_count = state.doc.layers.iter().filter(|l| l.visible).count();
+    let active_idx = state.doc.active_layer;
+    let below_locked = active_idx > 0
+        && state
+            .doc
+            .layers
+            .get(active_idx - 1)
+            .is_some_and(|l| l.locked);
+    let visible_locked = state
+        .doc
+        .layers
+        .iter()
+        .any(|l| l.visible && l.locked);
+    let any_locked = state.doc.layers.iter().any(|l| l.locked);
+    (
+        layer_count > 1 && !locked,
+        active_idx > 0 && !locked && !below_locked,
+        visible_count >= 2 && !visible_locked,
+        layer_count > 1 && !any_locked,
+    )
+}
+
 fn show_app_menu(
     ui: &mut egui::Ui,
     state: &AppState,
@@ -358,8 +384,8 @@ fn show_app_menu(
         let locked = state.active_layer_locked();
         let active_layer = state.doc.active_layer_ref();
         let alpha_locked = active_layer.is_some_and(|l| l.alpha_lock);
-        let layer_count = state.doc.layers.len();
-        let visible_count = state.doc.layers.iter().filter(|l| l.visible).count();
+        let (can_delete, can_merge_down, can_merge_visible, can_flatten) =
+            layer_menu_flags(state);
 
         menu_item(ui, "New Layer", "", TopBarAction::LayerAdd, actions);
         menu_item(
@@ -369,7 +395,7 @@ fn show_app_menu(
             TopBarAction::LayerDuplicate,
             actions,
         );
-        ui.add_enabled_ui(layer_count > 1, |ui| {
+        ui.add_enabled_ui(can_delete, |ui| {
             menu_item(ui, "Delete Layer", "", TopBarAction::LayerDelete, actions);
         });
         ui.add_enabled_ui(!locked, |ui| {
@@ -395,10 +421,10 @@ fn show_app_menu(
             ui.close();
         }
         ui.separator();
-        ui.add_enabled_ui(state.doc.active_layer > 0, |ui| {
+        ui.add_enabled_ui(can_merge_down, |ui| {
             menu_item(ui, "Merge Down", "", TopBarAction::LayerMergeDown, actions);
         });
-        ui.add_enabled_ui(visible_count >= 2, |ui| {
+        ui.add_enabled_ui(can_merge_visible, |ui| {
             menu_item(
                 ui,
                 "Merge Visible",
@@ -407,7 +433,7 @@ fn show_app_menu(
                 actions,
             );
         });
-        ui.add_enabled_ui(layer_count > 1, |ui| {
+        ui.add_enabled_ui(can_flatten, |ui| {
             menu_item(ui, "Flatten Image", "", TopBarAction::LayerFlatten, actions);
         });
         ui.separator();
@@ -1172,22 +1198,27 @@ fn consume_vertical_wheel_steps(ui: &egui::Ui, id: egui::Id, active: bool) -> i3
 }
 
 fn compact_size(ui: &mut egui::Ui, value: &mut f64, min: f64, max: f64) {
+    let mut shown = value.clamp(min, max);
     let resp = ui.add_sized(
         egui::vec2(38.0, 20.0),
-        egui::DragValue::new(value)
+        egui::DragValue::new(&mut shown)
             .range(min..=max)
             .speed(1.0)
             .max_decimals(0),
     );
+    let mut changed = resp.changed();
     let steps = consume_vertical_wheel_steps(ui, resp.id, resp.hovered() && !resp.dragged());
     if steps != 0 {
-        let next = (*value + steps as f64).round().clamp(min, max);
-        if (next - *value).abs() > f64::EPSILON {
-            *value = next;
+        let next = (shown + steps as f64).round().clamp(min, max);
+        if (next - shown).abs() > f64::EPSILON {
+            shown = next;
+            changed = true;
             ui.ctx().request_repaint();
         }
     }
-    *value = value.clamp(min, max);
+    if changed {
+        *value = shown.clamp(min, max);
+    }
 }
 
 fn compact_pct_slider(
@@ -1652,5 +1683,51 @@ mod tests {
             let _ = h.step(Vec::new());
             let _ = h.step(Vec::new());
         }
+    }
+
+    #[test]
+    fn layer_menu_flags_disable_locked_and_single_layer_operations() {
+        let mut state = AppState::new();
+        state.doc = crate::document::Document::new(8, 8);
+        state.doc.add_layer();
+        state.doc.add_layer();
+        state.doc.active_layer = 1;
+        assert_eq!(layer_menu_flags(&state), (true, true, true, true));
+
+        state.doc.layers[1].locked = true;
+        assert_eq!(layer_menu_flags(&state), (false, false, false, false));
+
+        state.doc.layers[1].locked = false;
+        state.doc.layers[0].locked = true;
+        assert_eq!(layer_menu_flags(&state), (true, false, false, false));
+
+        state.doc.layers[0].locked = false;
+        state.doc.layers[2].locked = true;
+        assert_eq!(layer_menu_flags(&state), (true, true, false, false));
+
+        state.doc.layers[2].visible = false;
+        assert_eq!(layer_menu_flags(&state), (true, true, true, false));
+
+        state.doc.layers[2].locked = false;
+        assert_eq!(layer_menu_flags(&state), (true, true, true, true));
+
+        let mut single = AppState::new();
+        single.doc = crate::document::Document::new(8, 8);
+        assert_eq!(layer_menu_flags(&single), (false, false, false, false));
+    }
+
+    #[test]
+    fn compact_size_does_not_clamp_shared_value_on_render() {
+        let ctx = egui::Context::default();
+        let mut value = 200.0;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 40.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            compact_size(ui, &mut value, 1.0, 64.0);
+        });
+        out.textures_delta.clear();
+        assert_eq!(value, 200.0);
     }
 }
