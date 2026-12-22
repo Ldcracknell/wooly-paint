@@ -697,18 +697,11 @@ fn subtract_valued_runs(
             if start < b[k].0 {
                 push_valued_run(&mut out, start, b[k].0, value);
             }
-            start = start.max(b[k].1);
+            start = b[k].1;
             k += 1;
         }
     }
     out
-}
-
-fn copy_clipped_span_runs(src: &[Span], x0: usize, x1: usize, out: &mut Vec<Span>) {
-    out.clear();
-    for &span in src {
-        push_clipped_span_run(out, span.start(), span.end(), span.value(), x0, x1);
-    }
 }
 
 fn union_span_runs(a: &[Span], b: &[Span], x0: usize, x1: usize, out: &mut Vec<Span>) {
@@ -790,7 +783,7 @@ fn subtract_span_runs(a: &[Span], b: &[Span], x0: usize, x1: usize, out: &mut Ve
             if start < b[k].start() {
                 push_clipped_span_run(out, start, b[k].start(), value, x0, x1);
             }
-            start = start.max(b[k].end());
+            start = b[k].end();
             k += 1;
         }
     }
@@ -803,10 +796,17 @@ fn bbox_bounds(bbox: Option<(i32, i32, i32, i32)>) -> (i32, i32, i32, i32) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MaskOp {
+    Add,
+    Subtract,
+    Intersect,
+}
+
 fn combine_masks_with_bboxes(
     existing: &RegionMask,
     incoming: &RegionMask,
-    op: SelectionOp,
+    op: MaskOp,
     doc_w: u32,
     doc_h: u32,
     existing_bbox: Option<(i32, i32, i32, i32)>,
@@ -816,10 +816,9 @@ fn combine_masks_with_bboxes(
     let (ex0, ey0, ex1, ey1) = bbox_bounds(existing_bbox);
     let (ix0, iy0, ix1, iy1) = bbox_bounds(incoming_bbox);
     let (y0, y1, x0, x1) = match op {
-        SelectionOp::Replace => (iy0, iy1, ix0, ix1),
-        SelectionOp::Add => (ey0.min(iy0), ey1.max(iy1), ex0.min(ix0), ex1.max(ix1)),
-        SelectionOp::Subtract => (ey0, ey1, ex0, ex1),
-        SelectionOp::Intersect => (ey0.max(iy0), ey1.min(iy1), ex0.max(ix0), ex1.min(ix1)),
+        MaskOp::Add => (ey0.min(iy0), ey1.max(iy1), ex0.min(ix0), ex1.max(ix1)),
+        MaskOp::Subtract => (ey0, ey1, ex0, ex1),
+        MaskOp::Intersect => (ey0.max(iy0), ey1.min(iy1), ex0.max(ix0), ex1.min(ix1)),
     };
     if y1 <= y0 || x1 <= x0 {
         return out;
@@ -834,21 +833,17 @@ fn combine_masks_with_bboxes(
     let mut scratch: Vec<Span> = Vec::new();
     for y in y_start..y_end {
         match op {
-            SelectionOp::Replace => {
-                let ir = incoming.row_spans_in(y, x0, x1);
-                copy_clipped_span_runs(ir, x0, x1, &mut scratch);
-            }
-            SelectionOp::Add => {
+            MaskOp::Add => {
                 let er = existing.row_spans_in(y, x0, x1);
                 let ir = incoming.row_spans_in(y, x0, x1);
                 union_span_runs(er, ir, x0, x1, &mut scratch);
             }
-            SelectionOp::Subtract => {
+            MaskOp::Subtract => {
                 let er = existing.row_spans_in(y, x0, x1);
                 let ir = incoming.row_spans_in(y, x0, x1);
                 subtract_span_runs(er, ir, x0, x1, &mut scratch);
             }
-            SelectionOp::Intersect => {
+            MaskOp::Intersect => {
                 let er = existing.row_spans_in(y, x0, x1);
                 let ir = incoming.row_spans_in(y, x0, x1);
                 intersect_span_runs(er, ir, x0, x1, &mut scratch);
@@ -865,7 +860,7 @@ fn combine_masks_with_bboxes(
 fn combine_masks(
     existing: &RegionMask,
     incoming: &RegionMask,
-    op: SelectionOp,
+    op: MaskOp,
     doc_w: u32,
     doc_h: u32,
 ) -> RegionMask {
@@ -1309,7 +1304,7 @@ impl Selection {
                 let out_mask = combine_masks_with_bboxes(
                     &existing_mask,
                     &incoming_mask,
-                    SelectionOp::Add,
+                    MaskOp::Add,
                     doc_w,
                     doc_h,
                     existing_mask_bbox,
@@ -1339,7 +1334,7 @@ impl Selection {
                 let out_mask = combine_masks_with_bboxes(
                     &existing_mask,
                     &incoming_mask,
-                    SelectionOp::Subtract,
+                    MaskOp::Subtract,
                     doc_w,
                     doc_h,
                     existing_mask_bbox,
@@ -1373,7 +1368,7 @@ impl Selection {
                 let out_mask = combine_masks_with_bboxes(
                     &existing_mask,
                     &incoming_mask,
-                    SelectionOp::Intersect,
+                    MaskOp::Intersect,
                     doc_w,
                     doc_h,
                     existing_mask_bbox,
@@ -1740,13 +1735,13 @@ mod tests {
 
     fn selected_count(sel: &Selection) -> usize {
         match sel {
-            Selection::Rect(_, _, w, h) => (*w).max(0) as usize * (*h).max(0) as usize,
             Selection::Region { mask, .. } => mask
                 .rows
                 .iter()
                 .flat_map(|row| row.iter())
                 .map(|s| s.end() - s.start())
                 .sum(),
+            Selection::Rect(..) => panic!("expected region"),
         }
     }
 
@@ -2081,44 +2076,16 @@ mod tests {
 
         let spans = |mask: &RegionMask| mask.spans(0, 0, 12).collect::<Vec<_>>();
         assert_eq!(
-            spans(&combine_masks(
-                &existing,
-                &incoming,
-                SelectionOp::Add,
-                12,
-                2
-            )),
+            spans(&combine_masks(&existing, &incoming, MaskOp::Add, 12, 2)),
             vec![(1, 6, 1), (6, 8, 2), (8, 10, 1)]
         );
         assert_eq!(
-            spans(&combine_masks(
-                &existing,
-                &incoming,
-                SelectionOp::Intersect,
-                12,
-                2
-            )),
+            spans(&combine_masks(&existing, &incoming, MaskOp::Intersect, 12, 2)),
             vec![(2, 3, 1), (5, 6, 1), (7, 8, 2), (8, 9, 1)]
         );
         assert_eq!(
-            spans(&combine_masks(
-                &existing,
-                &incoming,
-                SelectionOp::Subtract,
-                12,
-                2
-            )),
+            spans(&combine_masks(&existing, &incoming, MaskOp::Subtract, 12, 2)),
             vec![(1, 2, 1), (6, 7, 2), (9, 10, 1)]
-        );
-        assert_eq!(
-            spans(&combine_masks(
-                &existing,
-                &incoming,
-                SelectionOp::Replace,
-                12,
-                2
-            )),
-            vec![(2, 6, 1), (7, 9, 2)]
         );
     }
 

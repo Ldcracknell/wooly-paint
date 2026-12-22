@@ -114,7 +114,7 @@ impl Layer {
     }
 
     pub fn idx(&self, x: u32, y: u32) -> usize {
-        ((y * self.width + x) * 4) as usize
+        (y as usize * self.width as usize + x as usize) * 4
     }
 
     pub fn pixel_premul(&self, x: u32, y: u32) -> [u8; 4] {
@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(layer.width, 4);
         assert_eq!(layer.height, 3);
         assert_eq!(layer.pixels.len(), 48);
-        assert!(layer.pixels.iter().all(|&b| b == 0));
+        assert!(layer.pixels.is_all_clear());
         assert_eq!(layer.name, "test_layer");
         assert_eq!(layer.opacity, 1.0);
         assert!(layer.visible);
@@ -179,15 +179,25 @@ mod tests {
     }
 
     #[test]
-    fn t01_layer_new_uses_checked_byte_length() {
-        let layer = Layer::new(5, 7, "checked");
-        assert_eq!(layer.pixels.len(), 5 * 7 * 4);
+    fn t01_layer_from_premul_roundtrip() {
         let dense = vec![7u8; 5 * 7 * 4];
         let from_dense = Layer::from_premul(5, 7, "dense", &dense);
+        assert_eq!((from_dense.width, from_dense.height), (5, 7));
+        assert_eq!(from_dense.pixels.len(), 5 * 7 * 4);
         assert_eq!(from_dense.pixel_premul(4, 6), [7, 7, 7, 7]);
         let mut raw = vec![0u8; dense.len()];
         from_dense.pixels.read_into(0, &mut raw);
         assert_eq!(raw, dense);
+    }
+
+    #[test]
+    fn t01_layer_idx_uses_usize_arithmetic() {
+        let layer = Layer::new(65_536, 16_385, "wide");
+        assert_eq!(layer.idx(0, 0), 0);
+        assert_eq!(
+            layer.idx(65_535, 16_384),
+            (16_384usize * 65_536 + 65_535) * 4
+        );
     }
 
     #[test]
