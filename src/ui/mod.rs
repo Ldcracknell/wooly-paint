@@ -4181,6 +4181,7 @@ mod visual_tests {
 
     #[test]
     fn qa_menu_click_does_not_paint_canvas() {
+        use egui_kittest::kittest::Queryable;
         let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(160, 120);
@@ -4197,14 +4198,44 @@ mod visual_tests {
 
         pointer_click(&mut harness, egui::pos2(22.0, 19.0));
         harness.run_steps(2);
-        // Open File so the submenu can overlap the canvas, then click inside it.
+        // Open File so the submenu can overlap the canvas.
+        pointer_click(&mut harness, egui::pos2(42.0, 56.0));
+        harness.run_steps(2);
+        let recent = harness.get_by_label("Recent Files").rect();
+        pointer_click(&mut harness, recent.center());
+        harness.run_steps(2);
+        assert!(
+            harness.query_by_label("No recent files").is_some(),
+            "clicking Recent Files must open its nested submenu"
+        );
+        assert_eq!(
+            harness.state().state.document_visual_revision,
+            revision,
+            "menu click must not paint the canvas"
+        );
+        assert_eq!(harness.state().state.doc.layers[0].pixels, before);
+        assert!(!harness.state().state.brush_stroke_in_progress);
+
+        // Close the menu, reopen File, and click a harmless disabled item that
+        // overlaps the canvas.
+        pointer_click(&mut harness, egui::pos2(22.0, 19.0));
+        harness.run_steps(2);
+        pointer_click(&mut harness, egui::pos2(22.0, 19.0));
+        harness.run_steps(2);
         pointer_click(&mut harness, egui::pos2(42.0, 56.0));
         harness.run_steps(2);
         let canvas = harness.state().canvas.last_viewport_rect;
-        let overlap = egui::pos2(canvas.left() + 12.0, canvas.top() + 18.0);
-        pointer_click(&mut harness, overlap);
+        let reopen = harness.get_by_label_contains("Reopen Closed Tab").rect();
+        assert!(
+            canvas.contains(reopen.center()),
+            "Reopen Closed Tab item {reopen:?} must overlap the canvas {canvas:?}"
+        );
+        pointer_click(&mut harness, reopen.center());
         harness.run_steps(2);
-
+        assert!(
+            harness.query_by_label("Recent Files").is_none(),
+            "clicking the menu item must close the File submenu"
+        );
         assert_eq!(
             harness.state().state.document_visual_revision,
             revision,
