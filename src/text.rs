@@ -826,6 +826,212 @@ mod tests {
         assert_eq!(&names[2..], rest.as_slice());
     }
 
+    // Mirrors `assets_embed::install_fonts` in a release build, where eframe's
+    // `default_fonts` feature is off and `FontDefinitions::default()` is empty.
+    fn adwaita_only_egui_fonts() -> egui::FontDefinitions {
+        let mut fonts = egui::FontDefinitions::empty();
+        fonts.font_data.insert(
+            "adwaita_sans".to_owned(),
+            egui::FontData::from_static(FONT_SANS).into(),
+        );
+        fonts.font_data.insert(
+            "adwaita_mono".to_owned(),
+            egui::FontData::from_static(FONT_MONO).into(),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "adwaita_sans".to_owned());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "adwaita_mono".to_owned());
+        fonts
+    }
+
+    const UI_GLYPHS: &str = "°²·×α—•…→✓";
+    const UI_TEXT_SAMPLES: &[&str] = &[
+        "Rotate 90° CW",
+        "✓  Pixel Grid",
+        "Untitled  —  800×600",
+        "[α]",
+        "Type text…",
+        "Saving…",
+        "FG → BG",
+        "80% · Mul",
+        "512×512",
+        "Hue / Saturation…",
+        "°²·×α—•…→✓",
+    ];
+
+    #[test]
+    fn egui_install_fonts_puts_adwaita_first() {
+        let ctx = egui::Context::default();
+        crate::assets_embed::install_fonts(&ctx);
+        ctx.fonts(|fonts| {
+            let defs = fonts.definitions();
+            assert_eq!(
+                defs.families[&egui::FontFamily::Proportional][0],
+                "adwaita_sans"
+            );
+            assert_eq!(
+                defs.families[&egui::FontFamily::Monospace][0],
+                "adwaita_mono"
+            );
+            assert!(defs.font_data.contains_key("adwaita_sans"));
+            assert!(defs.font_data.contains_key("adwaita_mono"));
+        });
+    }
+
+    #[test]
+    fn egui_adwaita_only_definitions_cover_ui_glyphs() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(adwaita_only_egui_fonts());
+        let proportional = egui::FontId::proportional(13.0);
+        let monospace = egui::FontId::monospace(12.0);
+        ctx.fonts_mut(|fonts| {
+            let defs = fonts.definitions();
+            let names: Vec<&str> = defs.font_data.keys().map(String::as_str).collect();
+            assert_eq!(names, ["adwaita_mono", "adwaita_sans"]);
+            assert_eq!(
+                defs.families[&egui::FontFamily::Proportional],
+                vec!["adwaita_sans".to_owned()]
+            );
+            assert_eq!(
+                defs.families[&egui::FontFamily::Monospace],
+                vec!["adwaita_mono".to_owned()]
+            );
+            for c in (' '..='~').chain(UI_GLYPHS.chars()) {
+                assert!(
+                    fonts.has_glyph(&proportional, c),
+                    "Adwaita Sans missing UI glyph {c:?} (U+{:04X})",
+                    c as u32
+                );
+                assert!(
+                    fonts.has_glyph(&monospace, c),
+                    "Adwaita Mono missing UI glyph {c:?} (U+{:04X})",
+                    c as u32
+                );
+            }
+            for text in UI_TEXT_SAMPLES {
+                for font in [&proportional, &monospace] {
+                    let galley = fonts.layout_no_wrap(
+                        (*text).to_owned(),
+                        font.clone(),
+                        egui::Color32::WHITE,
+                    );
+                    assert!(
+                        galley.size().x > 0.0 && galley.size().y > 0.0,
+                        "empty layout for {text:?}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn egui_default_fonts_are_unreachable_for_ui_text() {
+        let adwaita_only = egui::Context::default();
+        adwaita_only.set_fonts(adwaita_only_egui_fonts());
+        let with_defaults = egui::Context::default();
+        crate::assets_embed::install_fonts(&with_defaults);
+        let proportional = egui::FontId::proportional(13.0);
+        let monospace = egui::FontId::monospace(12.0);
+        for text in UI_TEXT_SAMPLES {
+            for font in [&proportional, &monospace] {
+                let layout = |ctx: &egui::Context| {
+                    ctx.fonts_mut(|fonts| {
+                        let galley = fonts.layout_no_wrap(
+                            (*text).to_owned(),
+                            font.clone(),
+                            egui::Color32::WHITE,
+                        );
+                        let glyphs: Vec<(char, f32, f32, f32, f32)> = galley
+                            .rows
+                            .iter()
+                            .flat_map(|row| {
+                                row.row.glyphs.iter().map(|g| {
+                                    (
+                                        g.chr,
+                                        g.pos.x,
+                                        g.pos.y,
+                                        g.advance_width,
+                                        g.font_height,
+                                    )
+                                })
+                            })
+                            .collect();
+                        (galley.size(), glyphs)
+                    })
+                };
+                assert_eq!(
+                    layout(&adwaita_only),
+                    layout(&with_defaults),
+                    "default fonts changed layout of {text:?} in {font:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn egui_missing_glyph_renders_tofu_and_falls_back_to_font_provider() {
+        // U+27F5 is in Adwaita Sans but not Adwaita Mono; U+6F22 is in neither.
+        const SANS_ONLY: char = '⟵';
+        const UNBUNDLED: char = '漢';
+        let proportional = egui::FontId::proportional(14.0);
+        let monospace = egui::FontId::monospace(14.0);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(adwaita_only_egui_fonts());
+        ctx.fonts_mut(|fonts| {
+            assert!(fonts.has_glyph(&proportional, SANS_ONLY));
+            assert!(!fonts.has_glyph(&monospace, SANS_ONLY));
+            assert!(!fonts.has_glyph(&proportional, UNBUNDLED));
+            assert!(!fonts.has_glyph(&monospace, UNBUNDLED));
+            for (c, font) in [
+                (SANS_ONLY, &monospace),
+                (UNBUNDLED, &proportional),
+                (UNBUNDLED, &monospace),
+            ] {
+                let galley =
+                    fonts.layout_no_wrap(c.to_string(), font.clone(), egui::Color32::WHITE);
+                assert!(
+                    galley.size().x > 0.0 && galley.size().y > 0.0,
+                    "missing glyph {c:?} should render as tofu"
+                );
+            }
+        });
+
+        // eframe installs a FontProvider for system fonts; a provider can supply a
+        // fallback face for a glyph missing from the configured Adwaita family.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(adwaita_only_egui_fonts());
+        let provider = |request: &egui::FallbackRequest<'_>| -> Option<egui::FontInsert> {
+            (request.family == &egui::FontFamily::Monospace
+                && request.cluster.starts_with(SANS_ONLY))
+            .then(|| {
+                egui::FontInsert::new(
+                    "fallback_adwaita_sans",
+                    egui::FontData::from_static(FONT_SANS),
+                    Vec::new(),
+                )
+            })
+        };
+        ctx.add_font_provider(std::sync::Arc::new(provider));
+        ctx.fonts_mut(|fonts| {
+            assert!(fonts.has_glyph(&monospace, SANS_ONLY));
+            assert!(!fonts.has_glyph(&monospace, UNBUNDLED));
+            let galley = fonts.layout_no_wrap(
+                SANS_ONLY.to_string(),
+                monospace.clone(),
+                egui::Color32::WHITE,
+            );
+            assert!(galley.size().x > 0.0 && galley.size().y > 0.0);
+        });
+    }
+
     #[test]
     fn rasterize_rejects_empty_whitespace_and_zero_size() {
         let style = TextStyle::default();
