@@ -28,7 +28,7 @@ semver = "1"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 ab_glyph = "0.2"
-fontdb = "0.22"
+fontdb = "0.24"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["wgpu"] }
