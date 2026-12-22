@@ -32,3 +32,9 @@ fontdb = "0.22"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["snapshot", "wgpu"] }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
