@@ -241,18 +241,6 @@ impl ClipLoopBounds<'_> {
         full.into_iter().chain(masked)
     }
 
-    #[cfg(test)]
-    fn paint_row(
-        &self,
-        layer: &mut Layer,
-        y: i32,
-        color: [u8; 4],
-        eraser: bool,
-        coverage: impl Fn(i32) -> u8,
-    ) {
-        let _ = self.paint_row_ex(layer, y, color, eraser, false, coverage);
-    }
-
     fn paint_row_ex(
         &self,
         layer: &mut Layer,
@@ -1454,20 +1442,6 @@ impl Default for BrushStampCache {
     }
 }
 
-#[cfg(test)]
-fn stamp_circle_with_falloff(
-    layer: &mut Layer,
-    cx: f64,
-    cy: f64,
-    radius: f64,
-    color: [u8; 4],
-    eraser: bool,
-    cache: &mut BrushStampCache,
-    clip: Option<&Selection>,
-) -> Option<DirtyRect> {
-    stamp_circle_with_falloff_ex(layer, cx, cy, radius, color, eraser, cache, clip, false)
-}
-
 fn stamp_circle_with_mask(
     layer: &mut Layer,
     cx: f64,
@@ -1510,48 +1484,6 @@ fn stamp_circle_with_mask(
     ))
 }
 
-#[cfg(test)]
-fn stamp_circle_with_falloff_ex(
-    layer: &mut Layer,
-    cx: f64,
-    cy: f64,
-    radius: f64,
-    color: [u8; 4],
-    eraser: bool,
-    cache: &mut BrushStampCache,
-    clip: Option<&Selection>,
-    alpha_lock: bool,
-) -> Option<DirtyRect> {
-    if radius <= 0.0 || color[3] == 0 {
-        return None;
-    }
-    if alpha_lock && eraser {
-        return None;
-    }
-    let mask = cache.mask(cx, cy);
-    stamp_circle_with_mask(layer, cx, cy, color, eraser, alpha_lock, clip, mask, None)
-}
-
-/// `color` straight RGBA; composites with existing premultiplied canvas.
-#[cfg(test)]
-pub fn stamp_circle_cached(
-    layer: &mut Layer,
-    cx: f64,
-    cy: f64,
-    radius: f64,
-    hardness: f64,
-    color: [u8; 4],
-    eraser: bool,
-    clip: Option<&Selection>,
-    cache: &mut BrushStampCache,
-) -> Option<DirtyRect> {
-    if radius <= 0.0 {
-        return None;
-    }
-    cache.prepare(radius, hardness);
-    stamp_circle_with_falloff(layer, cx, cy, radius, color, eraser, cache, clip)
-}
-
 fn brush_spacing(radius: f64, hardness: f64) -> f64 {
     let r = radius.max(0.55);
     let h = hardness.clamp(0.0, 1.0);
@@ -1560,10 +1492,6 @@ fn brush_spacing(radius: f64, hardness: f64) -> f64 {
     let sagitta_bound = (2.0 * r).sqrt();
     let frac = 0.14 + 0.08 * h;
     (r * frac).min(sagitta_bound).max(0.35)
-}
-
-fn brush_stroke_step(radius: f64, hardness: f64) -> f64 {
-    brush_spacing(radius, hardness)
 }
 
 /// Single-pass capsule SDF line rasterizer for the Line tool: exact uniform alpha even when
@@ -1578,189 +1506,13 @@ pub fn draw_line_capsule(
     radius: f64,
     hardness: f64,
     color: [u8; 4],
-    eraser: bool,
+    _eraser: bool,
     clip: Option<&Selection>,
     cache: &mut BrushStampCache,
 ) -> Option<DirtyRect> {
-    if radius <= 0.0 || color[3] == 0 {
-        return None;
-    }
-    cache.prepare(radius, hardness);
-    let r = radius.max(0.55);
-    let r2 = r * r;
-    let inv_r = 1.0 / r;
-
-    let min_x = (x0.min(x1) - r - 1.0).floor() as i32;
-    let min_y = (y0.min(y1) - r - 1.0).floor() as i32;
-    let max_x = (x0.max(x1) + r + 1.0).ceil() as i32;
-    let max_y = (y0.max(y1) + r + 1.0).ceil() as i32;
-
-    let bounds = clip_loop_bounds(
-        layer.width as i32,
-        layer.height as i32,
-        min_x,
-        min_y,
-        max_x,
-        max_y,
-        clip,
-    )?;
-
-    let vx = x1 - x0;
-    let vy = y1 - y0;
-    let seg_len2 = vx * vx + vy * vy;
-    let inv_seg_len2 = if seg_len2 > 1e-12 {
-        1.0 / seg_len2
-    } else {
-        0.0
-    };
-    let falloff = &cache.falloff;
-
-    for iy in bounds.y0..bounds.y1 {
-        let py = iy as f64 + 0.5;
-        let apy = py - y0;
-        bounds.paint_row(layer, iy, color, eraser, |ix| {
-            let px = ix as f64 + 0.5;
-            let apx = px - x0;
-            let t = if inv_seg_len2 > 0.0 {
-                ((apx * vx + apy * vy) * inv_seg_len2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let dx = apx - vx * t;
-            let dy = apy - vy * t;
-            let d2 = dx * dx + dy * dy;
-            if d2 > r2 {
-                return 0;
-            }
-            let u = (1.0 - d2.sqrt() * inv_r).clamp(0.0, 1.0);
-            falloff.sample_u8(u)
-        });
-    }
-
-    Some((
-        bounds.x0,
-        bounds.y0,
-        bounds.x1 - bounds.x0,
-        bounds.y1 - bounds.y0,
-    ))
-}
-
-#[cfg(test)]
-pub fn stroke_line_spaced_cached(
-    layer: &mut Layer,
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-    radius: f64,
-    hardness: f64,
-    color: [u8; 4],
-    eraser: bool,
-    clip: Option<&Selection>,
-    next_dab_distance: &mut f64,
-    cache: &mut BrushStampCache,
-) -> Option<DirtyRect> {
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let len = (dx * dx + dy * dy).sqrt();
-    if !len.is_finite() || len <= 1e-9 {
-        return None;
-    }
-
-    let spacing = brush_spacing(radius, hardness);
-    if !next_dab_distance.is_finite() || *next_dab_distance <= 0.0 {
-        *next_dab_distance = spacing;
-    }
-
-    cache.prepare(radius, hardness);
-    let mut dirty = None;
-    let mut d = *next_dab_distance;
-    while d <= len {
-        let t = d / len;
-        let x = x0 + dx * t;
-        let y = y0 + dy * t;
-        dirty = union_dirty(
-            dirty,
-            stamp_circle_with_falloff(layer, x, y, radius, color, eraser, cache, clip),
-        );
-        d += spacing;
-    }
-    *next_dab_distance = d - len;
-    dirty
-}
-
-#[cfg(test)]
-pub fn stroke_quadratic_spaced_cached(
-    layer: &mut Layer,
-    x0: f64,
-    y0: f64,
-    cx: f64,
-    cy: f64,
-    x1: f64,
-    y1: f64,
-    radius: f64,
-    hardness: f64,
-    color: [u8; 4],
-    eraser: bool,
-    clip: Option<&Selection>,
-    next_dab_distance: &mut f64,
-    cache: &mut BrushStampCache,
-) -> Option<DirtyRect> {
-    let chord = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
-    let control_net = ((cx - x0).powi(2) + (cy - y0).powi(2)).sqrt()
-        + ((x1 - cx).powi(2) + (y1 - cy).powi(2)).sqrt();
-    let approx_len = (chord + control_net) * 0.5;
-    if !approx_len.is_finite() || approx_len <= 1e-9 {
-        return None;
-    }
-
-    let spacing = brush_spacing(radius, hardness);
-    if !next_dab_distance.is_finite() || *next_dab_distance <= 0.0 {
-        *next_dab_distance = spacing;
-    }
-
-    let subdivisions = (approx_len / (spacing * 0.5)).ceil().clamp(4.0, 4096.0) as usize;
-    cache.prepare(radius, hardness);
-    let mut dirty = None;
-    let mut remaining = *next_dab_distance;
-    let mut px = x0;
-    let mut py = y0;
-
-    for i in 1..=subdivisions {
-        let t = i as f64 / subdivisions as f64;
-        let mt = 1.0 - t;
-        let qx = mt * mt * x0 + 2.0 * mt * t * cx + t * t * x1;
-        let qy = mt * mt * y0 + 2.0 * mt * t * cy + t * t * y1;
-        let sx = qx - px;
-        let sy = qy - py;
-        let seg_len = (sx * sx + sy * sy).sqrt();
-        if seg_len.is_finite() && seg_len > 1e-9 {
-            let mut d = remaining;
-            while d <= seg_len {
-                let u = d / seg_len;
-                dirty = union_dirty(
-                    dirty,
-                    stamp_circle_with_falloff(
-                        layer,
-                        px + sx * u,
-                        py + sy * u,
-                        radius,
-                        color,
-                        eraser,
-                        cache,
-                        clip,
-                    ),
-                );
-                d += spacing;
-            }
-            remaining = d - seg_len;
-        }
-        px = qx;
-        py = qy;
-    }
-
-    *next_dab_distance = remaining;
-    dirty
+    draw_line_styled(
+        layer, x0, y0, x1, y1, radius, hardness, color, true, clip, false, cache,
+    )
 }
 
 pub fn stamp_square(
@@ -2761,7 +2513,7 @@ fn flood_select_core(
 /// The selected scanlines double as the visited set; the layer stays immutable.
 /// When `tolerance > 0` on opaque or transparent seeds, extends a 2-ring antialiased fringe (`2`)
 /// up to the 50% coverage edge while keeping core pixels marked as `1`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn flood_select_mask(
     layer: &Layer,
     x: u32,
@@ -2769,20 +2521,6 @@ pub fn flood_select_mask(
     tolerance: u8,
 ) -> (RegionMask, Option<DirtyRect>) {
     flood_select_core(layer, x, y, tolerance, true, None)
-}
-
-/// Uses `hint` when present (caller must guarantee it matches `mask`), else scans the mask.
-#[cfg(test)]
-pub fn region_tight_bbox_or_hint(
-    mask: &RegionMask,
-    width: u32,
-    height: u32,
-    hint: Option<(i32, i32, i32, i32)>,
-) -> Option<(i32, i32, i32, i32)> {
-    if let Some(b) = hint {
-        return Some(b);
-    }
-    region_tight_bbox(mask, width, height)
 }
 
 /// Tight integer bounds `(x, y, w, h)` of all non-zero mask cells.
@@ -3222,7 +2960,7 @@ fn flood_fill(
 }
 
 /// Report scanline spans and antialiased fringe pixels before mutating the layer.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn flood_fill_with_scratch(
     layer: &mut Layer,
     seed: (u32, u32),
@@ -3846,101 +3584,9 @@ fn paste_rect_impl(
     }
 }
 
+#[cfg(test)]
 pub fn paste_rect(layer: &mut Layer, x: i32, y: i32, rw: i32, rh: i32, data: &[u8]) {
     paste_rect_impl(layer, x, y, rw, rh, data, false);
-}
-
-/// Single-pass SDF rectangle (filled or outlined) — fast and uniform alpha with no corner/interior overlap buildup.
-#[cfg(test)]
-pub fn draw_rect_outline(
-    layer: &mut Layer,
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-    radius: f64,
-    hardness: f64,
-    color: [u8; 4],
-    filled: bool,
-    eraser: bool,
-    clip: Option<&Selection>,
-    cache: &mut BrushStampCache,
-) -> Option<DirtyRect> {
-    if radius <= 0.0 || color[3] == 0 {
-        return None;
-    }
-    cache.prepare(radius, hardness);
-    let r = radius.max(0.55);
-    let inv_r = 1.0 / r;
-    let min_x = x0.min(x1);
-    let max_x = x0.max(x1);
-    let min_y = y0.min(y1);
-    let max_y = y0.max(y1);
-
-    // Filled rectangles stay inside the dragged box with crisp corners.
-    // Outlined rectangles keep the brush-radius stroke around the edges.
-    let (bx0, by0, bx1, by1) = if filled {
-        (
-            min_x.floor() as i32,
-            min_y.floor() as i32,
-            max_x.ceil() as i32 + 1,
-            max_y.ceil() as i32 + 1,
-        )
-    } else {
-        (
-            (min_x - r - 1.0).floor() as i32,
-            (min_y - r - 1.0).floor() as i32,
-            (max_x + r + 1.0).ceil() as i32,
-            (max_y + r + 1.0).ceil() as i32,
-        )
-    };
-
-    let bounds = clip_loop_bounds(
-        layer.width as i32,
-        layer.height as i32,
-        bx0,
-        by0,
-        bx1,
-        by1,
-        clip,
-    )?;
-
-    let falloff = &cache.falloff;
-
-    for iy in bounds.y0..bounds.y1 {
-        let py = iy as f64 + 0.5;
-        let dy_out = (min_y - py).max(0.0).max(py - max_y);
-        let dy_in = (py - min_y).min(max_y - py);
-        bounds.paint_row(layer, iy, color, eraser, |ix| {
-            let px = ix as f64 + 0.5;
-            let dx_out = (min_x - px).max(0.0).max(px - max_x);
-            if filled {
-                if px >= min_x && px <= max_x && py >= min_y && py <= max_y {
-                    255u8
-                } else {
-                    0
-                }
-            } else {
-                let d = if dx_out > 0.0 || dy_out > 0.0 {
-                    (dx_out * dx_out + dy_out * dy_out).sqrt()
-                } else {
-                    let dx_in = (px - min_x).min(max_x - px);
-                    dx_in.min(dy_in).max(0.0)
-                };
-                if d >= r {
-                    return 0;
-                }
-                falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
-            }
-        });
-    }
-
-    Some((
-        bounds.x0,
-        bounds.y0,
-        bounds.x1 - bounds.x0,
-        bounds.y1 - bounds.y0,
-    ))
 }
 
 /// Ramanujan's second approximation for ellipse circumference (a, b = semi-axes).
@@ -3958,7 +3604,7 @@ fn ellipse_perimeter_approx(a: f64, b: f64) -> f64 {
 /// Number of angular steps for previewing an outlined ellipse.
 pub fn ellipse_outline_segment_count(rx: f64, ry: f64, brush_radius: f64, hardness: f64) -> i32 {
     let perim = ellipse_perimeter_approx(rx, ry);
-    let step = brush_stroke_step(brush_radius, hardness);
+    let step = brush_spacing(brush_radius, hardness);
     ((perim / step).ceil() as i32).clamp(8, 48_000)
 }
 
@@ -4210,72 +3856,6 @@ impl<'a> EllipseParams<'a> {
         }
         (fc, sc)
     }
-}
-
-/// Single-pass SDF ellipse (filled or outlined) — fast, uniform stroke width, and uniform alpha.
-#[cfg(test)]
-pub fn draw_ellipse(
-    layer: &mut Layer,
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-    radius: f64,
-    hardness: f64,
-    color: [u8; 4],
-    filled: bool,
-    eraser: bool,
-    clip: Option<&Selection>,
-    cache: &mut BrushStampCache,
-) -> Option<DirtyRect> {
-    if radius <= 0.0 || color[3] == 0 {
-        return None;
-    }
-    let cx = (x0 + x1) * 0.5;
-    let cy = (y0 + y1) * 0.5;
-    let rx = (x1 - x0).abs() * 0.5;
-    let ry = (y1 - y0).abs() * 0.5;
-    if rx < 0.25 || ry < 0.25 {
-        return None;
-    }
-    cache.prepare(radius, hardness);
-    let r = radius.max(0.55);
-
-    let pad = if filled { 1.0 } else { r + 1.0 };
-    let bx0 = (cx - rx - pad).floor() as i32;
-    let bx1 = (cx + rx + pad).ceil() as i32;
-    let by0 = (cy - ry - pad).floor() as i32;
-    let by1 = (cy + ry + pad).ceil() as i32;
-
-    let bounds = clip_loop_bounds(
-        layer.width as i32,
-        layer.height as i32,
-        bx0,
-        by0,
-        bx1,
-        by1,
-        clip,
-    )?;
-
-    let params = EllipseParams::new(cx, cy, rx, ry, r, &cache.falloff, true, filled, !filled);
-    for iy in bounds.y0..bounds.y1 {
-        let py = iy as f64 + 0.5;
-        bounds.paint_row(layer, iy, color, eraser, |ix| {
-            let (fc, sc) = params.coverage(ix as f64 + 0.5, py);
-            if filled {
-                fc
-            } else {
-                sc
-            }
-        });
-    }
-
-    Some((
-        bounds.x0,
-        bounds.y0,
-        bounds.x1 - bounds.x0,
-        bounds.y1 - bounds.y0,
-    ))
 }
 
 /// Sample composite buffer (premul) at integer pixel → straight RGBA for UI.
@@ -5454,25 +5034,6 @@ pub fn draw_quadratic_curve(
     dirty
 }
 
-#[cfg(test)]
-fn point_in_polygon(points: &[(f64, f64)], px: f64, py: f64) -> bool {
-    let mut inside = false;
-    let n = points.len();
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = points[i];
-        let (xj, yj) = points[j];
-        if (yi > py) != (yj > py) {
-            let xint = (xj - xi) * (py - yi) / (yj - yi + 0.0) + xi;
-            if px < xint {
-                inside = !inside;
-            }
-        }
-        j = i;
-    }
-    inside
-}
-
 /// Scanline polygon fill with analytic horizontal coverage and 8 vertical sub-scanlines.
 fn rasterize_polygon_fill_rows(
     points: &[(f64, f64)],
@@ -6079,6 +5640,24 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    fn point_in_polygon(points: &[(f64, f64)], px: f64, py: f64) -> bool {
+        let mut inside = false;
+        let n = points.len();
+        let mut j = n - 1;
+        for i in 0..n {
+            let (xi, yi) = points[i];
+            let (xj, yj) = points[j];
+            if (yi > py) != (yj > py) {
+                let xint = (xj - xi) * (py - yi) / (yj - yi) + xi;
+                if px < xint {
+                    inside = !inside;
+                }
+            }
+            j = i;
+        }
+        inside
+    }
+
     #[test]
     fn fill_reports_sparse_spans_before_writing_and_reuses_clean_scratch() {
         let mut scratch = FillScratch::default();
@@ -6206,13 +5785,15 @@ mod tests {
             };
             let c = origin as f64 + 8.0;
             let color = [10, 40, 80, 192];
-            stamp_circle_cached(
+            stamp_circle_ex(
                 layer,
                 c,
                 c,
                 7.0,
                 0.65,
                 color,
+                false,
+                1.0,
                 false,
                 Some(&clip),
                 &mut cache,
@@ -6249,13 +5830,15 @@ mod tests {
     fn stamp_circle_center_does_not_double_apply_alpha() {
         let mut layer = Layer::new(16, 16, "test");
         let mut cache = BrushStampCache::new();
-        stamp_circle_cached(
+        stamp_circle_ex(
             &mut layer,
             8.5,
             8.5,
             4.0,
             1.0,
             [200, 100, 50, 128],
+            false,
+            1.0,
             false,
             None,
             &mut cache,
@@ -6269,7 +5852,7 @@ mod tests {
     fn filled_rect_has_uniform_semitransparent_alpha() {
         let mut layer = Layer::new(40, 40, "test");
         let mut cache = BrushStampCache::new();
-        draw_rect_outline(
+        draw_rect_styled(
             &mut layer,
             5.0,
             5.0,
@@ -6277,10 +5860,12 @@ mod tests {
             30.0,
             3.0,
             0.5,
+            [0, 0, 0, 0],
             [255, 0, 0, 128],
+            ShapeFillMode::Fill,
             true,
-            false,
             None,
+            false,
             &mut cache,
         );
         // Every interior pixel should have exact alpha 128 (no overlapping buildup).
@@ -6315,7 +5900,7 @@ mod tests {
         let mut soft = Layer::new(32, 32, "soft");
         let mut hard = Layer::new(32, 32, "hard");
         let mut cache = BrushStampCache::new();
-        stamp_circle_cached(
+        stamp_circle_ex(
             &mut soft,
             16.0,
             16.0,
@@ -6323,16 +5908,20 @@ mod tests {
             0.0,
             [255, 0, 0, 255],
             false,
+            1.0,
+            false,
             None,
             &mut cache,
         );
-        stamp_circle_cached(
+        stamp_circle_ex(
             &mut hard,
             16.0,
             16.0,
             10.0,
             1.0,
             [255, 0, 0, 255],
+            false,
+            1.0,
             false,
             None,
             &mut cache,
@@ -6362,7 +5951,7 @@ mod tests {
         assert_eq!(layer.pixel_premul(32, 32)[3], 128);
 
         let mut layer2 = Layer::new(64, 64, "test2");
-        draw_ellipse(
+        draw_ellipse_styled(
             &mut layer2,
             10.0,
             10.0,
@@ -6370,10 +5959,12 @@ mod tests {
             54.0,
             4.0,
             1.0,
+            [0, 0, 0, 0],
             [0, 0, 255, 128],
+            ShapeFillMode::Fill,
             true,
-            false,
             None,
+            false,
             &mut cache,
         );
         assert_eq!(layer2.pixel_premul(32, 32)[3], 128);
@@ -6408,16 +5999,19 @@ mod tests {
         }
         assert_eq!(indices.len(), ToolKind::ALL.len());
         assert!((0..ToolKind::ALL.len() as u32).all(|i| indices.contains(&i)));
+        for (i, tool) in ToolKind::ALL.into_iter().enumerate() {
+            assert_eq!(tool.dropdown_index(), i as u32);
+        }
     }
 
     #[test]
-    fn t21_stroke_line_spaced_cached_paint_clip_and_erase() {
+    fn t21_stroke_line_spaced_paint_clip_and_erase() {
         let mut layer = Layer::new(64, 64, "test");
         let mut cache = BrushStampCache::new();
         let mut next_dist = 0.0;
         let clip = Selection::Rect(0, 0, 40, 64);
 
-        let dirty = stroke_line_spaced_cached(
+        let dirty = stroke_line_spaced_ex(
             &mut layer,
             10.0,
             10.0,
@@ -6426,6 +6020,10 @@ mod tests {
             3.0,
             0.9,
             [255, 0, 0, 255],
+            false,
+            1.0,
+            1.0,
+            None,
             false,
             Some(&clip),
             &mut next_dist,
@@ -6436,7 +6034,7 @@ mod tests {
         assert_eq!(layer.pixel_premul(50, 10)[3], 0);
 
         let mut next_erase = 0.0;
-        stroke_line_spaced_cached(
+        stroke_line_spaced_ex(
             &mut layer,
             10.0,
             10.0,
@@ -6446,6 +6044,10 @@ mod tests {
             0.9,
             [0, 0, 0, 255],
             true,
+            1.0,
+            1.0,
+            None,
+            false,
             None,
             &mut next_erase,
             &mut cache,
@@ -6454,11 +6056,11 @@ mod tests {
     }
 
     #[test]
-    fn t21_stroke_quadratic_spaced_cached_curve_and_degenerate() {
+    fn t21_stroke_quadratic_spaced_curve_and_degenerate() {
         let mut layer = Layer::new(64, 64, "test");
         let mut cache = BrushStampCache::new();
         let mut next_dist = 0.0;
-        let dirty = stroke_quadratic_spaced_cached(
+        let dirty = stroke_quadratic_spaced_ex(
             &mut layer,
             10.0,
             50.0,
@@ -6469,6 +6071,10 @@ mod tests {
             2.5,
             1.0,
             [0, 128, 255, 255],
+            false,
+            1.0,
+            1.0,
+            None,
             false,
             None,
             &mut next_dist,
@@ -6481,7 +6087,7 @@ mod tests {
 
         let mut layer2 = Layer::new(32, 32, "deg");
         let mut next2 = 0.0;
-        let _ = stroke_quadratic_spaced_cached(
+        let dirty = stroke_quadratic_spaced_ex(
             &mut layer2,
             16.0,
             16.0,
@@ -6493,10 +6099,16 @@ mod tests {
             1.0,
             [255, 0, 0, 255],
             false,
+            1.0,
+            1.0,
+            None,
+            false,
             None,
             &mut next2,
             &mut cache,
         );
+        assert!(dirty.is_none());
+        assert!(layer2.pixels.is_all_clear());
     }
 
     #[test]
@@ -6651,7 +6263,7 @@ mod tests {
     }
 
     #[test]
-    fn t22_region_tight_bbox_and_hint() {
+    fn t22_region_tight_bbox() {
         let mut mask = RegionMask::new(4, 4);
         assert_eq!(region_tight_bbox(&mask, 4, 4), None);
 
@@ -6659,15 +6271,6 @@ mod tests {
         assert_eq!(region_tight_bbox(&mask, 4, 4), Some((1, 1, 1, 1)));
         mask.insert(2, 2, 3, 1);
         assert_eq!(region_tight_bbox(&mask, 4, 4), Some((1, 1, 2, 2)));
-
-        assert_eq!(
-            region_tight_bbox_or_hint(&mask, 4, 4, Some((0, 0, 4, 4))),
-            Some((0, 0, 4, 4))
-        );
-        assert_eq!(
-            region_tight_bbox_or_hint(&mask, 4, 4, None),
-            Some((1, 1, 2, 2))
-        );
     }
 
     #[test]
@@ -6779,7 +6382,7 @@ mod tests {
     fn t23_filled_rect_stays_inside_drag_box_with_crisp_corners() {
         let mut layer = Layer::new(40, 40, "rectfill");
         let mut cache = BrushStampCache::new();
-        draw_rect_outline(
+        draw_rect_styled(
             &mut layer,
             10.0,
             10.0,
@@ -6787,10 +6390,12 @@ mod tests {
             18.0,
             6.0,
             1.0,
+            [0, 0, 0, 0],
             [255, 0, 0, 255],
+            ShapeFillMode::Fill,
             true,
-            false,
             None,
+            false,
             &mut cache,
         );
         // Outside the dragged box must stay empty, including former brush-radius feather.
@@ -6813,7 +6418,7 @@ mod tests {
     fn t23_small_and_eccentric_ellipses_render() {
         let mut cache = BrushStampCache::new();
         let mut small = Layer::new(8, 8, "small");
-        let dirty = draw_ellipse(
+        let dirty = draw_ellipse_styled(
             &mut small,
             3.7,
             3.7,
@@ -6821,17 +6426,19 @@ mod tests {
             4.3,
             1.0,
             1.0,
+            [0, 0, 0, 0],
             [0, 255, 0, 255],
+            ShapeFillMode::Fill,
             true,
-            false,
             None,
+            false,
             &mut cache,
         );
         assert!(dirty.is_some(), "rx=ry=0.3 ellipse should render");
         assert!(small.pixels.iter().any(|&b| b != 0));
 
         let mut wide = Layer::new(64, 16, "ecc");
-        draw_ellipse(
+        draw_ellipse_styled(
             &mut wide,
             4.0,
             6.0,
@@ -6840,9 +6447,11 @@ mod tests {
             2.0,
             1.0,
             [0, 0, 255, 255],
-            false,
-            false,
+            [0, 0, 0, 0],
+            ShapeFillMode::Outline,
+            true,
             None,
+            false,
             &mut cache,
         );
         // High-eccentricity outline should paint both the long-axis tips and the flat sides.
@@ -6977,7 +6586,7 @@ mod tests {
 
         // 3. Transparent layer with antialiased black border: zero faint transparent gap.
         let mut trans = Layer::new(60, 60, "aa_trans");
-        draw_rect_outline(
+        draw_rect_styled(
             &mut trans,
             10.0,
             10.0,
@@ -6986,9 +6595,11 @@ mod tests {
             2.5,
             0.7,
             [0, 0, 0, 255],
-            false,
-            false,
+            [0, 0, 0, 0],
+            ShapeFillMode::Outline,
+            true,
             None,
+            false,
             &mut cache,
         );
         assert!(flood_fill(&mut trans, 30, 30, orange, 32, None).is_some());
