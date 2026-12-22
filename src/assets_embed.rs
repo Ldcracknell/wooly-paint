@@ -10,8 +10,8 @@ mod cursor_hotspots {
 }
 use cursor_hotspots::*;
 
-const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/AdwaitaSans-Regular.ttf");
-const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/AdwaitaMono-Regular.ttf");
+pub(crate) const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/AdwaitaSans-Regular.ttf");
+pub(crate) const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/AdwaitaMono-Regular.ttf");
 const APP_ICON_PNG: &[u8] = include_bytes!("assets/icon.png");
 
 /// Install Adwaita Sans / Mono as the primary proportional and monospace faces.
