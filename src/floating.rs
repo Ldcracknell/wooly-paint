@@ -424,6 +424,16 @@ fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
     round_u8(a as f64 + (b as f64 - a as f64) * t)
 }
 
+// Fixed-point weights differ by ±1 LSB at rounding boundaries (see
+// `fixed_point_bilinear_parity_report`), so keep the f64 formula and only skip the
+// saturating cast when `t` is in [0, 1).
+#[inline]
+fn lerp_u8_unit(a: u8, b: u8, t: f64) -> u8 {
+    let v = a as f64 + (b as f64 - a as f64) * t + 0.499_999_999_999_999_94;
+    // SAFETY: `a`/`b` are u8 and `t` is in [0, 1), so `v` is in [0.5, 255.5].
+    unsafe { v.to_int_unchecked::<u8>() }
+}
+
 #[inline]
 fn bilinear_mix(
     p00: [u8; 4],
@@ -434,10 +444,18 @@ fn bilinear_mix(
     ty: f64,
 ) -> [u8; 4] {
     let mut out = [0u8; 4];
-    for c in 0..4 {
-        let a = lerp_u8(p00[c], p10[c], tx);
-        let b = lerp_u8(p01[c], p11[c], tx);
-        out[c] = lerp_u8(a, b, ty);
+    if (0.0..1.0).contains(&tx) && (0.0..1.0).contains(&ty) {
+        for c in 0..4 {
+            let a = lerp_u8_unit(p00[c], p10[c], tx);
+            let b = lerp_u8_unit(p01[c], p11[c], tx);
+            out[c] = lerp_u8_unit(a, b, ty);
+        }
+    } else {
+        for c in 0..4 {
+            let a = lerp_u8(p00[c], p10[c], tx);
+            let b = lerp_u8(p01[c], p11[c], tx);
+            out[c] = lerp_u8(a, b, ty);
+        }
     }
     out
 }
@@ -1398,6 +1416,440 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn special_ts() -> Vec<f64> {
+        let mut ts = vec![0.0, 1.0, 0.5, 0.5f64.next_down(), 0.5f64.next_up()];
+        for &eps in &[
+            1e-15,
+            1e-12,
+            1e-9,
+            1e-6,
+            1e-4,
+            1.0 / 65536.0,
+            0.5 / 65536.0,
+            1.0 / 16_777_216.0,
+        ] {
+            ts.push(0.5 - eps);
+            ts.push(0.5 + eps);
+        }
+        ts
+    }
+
+    fn parity_pairs() -> [(u8, u8); 38] {
+        [
+            (0, 255),
+            (255, 0),
+            (0, 1),
+            (1, 0),
+            (0, 2),
+            (2, 0),
+            (0, 3),
+            (3, 0),
+            (0, 4),
+            (4, 0),
+            (0, 7),
+            (7, 0),
+            (0, 8),
+            (8, 0),
+            (0, 15),
+            (15, 0),
+            (0, 16),
+            (16, 0),
+            (0, 31),
+            (31, 0),
+            (0, 32),
+            (32, 0),
+            (0, 63),
+            (63, 0),
+            (0, 64),
+            (64, 0),
+            (0, 127),
+            (127, 0),
+            (0, 128),
+            (128, 0),
+            (0, 254),
+            (254, 0),
+            (1, 255),
+            (255, 1),
+            (100, 101),
+            (101, 100),
+            (10, 200),
+            (200, 10),
+        ]
+    }
+
+    const FX_BITS: u32 = 24;
+    const FX_ONE: u32 = 1 << FX_BITS;
+    const FX_HALF: u32 = 1 << (FX_BITS - 1);
+
+    #[inline]
+    fn fixed_weight(t: f64) -> u32 {
+        (t.clamp(0.0, 1.0) * FX_ONE as f64) as u32
+    }
+
+    #[inline]
+    fn lerp_u8_fixed24(a: u8, b: u8, w: u32) -> u8 {
+        let d = b as i32 - a as i32;
+        let n = ((a as u32) << FX_BITS)
+            .wrapping_add((d as u32).wrapping_mul(w))
+            .wrapping_add(FX_HALF);
+        (n >> FX_BITS) as u8
+    }
+
+    #[inline]
+    fn lerp_u8_fixed24_t(a: u8, b: u8, t: f64) -> u8 {
+        lerp_u8_fixed24(a, b, fixed_weight(t))
+    }
+
+    #[inline]
+    fn bilinear_mix_fixed24(
+        p00: [u8; 4],
+        p10: [u8; 4],
+        p01: [u8; 4],
+        p11: [u8; 4],
+        tx: f64,
+        ty: f64,
+    ) -> [u8; 4] {
+        let wx = fixed_weight(tx);
+        let wy = fixed_weight(ty);
+        let mut out = [0u8; 4];
+        for c in 0..4 {
+            let a = lerp_u8_fixed24(p00[c], p10[c], wx);
+            let b = lerp_u8_fixed24(p01[c], p11[c], wx);
+            out[c] = lerp_u8_fixed24(a, b, wy);
+        }
+        out
+    }
+
+    #[test]
+    fn lerp_u8_unit_matches_reference_for_unit_interval() {
+        let mut ts = special_ts();
+        for k in 0..=64 {
+            ts.push(k as f64 / 64.0);
+        }
+        let unit_ts: Vec<f64> = ts
+            .iter()
+            .copied()
+            .filter(|&t| (0.0..1.0).contains(&t))
+            .collect();
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                for &t in &unit_ts {
+                    assert_eq!(
+                        lerp_u8_unit(a, b, t),
+                        lerp_u8(a, b, t),
+                        "a={a} b={b} t={t}"
+                    );
+                }
+            }
+        }
+        for &(a, b) in &parity_pairs() {
+            for k in 0..=4096 {
+                let t = k as f64 / 4096.0;
+                if t >= 1.0 {
+                    continue;
+                }
+                assert_eq!(
+                    lerp_u8_unit(a, b, t),
+                    lerp_u8(a, b, t),
+                    "dense a={a} b={b} t={t}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bilinear_mix_fast_path_matches_reference() {
+        fn reference(
+            p00: [u8; 4],
+            p10: [u8; 4],
+            p01: [u8; 4],
+            p11: [u8; 4],
+            tx: f64,
+            ty: f64,
+        ) -> [u8; 4] {
+            let mut out = [0u8; 4];
+            for c in 0..4 {
+                let a = lerp_u8(p00[c], p10[c], tx);
+                let b = lerp_u8(p01[c], p11[c], tx);
+                out[c] = lerp_u8(a, b, ty);
+            }
+            out
+        }
+        let ts = [
+            -1.0,
+            -0.5,
+            0.0,
+            0.25,
+            0.5f64.next_down(),
+            0.5,
+            0.5f64.next_up(),
+            0.999_999_999_999_999_9,
+            1.0,
+            1.25,
+            2.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let mut state = 0x0bad_f00d_dead_beefu64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        for &tx in &ts {
+            for &ty in &ts {
+                let mut p = [[0u8; 4]; 4];
+                for px in p.iter_mut() {
+                    for b in px.iter_mut() {
+                        *b = (next() >> 33) as u8;
+                    }
+                }
+                assert_eq!(
+                    bilinear_mix(p[0], p[1], p[2], p[3], tx, ty),
+                    reference(p[0], p[1], p[2], p[3], tx, ty),
+                    "tx={tx} ty={ty}"
+                );
+            }
+        }
+        for _ in 0..10_000 {
+            let mut p = [[0u8; 4]; 4];
+            for px in p.iter_mut() {
+                for b in px.iter_mut() {
+                    *b = (next() >> 33) as u8;
+                }
+            }
+            let tx = (next() >> 11) as f64 / (1u64 << 53) as f64;
+            let ty = (next() >> 11) as f64 / (1u64 << 53) as f64;
+            assert_eq!(
+                bilinear_mix(p[0], p[1], p[2], p[3], tx, ty),
+                reference(p[0], p[1], p[2], p[3], tx, ty),
+                "random tx={tx} ty={ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_point_bilinear_parity_report() {
+        let mut ts = special_ts();
+        for k in 0..=64 {
+            ts.push(k as f64 / 64.0);
+        }
+        let mut total = 0u64;
+        let mut diff = 0u64;
+        let mut max_diff = 0i32;
+        let mut examples = Vec::new();
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                for &t in &ts {
+                    let f64 = lerp_u8(a, b, t);
+                    let fx = lerp_u8_fixed24_t(a, b, t);
+                    total += 1;
+                    if f64 != fx {
+                        diff += 1;
+                        let d = (f64 as i32 - fx as i32).abs();
+                        max_diff = max_diff.max(d);
+                        if examples.len() < 8 {
+                            examples.push((a, b, t, f64, fx));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            max_diff <= 1,
+            "fixed-point lerp differs by more than 1 LSB: {max_diff}"
+        );
+        assert!(diff > 0, "fixed-point lerp unexpectedly bit-identical");
+        let pairs = parity_pairs();
+        let mut dense_total = 0u64;
+        let mut dense_diff = 0u64;
+        let mut dense_max = 0i32;
+        for &(a, b) in &pairs {
+            for k in 0..=100_000 {
+                let t = k as f64 / 100_000.0;
+                if t >= 1.0 {
+                    continue;
+                }
+                let f64 = lerp_u8(a, b, t);
+                let fx = lerp_u8_fixed24_t(a, b, t);
+                dense_total += 1;
+                if f64 != fx {
+                    dense_diff += 1;
+                    dense_max = dense_max.max((f64 as i32 - fx as i32).abs());
+                }
+            }
+        }
+        assert!(
+            dense_max <= 1,
+            "dense fixed-point lerp differs by more than 1 LSB: {dense_max}"
+        );
+        let mut crit_pairs: Vec<(u8, u8)> = Vec::new();
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                let d = b as i32 - a as i32;
+                if d != 0 && d.abs() <= 16 {
+                    crit_pairs.push((a, b));
+                }
+            }
+        }
+        for &(a, b) in &pairs {
+            if (b as i32 - a as i32).abs() > 16 {
+                crit_pairs.push((a, b));
+            }
+        }
+        let mut crit_total = 0u64;
+        let mut crit_diff = 0u64;
+        let mut crit_max = 0i32;
+        for &(a, b) in &crit_pairs {
+            let d = b as i32 - a as i32;
+            let ad = d.abs();
+            for k in 0..ad {
+                let t0 = (k as f64 + 0.5) / ad as f64;
+                if t0 >= 1.0 {
+                    continue;
+                }
+                for t in [t0.next_down(), t0, t0.next_up()] {
+                    let f64 = lerp_u8(a, b, t);
+                    let fx = lerp_u8_fixed24_t(a, b, t);
+                    crit_total += 1;
+                    if f64 != fx {
+                        crit_diff += 1;
+                        crit_max = crit_max.max((f64 as i32 - fx as i32).abs());
+                    }
+                }
+            }
+        }
+        assert!(
+            crit_max <= 1,
+            "critical fixed-point lerp differs by more than 1 LSB: {crit_max}"
+        );
+        let mut mix_total = 0u64;
+        let mut mix_diff = 0u64;
+        let mut mix_max = 0i32;
+        let mut state = 0xfeed_face_cafe_beefu64;
+        for _ in 0..100_000 {
+            let mut p = [[0u8; 4]; 4];
+            for px in p.iter_mut() {
+                for b in px.iter_mut() {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    *b = (state >> 33) as u8;
+                }
+            }
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let tx = (state >> 11) as f64 / (1u64 << 53) as f64;
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let ty = (state >> 11) as f64 / (1u64 << 53) as f64;
+            let f64 = bilinear_mix(p[0], p[1], p[2], p[3], tx, ty);
+            let fx = bilinear_mix_fixed24(p[0], p[1], p[2], p[3], tx, ty);
+            mix_total += 1;
+            if f64 != fx {
+                mix_diff += 1;
+                for c in 0..4 {
+                    mix_max = mix_max.max((f64[c] as i32 - fx[c] as i32).abs());
+                }
+            }
+        }
+        assert!(
+            mix_max <= 1,
+            "fixed-point bilinear mix differs by more than 1 LSB: {mix_max}"
+        );
+        assert_eq!(lerp_u8(1, 0, 0.5f64.next_up()), 0);
+        assert_eq!(lerp_u8_fixed24_t(1, 0, 0.5f64.next_up()), 1);
+        assert_eq!(lerp_u8(1, 2, 0.5f64.next_down()), 2);
+        assert_eq!(lerp_u8_fixed24_t(1, 2, 0.5f64.next_down()), 1);
+        assert_eq!(lerp_u8(0, 3, 1.0 / 6.0), 1);
+        assert_eq!(lerp_u8_fixed24_t(0, 3, 1.0 / 6.0), 0);
+        assert_eq!(lerp_u8(0, 255, 0.5), 128);
+        assert_eq!(lerp_u8_fixed24_t(0, 255, 0.5), 128);
+        println!(
+            "fixed-point 24-bit parity: rep total={total} diff={diff} ({:.4}%) max={max_diff}; dense total={dense_total} diff={dense_diff} ({:.4}%) max={dense_max}; critical total={crit_total} diff={crit_diff} ({:.4}%) max={crit_max}; mix total={mix_total} diff={mix_diff} ({:.4}%) max={mix_max}",
+            diff as f64 * 100.0 / total as f64,
+            dense_diff as f64 * 100.0 / dense_total as f64,
+            crit_diff as f64 * 100.0 / crit_total as f64,
+            mix_diff as f64 * 100.0 / mix_total as f64,
+        );
+        for (a, b, t, f64, fx) in examples {
+            println!("  example a={a} b={b} t={t:.17e} f64={f64} fixed={fx}");
+        }
+    }
+
+    #[test]
+    #[ignore = "timing harness; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_bilinear_mix() {
+        use std::time::Instant;
+        fn saturating(
+            p00: [u8; 4],
+            p10: [u8; 4],
+            p01: [u8; 4],
+            p11: [u8; 4],
+            tx: f64,
+            ty: f64,
+        ) -> [u8; 4] {
+            let mut out = [0u8; 4];
+            for c in 0..4 {
+                let a = lerp_u8(p00[c], p10[c], tx);
+                let b = lerp_u8(p01[c], p11[c], tx);
+                out[c] = lerp_u8(a, b, ty);
+            }
+            out
+        }
+        let n = 1_000_000usize;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        let mut pixels = vec![[[0u8; 4]; 4]; n];
+        for p in pixels.iter_mut() {
+            for px in p.iter_mut() {
+                for b in px.iter_mut() {
+                    *b = (next() >> 33) as u8;
+                }
+            }
+        }
+        let mut ts = vec![0.0f64; n];
+        for t in ts.iter_mut() {
+            *t = (next() >> 11) as f64 / (1u64 << 53) as f64;
+        }
+        let ty = 0.37f64;
+        let mut acc = 0u64;
+        for (name, f) in [
+            (
+                "saturating_f64",
+                saturating as fn([u8; 4], [u8; 4], [u8; 4], [u8; 4], f64, f64) -> [u8; 4],
+            ),
+            ("unchecked_f64", bilinear_mix),
+        ] {
+            let mut best = f64::INFINITY;
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let mut a = 0u64;
+                for i in 0..n {
+                    let p = &pixels[i];
+                    let o = f(p[0], p[1], p[2], p[3], ts[i], ty);
+                    a = a.wrapping_add(o[0] as u64 + o[1] as u64 + o[2] as u64 + o[3] as u64);
+                }
+                let d = t0.elapsed().as_secs_f64();
+                acc = acc.wrapping_add(a);
+                if d < best {
+                    best = d;
+                }
+            }
+            println!("{name}: {:.2} ns/sample", best * 1e9 / n as f64);
+        }
+        println!("acc={acc}");
     }
 
     #[test]
