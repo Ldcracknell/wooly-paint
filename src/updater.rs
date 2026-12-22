@@ -393,6 +393,7 @@ fn verify_download_sha256(bytes: &[u8], checksum_text: &str, asset_name: &str) -
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn archive_path_is_safe_binary(path: &str, expected_name: &str) -> bool {
     if path.is_empty() || path.contains('\0') {
         return false;
