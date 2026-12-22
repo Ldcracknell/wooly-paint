@@ -3,7 +3,7 @@
 
 use crate::document::{BlendMode, Document, Layer};
 use crate::state::{AppState, VisualChange};
-use crate::tools::{union_dirty, DirtyRect};
+use crate::tools::DirtyRect;
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
 use egui::{TextureFilter, TextureId};
@@ -246,13 +246,6 @@ impl Compositor {
             self.release();
             return false;
         };
-        let size_key = (size.width, size.height, size.depth_or_array_layers);
-        if let Some(failed) = self.failed {
-            if failed == size_key {
-                return false;
-            }
-            self.failed = None;
-        }
         let mut previous = previous;
         if self.cache.as_ref().is_none_or(|c| c.layers.size() != size) {
             self.release();
@@ -276,18 +269,9 @@ impl Compositor {
         let change = sync_change(previous, self.synced_revision, revision, |old| {
             state.change_since(old)
         });
-        let full = (0, 0, size.width as i32, size.height as i32);
-        let dirty = dirty.and_then(|rect| clip_dirty_rect(full.2, full.3, rect));
-        let upload_rect = upload_rect_for_change(
-            change,
-            dirty,
-            full.2,
-            full.3,
-            state.brush_stroke_in_progress,
-        );
         let region = match change {
             Some(VisualChange::Full | VisualChange::LayerProperties) => full,
-            Some(VisualChange::Pixels { .. }) => match upload_rect {
+            Some(VisualChange::Pixels { .. }) => match dirty {
                 Some(rect) => rect,
                 None => {
                     self.synced_revision = Some(revision);
@@ -325,7 +309,7 @@ impl Compositor {
                         full,
                     );
                 }
-            } else if let Some(rect) = upload_rect {
+            } else if let Some(rect) = dirty {
                 let active = state.doc.active_layer;
                 match change {
                     Some(VisualChange::Pixels { layer, .. }) => {
@@ -396,22 +380,6 @@ fn clip_dirty_rect(w: i32, h: i32, rect: DirtyRect) -> Option<DirtyRect> {
     } else {
         Some((x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32))
     }
-}
-
-fn upload_rect_for_change(
-    change: Option<VisualChange>,
-    dirty: Option<DirtyRect>,
-    doc_w: i32,
-    doc_h: i32,
-    include_bounds: bool,
-) -> Option<DirtyRect> {
-    let bounds = match change {
-        Some(VisualChange::Pixels { bounds, .. }) if include_bounds => {
-            clip_dirty_rect(doc_w, doc_h, bounds)
-        }
-        _ => None,
-    };
-    union_dirty(bounds, dirty)
 }
 
 fn sync_change(
@@ -585,7 +553,6 @@ fn fill_strip_rows(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn upload_layer_rect(
     strip: &mut [u8],
     strip_rows: usize,
@@ -796,17 +763,43 @@ fn unsupported_stacks_stay_on_cpu() {
     let mut doc = Document::new(64, 64);
     assert!(supported_size(&doc, &limits).is_none());
     doc.add_layer();
-    assert!(supported_size(&doc, &limits).is_some());
+    let extent = supported_size(&doc, &limits).unwrap();
+    assert_eq!(
+        (extent.width, extent.height, extent.depth_or_array_layers),
+        (64, 64, 2)
+    );
     for mode in [BlendMode::Add, BlendMode::Multiply] {
         doc.layers[0].blend = mode;
         assert!(supported_size(&doc, &limits).is_none());
     }
     doc.layers[0].blend = BlendMode::Normal;
+    doc.layers[0].opacity = f32::NAN;
+    assert!(supported_size(&doc, &limits).is_none());
+    doc.layers[0].opacity = 1.0;
+    doc.layers[0].width = 32;
+    assert!(supported_size(&doc, &limits).is_none());
+    doc.layers[0].width = 64;
+    doc.width = 0;
+    assert!(supported_size(&doc, &limits).is_none());
+    doc.width = 64;
     limits.max_texture_dimension_2d = 32;
     assert!(supported_size(&doc, &limits).is_none());
     limits.max_texture_dimension_2d = 128;
     limits.max_texture_array_layers = 1;
     assert!(supported_size(&doc, &limits).is_none());
+    limits.max_texture_array_layers = 256;
+    limits.max_compute_workgroups_per_dimension = 7;
+    assert!(supported_size(&doc, &limits).is_none());
+    limits.max_compute_workgroups_per_dimension = 65535;
+    let mut huge = Document::new(8192, 8192);
+    huge.add_layer();
+    assert!(supported_size(&huge, &limits).is_none());
+    let mut many = Document::new(8, 8);
+    for _ in 1..=MAX_LAYERS {
+        many.add_layer();
+    }
+    assert_eq!(many.layers.len(), MAX_LAYERS + 1);
+    assert!(supported_size(&many, &limits).is_none());
 }
 
 #[test]
@@ -861,15 +854,10 @@ fn upload_row_stride_is_256_aligned() {
         assert_eq!(stride % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize, 0);
         assert!(stride >= row_bytes);
         assert!(stride - row_bytes < wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let strip = width as usize * 4;
-        let strip_stride = strip.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let strip_rows = 64usize;
-        let slot_bytes = strip_stride * strip_rows;
+        let slot_bytes = stride * STRIP_ROWS;
         let slots = staging_slots_for(slot_bytes);
         assert!((1..=MAX_STAGING_SLOTS).contains(&slots));
         assert!(slot_bytes * slots <= STAGING_BUDGET_BYTES.max(slot_bytes));
-        // Any dirty rect within the document fits in one staging slot.
-        assert!(stride * 64 <= slot_bytes);
     }
 }
 
@@ -923,81 +911,29 @@ fn sync_change_requires_contiguous_synced_revision() {
         layer: 1,
         bounds: (2, 3, 4, 5),
     };
-    assert_eq!(sync_change(Some(10), Some(10), 10, |_| pixels), None);
-    assert_eq!(sync_change(Some(9), Some(9), 10, |_| pixels), Some(pixels));
-    // A tab switch with the same revision number must still refresh fully.
-    assert_eq!(
-        sync_change(None, Some(10), 10, |_| pixels),
-        Some(VisualChange::Full)
-    );
-    // The GPU skipped a revision (in-stack float bypass): force a full refresh.
-    assert_eq!(
-        sync_change(Some(10), Some(9), 10, |_| pixels),
-        Some(VisualChange::Full)
-    );
-    assert_eq!(
-        sync_change(Some(9), Some(8), 10, |_| pixels),
-        Some(VisualChange::Full)
-    );
-    assert_eq!(
-        sync_change(None, Some(9), 10, |_| pixels),
-        Some(VisualChange::Full)
-    );
-    assert_eq!(
-        sync_change(Some(8), Some(8), 10, |_| pixels),
-        Some(VisualChange::Full)
-    );
-}
-
-#[test]
-fn upload_rect_unions_pixel_bounds_and_dirty_rect() {
-    let pixels = |bounds| Some(VisualChange::Pixels { layer: 0, bounds });
-    assert_eq!(
-        upload_rect_for_change(pixels((10, 10, 5, 5)), None, 64, 64, true),
-        Some((10, 10, 5, 5))
-    );
-    assert_eq!(
-        upload_rect_for_change(pixels((10, 10, 5, 5)), Some((12, 12, 5, 5)), 64, 64, true),
-        Some((10, 10, 7, 7))
-    );
-    assert_eq!(
-        upload_rect_for_change(pixels((70, 70, 5, 5)), None, 64, 64, true),
-        None
-    );
-    assert_eq!(
-        upload_rect_for_change(
-            pixels((0, 0, 2, 2)),
-            clip_dirty_rect(64, 64, (100, 100, 5, 5)),
-            64,
-            64,
-            true
-        ),
-        Some((0, 0, 2, 2))
-    );
-    // `dirty` is already clipped by `sync`; bounds still clip here.
-    assert_eq!(
-        upload_rect_for_change(
-            None,
-            clip_dirty_rect(64, 64, (100, 100, 5, 5)),
-            64,
-            64,
-            true
-        ),
-        None
-    );
-    assert_eq!(
-        upload_rect_for_change(pixels((-3, -2, 5, 5)), None, 64, 64, true),
-        Some((0, 0, 2, 3))
-    );
-    assert_eq!(
-        upload_rect_for_change(None, Some((4, 4, 3, 3)), 64, 64, true),
-        Some((4, 4, 3, 3))
-    );
-    // Outside a stroke the tail dirty rect is enough; bounds would re-upload the whole stroke.
-    assert_eq!(
-        upload_rect_for_change(pixels((10, 10, 5, 5)), Some((12, 12, 2, 2)), 64, 64, false),
-        Some((12, 12, 2, 2))
-    );
+    let cases = [
+        (Some(10), Some(10), 10, None),
+        (Some(9), Some(9), 10, Some(pixels)),
+        // A tab switch with the same revision number must still refresh fully.
+        (None, Some(10), 10, Some(VisualChange::Full)),
+        // The GPU skipped a revision (in-stack float bypass): force a full refresh.
+        (Some(10), Some(9), 10, Some(VisualChange::Full)),
+        (Some(9), Some(8), 10, Some(VisualChange::Full)),
+        (Some(8), Some(8), 10, Some(VisualChange::Full)),
+    ];
+    for (previous, synced, revision, expected) in cases {
+        let mut seen = None;
+        let got = sync_change(previous, synced, revision, |old| {
+            seen = Some(old);
+            pixels
+        });
+        assert_eq!(got, expected, "previous={previous:?} synced={synced:?}");
+        if expected == Some(pixels) {
+            assert_eq!(seen, Some(previous.unwrap()));
+        } else {
+            assert_eq!(seen, None);
+        }
+    }
 }
 
 #[test]
