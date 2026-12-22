@@ -5,6 +5,7 @@ use super::widgets;
 use crate::assets_embed::{IconAtlas, UiIcon};
 use crate::palette::NEW_PALETTE_DROPDOWN_LABEL;
 use crate::state::{AppState, ColorSlot};
+use egui::load::SizedTexture;
 use egui::{
     Color32, ColorImage, CornerRadius, PointerButton, Sense, Stroke, StrokeKind, TextureOptions, Vec2,
 };
@@ -26,6 +27,13 @@ const ROW_GAP: f32 = 6.0;
 const DRAG_W: f32 = 38.0;
 const CHECKER_LIGHT: Color32 = Color32::from_rgb(158, 158, 158);
 const CHECKER_DARK: Color32 = Color32::from_rgb(97, 97, 97);
+const CHECKER_TEX: usize = 32;
+const DEFAULT_FG: [u8; 4] = [0, 0, 0, 255];
+const DEFAULT_BG: [u8; 4] = [255, 255, 255, 255];
+const DEFAULT_FG_HSV: (f64, f64, f64) = (0.0, 0.0, 0.0);
+const DEFAULT_BG_HSV: (f64, f64, f64) = (0.0, 0.0, 1.0);
+const BAR_TEX_NAMES: [&str; 4] = ["wooly_bar_0", "wooly_bar_1", "wooly_bar_2", "wooly_bar_3"];
+const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ColorMode {
@@ -42,7 +50,6 @@ pub enum ColorPanelAction {
     PersistSettings,
 }
 
-#[derive(Clone)]
 pub struct ColorPanelState {
     pub mode: ColorMode,
     fg_hsv: (f64, f64, f64),
@@ -50,6 +57,7 @@ pub struct ColorPanelState {
     last_synced_fg: [u8; 4],
     last_synced_bg: [u8; 4],
     hex_buf: String,
+    hex_shown: [u8; 4],
     hex_editing: bool,
     hex_edit_start: Option<[u8; 4]>,
     sv_texture: Option<egui::TextureHandle>,
@@ -57,6 +65,9 @@ pub struct ColorPanelState {
     bar_textures: [Option<(SliderGradient, egui::TextureHandle)>; 4],
     checker_texture: Option<egui::TextureHandle>,
     dragging_swatch: Option<usize>,
+    drag_tile_rects: Vec<egui::Rect>,
+    drag_row_rects: Vec<egui::Rect>,
+    palette_name_cache: String,
     #[cfg(test)]
     last_fg_rect: egui::Rect,
     #[cfg(test)]
@@ -71,23 +82,18 @@ pub struct ColorPanelState {
     last_used_rect: egui::Rect,
 }
 
-impl Default for ColorPanelState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ColorPanelState {
     pub fn new() -> Self {
-        let fg = [0, 0, 0, 255];
-        let bg = [255, 255, 255, 255];
+        let mut hex_buf = String::with_capacity(9);
+        write_hex(&mut hex_buf, DEFAULT_FG);
         Self {
             mode: ColorMode::Hsv,
-            fg_hsv: (0.0, 0.0, 0.0),
-            bg_hsv: (0.0, 0.0, 1.0),
-            last_synced_fg: fg,
-            last_synced_bg: bg,
-            hex_buf: format_hex(fg),
+            fg_hsv: DEFAULT_FG_HSV,
+            bg_hsv: DEFAULT_BG_HSV,
+            last_synced_fg: DEFAULT_FG,
+            last_synced_bg: DEFAULT_BG,
+            hex_buf,
+            hex_shown: DEFAULT_FG,
             hex_editing: false,
             hex_edit_start: None,
             sv_texture: None,
@@ -95,6 +101,9 @@ impl ColorPanelState {
             bar_textures: [None, None, None, None],
             checker_texture: None,
             dragging_swatch: None,
+            drag_tile_rects: Vec::new(),
+            drag_row_rects: Vec::new(),
+            palette_name_cache: String::new(),
             #[cfg(test)]
             last_fg_rect: egui::Rect::NOTHING,
             #[cfg(test)]
@@ -161,7 +170,11 @@ impl ColorPanelState {
             self.last_synced_bg = state.bg;
         }
         if !self.hex_editing {
-            self.hex_buf = format_hex(active_rgba(state));
+            let active = active_rgba(state);
+            if active != self.hex_shown {
+                write_hex(&mut self.hex_buf, active);
+                self.hex_shown = active;
+            }
         }
     }
 
@@ -171,23 +184,23 @@ impl ColorPanelState {
         std::mem::swap(&mut self.last_synced_fg, &mut self.last_synced_bg);
         self.hex_editing = false;
         self.hex_edit_start = None;
-        self.hex_buf = format_hex(active_rgba(state));
+        let active = active_rgba(state);
+        write_hex(&mut self.hex_buf, active);
+        self.hex_shown = active;
     }
 
     pub fn reset_default_colors(&mut self, state: &mut AppState) {
-        state.fg = [0, 0, 0, 255];
-        state.bg = [255, 255, 255, 255];
-        self.fg_hsv = (0.0, 0.0, 0.0);
-        self.bg_hsv = (0.0, 0.0, 1.0);
+        state.fg = DEFAULT_FG;
+        state.bg = DEFAULT_BG;
+        self.fg_hsv = DEFAULT_FG_HSV;
+        self.bg_hsv = DEFAULT_BG_HSV;
         self.last_synced_fg = state.fg;
         self.last_synced_bg = state.bg;
         self.hex_editing = false;
         self.hex_edit_start = None;
-        self.hex_buf = format_hex(active_rgba(state));
-    }
-
-    pub fn push_recent_color(state: &mut AppState, color: [u8; 4]) {
-        crate::palette::push_recent_color(&mut state.recent_colors, color);
+        let active = active_rgba(state);
+        write_hex(&mut self.hex_buf, active);
+        self.hex_shown = active;
     }
 
     fn active_hsv(&self, state: &AppState) -> (f64, f64, f64) {
@@ -216,8 +229,9 @@ impl ColorPanelState {
                 self.last_synced_bg = rgba;
             }
         }
-        if slot == state.picker_target && !self.hex_editing {
-            self.hex_buf = format_hex(rgba);
+        if slot == state.picker_target && !self.hex_editing && self.hex_shown != rgba {
+            write_hex(&mut self.hex_buf, rgba);
+            self.hex_shown = rgba;
         }
     }
 
@@ -253,16 +267,6 @@ impl ColorPanelState {
         self.set_slot_rgba(state, slot, rgba, hsv);
     }
 
-    /// Apply a parsed hex color to the active picker slot, preserving alpha when omitted.
-    pub fn apply_hex_input(&mut self, state: &mut AppState, text: &str) -> bool {
-        let current = active_rgba(state);
-        let Some(parsed) = parse_hex_color(text, current[3]) else {
-            return false;
-        };
-        self.apply_rgba_to_slot(state, state.picker_target, parsed);
-        true
-    }
-
     pub fn show_color_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -272,7 +276,6 @@ impl ColorPanelState {
     ) -> ColorPanelAction {
         self.sync_from_state(state);
         self.ensure_checker_texture(ui.ctx());
-        let mut action = ColorPanelAction::None;
 
         let content_w = ui.available_width().floor().max(120.0);
         ui.set_max_width(content_w);
@@ -315,10 +318,7 @@ impl ColorPanelState {
         ui.add_space(4.0);
 
         // 6. Palette header row (dropdown + manage button).
-        action = merge_action(
-            action,
-            self.palette_header_row(ui, state, atlas, theme, content_w),
-        );
+        let mut action = self.palette_header_row(ui, state, atlas, theme, content_w);
 
         // 7. Scrollable palette swatch grid filling all remaining vertical height.
         let (cols, swatch) = palette_grid_metrics(content_w);
@@ -338,7 +338,7 @@ impl ColorPanelState {
             .show(ui, |ui| {
                 let grid_w = ui.available_width().floor().max(120.0);
                 ui.set_max_width(grid_w);
-                let (pal_action, _) = self.palette_swatch_grid(ui, state, theme, grid_w);
+                let pal_action = self.palette_swatch_grid(ui, state, theme, grid_w);
                 action = merge_action(action, pal_action);
             });
 
@@ -370,7 +370,10 @@ impl ColorPanelState {
         theme: &ThemeColors,
         content_w: f32,
     ) {
-        let checker = self.checker_texture.clone();
+        let checker = self
+            .checker_texture
+            .as_ref()
+            .map(|t| SizedTexture::new(t.id(), Vec2::splat(CHECKER_TEX as f32)));
         ui.allocate_ui_with_layout(
             Vec2::new(content_w, 40.0),
             egui::Layout::left_to_right(egui::Align::Center),
@@ -408,7 +411,7 @@ impl ColorPanelState {
                     state.bg,
                     state.picker_target == ColorSlot::Right,
                     bg_hovered,
-                    checker.as_ref(),
+                    checker,
                     theme,
                 );
 
@@ -431,21 +434,29 @@ impl ColorPanelState {
                     state.fg,
                     state.picker_target == ColorSlot::Left,
                     fg_hovered,
-                    checker.as_ref(),
+                    checker,
                     theme,
                 );
 
                 if fg_click.clicked() {
                     state.picker_target = ColorSlot::Left;
                     self.hex_editing = false;
-                    self.hex_buf = format_hex(state.fg);
+                    write_hex(&mut self.hex_buf, state.fg);
+                    self.hex_shown = state.fg;
                 } else if bg_click.clicked() {
                     state.picker_target = ColorSlot::Right;
                     self.hex_editing = false;
-                    self.hex_buf = format_hex(state.bg);
+                    write_hex(&mut self.hex_buf, state.bg);
+                    self.hex_shown = state.bg;
                 }
-                fg_click.on_hover_text(format!("Foreground  {}", format_hex(state.fg)));
-                bg_click.on_hover_text(format!("Background  {}", format_hex(state.bg)));
+                fg_click.on_hover_ui(|ui| {
+                    ui.set_max_width(ui.spacing().tooltip_width);
+                    ui.label(format!("Foreground  {}", format_hex(state.fg)));
+                });
+                bg_click.on_hover_ui(|ui| {
+                    ui.set_max_width(ui.spacing().tooltip_width);
+                    ui.label(format!("Background  {}", format_hex(state.bg)));
+                });
 
                 if widgets::icon_button(ui, atlas, theme, UiIcon::Swap, false, "Swap FG/BG (X)")
                     .clicked()
@@ -499,10 +510,12 @@ impl ColorPanelState {
 
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if edit.lost_focus() || (edit.has_focus() && enter) {
-                    let text = self.hex_buf.clone();
-                    self.commit_hex_input(state, &text);
+                    self.commit_hex_input(state);
                 }
-                edit.on_hover_text("Hex color (#RRGGBB or #RRGGBBAA)");
+                edit.on_hover_ui(|ui| {
+                    ui.set_max_width(ui.spacing().tooltip_width);
+                    ui.label("Hex color (#RRGGBB or #RRGGBBAA)");
+                });
             },
         );
     }
@@ -522,11 +535,15 @@ impl ColorPanelState {
             |ui| {
                 ui.spacing_mut().item_spacing.x = ROW_GAP;
                 state.palette_book.clamp_active();
-                let active_name = state.palette_book.active_palette().name.clone();
+                let active_name = state.palette_book.active_palette().name.as_str();
+                if self.palette_name_cache.as_str() != active_name {
+                    self.palette_name_cache.clear();
+                    self.palette_name_cache.push_str(active_name);
+                }
                 let combo_w = (ui.available_width() - 28.0 - ROW_GAP).max(48.0);
                 let mut selected = state.palette_book.active;
-                let combo = egui::ComboBox::from_id_salt("palette_dropdown")
-                    .selected_text(active_name)
+                egui::ComboBox::from_id_salt("palette_dropdown")
+                    .selected_text(self.palette_name_cache.as_str())
                     .width(combo_w)
                     .truncate()
                     .show_ui(ui, |ui| {
@@ -545,7 +562,6 @@ impl ColorPanelState {
                     state.palette_book.active = selected;
                     action = ColorPanelAction::PersistSettings;
                 }
-                let _ = combo;
 
                 if widgets::icon_button(
                     ui,
@@ -575,10 +591,9 @@ impl ColorPanelState {
         state: &mut AppState,
         theme: &ThemeColors,
         content_w: f32,
-    ) -> (ColorPanelAction, f32) {
-        state.palette_book.clamp_active();
+    ) -> ColorPanelAction {
         let active_pal = state.palette_book.active;
-        let colors = state.palette_book.active_colors().to_vec();
+        let colors = state.palette_book.active_colors();
         let mut picked = None;
         let mut remove_idx = None;
         let mut append = false;
@@ -586,13 +601,21 @@ impl ColorPanelState {
         let (cols, swatch) = palette_grid_metrics(content_w);
         let total_items = colors.len() + 1;
         let rows = total_items.div_ceil(cols);
-        let mut tile_rects: Vec<egui::Rect> = Vec::with_capacity(colors.len());
+        let checker = self
+            .checker_texture
+            .as_ref()
+            .map(|t| SizedTexture::new(t.id(), Vec2::splat(CHECKER_TEX as f32)));
+        let mut row_rects = std::mem::take(&mut self.drag_row_rects);
+        row_rects.clear();
+        let mut tile_rects = std::mem::take(&mut self.drag_tile_rects);
+        tile_rects.clear();
 
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = PALETTE_GAP;
             for r in 0..rows {
                 let (row_rect, _) =
                     ui.allocate_exact_size(Vec2::new(content_w, swatch), Sense::hover());
+                row_rects.push(row_rect);
                 for c in 0..cols {
                     let idx = r * cols + c;
                     if idx >= total_items {
@@ -607,7 +630,6 @@ impl ColorPanelState {
                     let tile_rect =
                         egui::Rect::from_min_max(egui::pos2(x0, row_rect.top()), egui::pos2(x1, row_rect.bottom()));
                     if idx < colors.len() {
-                        tile_rects.push(tile_rect);
                         let color = colors[idx];
                         let id = ui.scope_id().with(("pal_swatch", idx));
                         let (slot, middle_clicked, start_drag) = paint_palette_swatch_in_rect(
@@ -616,7 +638,7 @@ impl ColorPanelState {
                             tile_rect,
                             color,
                             3.0,
-                            self.checker_texture.as_ref(),
+                            checker,
                             theme,
                         );
                         if let Some(slot) = slot {
@@ -632,11 +654,35 @@ impl ColorPanelState {
                         let id = ui.scope_id().with("pal_plus_tile");
                         let plus = paint_plus_tile_in_rect(ui, id, tile_rect, theme);
                         append = plus.clicked();
-                        plus.on_hover_text("Add current color to palette");
+                        plus.on_hover_ui(|ui| {
+                            ui.set_max_width(ui.spacing().tooltip_width);
+                            ui.label("Add current color to palette");
+                        });
                     }
                 }
             }
         });
+
+        if self.dragging_swatch.is_some() {
+            for (r, row_rect) in row_rects.iter().enumerate() {
+                for c in 0..cols {
+                    let idx = r * cols + c;
+                    if idx >= colors.len() {
+                        break;
+                    }
+                    let x0 = row_rect.left() + c as f32 * (swatch + PALETTE_GAP);
+                    let x1 = if c + 1 == cols {
+                        row_rect.right()
+                    } else {
+                        x0 + swatch
+                    };
+                    tile_rects.push(egui::Rect::from_min_max(
+                        egui::pos2(x0, row_rect.top()),
+                        egui::pos2(x1, row_rect.bottom()),
+                    ));
+                }
+            }
+        }
 
         if let Some(from) = self.dragging_swatch {
             if from >= tile_rects.len() {
@@ -667,6 +713,11 @@ impl ColorPanelState {
                 }
             }
         }
+        if self.dragging_swatch.is_none() {
+            tile_rects.clear();
+        }
+        self.drag_tile_rects = tile_rects;
+        self.drag_row_rects = row_rects;
 
         if let Some(idx) = remove_idx {
             self.dragging_swatch = None;
@@ -686,9 +737,9 @@ impl ColorPanelState {
             persist = true;
         }
         if persist {
-            (ColorPanelAction::PersistSettings, swatch)
+            ColorPanelAction::PersistSettings
         } else {
-            (ColorPanelAction::None, swatch)
+            ColorPanelAction::None
         }
     }
 
@@ -696,20 +747,23 @@ impl ColorPanelState {
         state.picker_target = slot;
         self.apply_rgba_to_slot(state, slot, color);
         if slot == ColorSlot::Left {
-            Self::push_recent_color(state, color);
+            crate::palette::push_recent_color(&mut state.recent_colors, color);
         }
     }
 
-    fn commit_hex_input(&mut self, state: &mut AppState, text: &str) {
+    fn commit_hex_input(&mut self, state: &mut AppState) {
         let target = state.picker_target;
         let start = self.hex_edit_start.take();
-        if self.apply_hex_input(state, text)
-            && target == ColorSlot::Left
-            && start.is_some_and(|before| state.fg != before)
-        {
-            Self::push_recent_color(state, state.fg);
+        let current_alpha = active_rgba(state)[3];
+        if let Some(parsed) = parse_hex_color(&self.hex_buf, current_alpha) {
+            self.apply_rgba_to_slot(state, target, parsed);
+            if target == ColorSlot::Left && start.is_some_and(|before| state.fg != before) {
+                crate::palette::push_recent_color(&mut state.recent_colors, state.fg);
+            }
         }
-        self.hex_buf = format_hex(active_rgba(state));
+        let active = active_rgba(state);
+        write_hex(&mut self.hex_buf, active);
+        self.hex_shown = active;
         self.hex_editing = false;
     }
 
@@ -963,7 +1017,7 @@ impl ColorPanelState {
             self.last_sv_rect = rect;
         }
         if let Some(tex) = self.sv_texture.as_ref() {
-            egui::Image::from_texture(tex)
+            egui::Image::from_texture(SizedTexture::new(tex.id(), Vec2::splat(SV_TEX as f32)))
                 .fit_to_exact_size(rect.size())
                 .corner_radius(6.0)
                 .paint_at(ui, rect);
@@ -1023,11 +1077,10 @@ impl ColorPanelState {
         if self.checker_texture.is_some() {
             return;
         }
-        const SIZE: usize = 32;
         const CELL: usize = 4;
-        let mut pixels = Vec::with_capacity(SIZE * SIZE);
-        for y in 0..SIZE {
-            for x in 0..SIZE {
+        let mut pixels = Vec::with_capacity(CHECKER_TEX * CHECKER_TEX);
+        for y in 0..CHECKER_TEX {
+            for x in 0..CHECKER_TEX {
                 let c = if ((x / CELL) + (y / CELL)) & 1 == 0 {
                     CHECKER_LIGHT
                 } else {
@@ -1036,7 +1089,7 @@ impl ColorPanelState {
                 pixels.push(c);
             }
         }
-        let image = ColorImage::new([SIZE, SIZE], pixels);
+        let image = ColorImage::new([CHECKER_TEX, CHECKER_TEX], pixels);
         self.checker_texture =
             Some(ctx.load_texture("wooly_swatch_checker", image, TextureOptions::NEAREST));
     }
@@ -1045,24 +1098,13 @@ impl ColorPanelState {
         if self.sv_texture.is_some() && (self.sv_hue - hue).abs() < 1e-6 {
             return;
         }
-        let mut pixels = Vec::with_capacity(SV_TEX * SV_TEX);
-        let denom = (SV_TEX - 1) as f64;
-        for y in 0..SV_TEX {
-            let v = 1.0 - y as f64 / denom;
-            for x in 0..SV_TEX {
-                let s = x as f64 / denom;
-                let rgb = hsv_to_rgb(hue, s, v);
-                pixels.push(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-            }
+        let image = sv_square_image(hue);
+        if let Some(tex) = &mut self.sv_texture {
+            tex.set(image, TextureOptions::LINEAR);
+        } else {
+            self.sv_texture =
+                Some(ctx.load_texture("wooly_sv_square", image, TextureOptions::LINEAR));
         }
-        let image = ColorImage::new([SV_TEX, SV_TEX], pixels);
-        upsert_texture(
-            ctx,
-            &mut self.sv_texture,
-            "wooly_sv_square",
-            image,
-            TextureOptions::LINEAR,
-        );
         self.sv_hue = hue;
     }
 
@@ -1074,11 +1116,12 @@ impl ColorPanelState {
         rgba: [u8; 4],
     ) -> &egui::TextureHandle {
         let gradient = SliderGradient::new(kind, hsv, rgba);
-        let slot = &mut self.bar_textures[slider_texture_slot(kind)];
+        let slot_idx = slider_texture_slot(kind);
+        let slot = &mut self.bar_textures[slot_idx];
         let (cached, texture) = slot.get_or_insert_with(|| {
             let image = slider_bar_image(gradient);
             let texture =
-                ctx.load_texture(slider_texture_name(kind), image, TextureOptions::LINEAR);
+                ctx.load_texture(BAR_TEX_NAMES[slot_idx], image, TextureOptions::LINEAR);
             (gradient, texture)
         });
         if *cached != gradient {
@@ -1098,10 +1141,13 @@ impl ColorPanelState {
         theme: &ThemeColors,
     ) {
         let tex = self.slider_texture(ui.ctx(), kind, hsv, rgba);
-        egui::Image::from_texture(tex)
-            .fit_to_exact_size(rect.size())
-            .corner_radius(SLIDER_RADIUS)
-            .paint_at(ui, rect);
+        egui::Image::from_texture(SizedTexture::new(
+            tex.id(),
+            Vec2::new(BAR_TEX_W as f32, BAR_TEX_H as f32),
+        ))
+        .fit_to_exact_size(rect.size())
+        .corner_radius(SLIDER_RADIUS)
+        .paint_at(ui, rect);
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(SLIDER_RADIUS),
@@ -1122,6 +1168,10 @@ impl ColorPanelState {
         let top_y = ui.next_widget_position().y;
         widgets::section_label(ui, theme, "LAST USED");
         let recents = &state.recent_colors;
+        let checker = self
+            .checker_texture
+            .as_ref()
+            .map(|t| SizedTexture::new(t.id(), Vec2::splat(CHECKER_TEX as f32)));
         let mut picked = None;
         let cols = ((content_w + PALETTE_GAP) / (swatch + PALETTE_GAP))
             .floor()
@@ -1155,7 +1205,7 @@ impl ColorPanelState {
                         tile_rect,
                         color,
                         3.0,
-                        self.checker_texture.as_ref(),
+                        checker,
                         theme,
                     ) {
                         picked = Some((slot, color));
@@ -1261,17 +1311,25 @@ fn rgba_color(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
 
-pub fn format_hex(c: [u8; 4]) -> String {
-    if c[3] == 255 {
-        format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
-    } else {
-        format!("#{:02X}{:02X}{:02X}{:02X}", c[0], c[1], c[2], c[3])
+fn write_hex(buf: &mut String, c: [u8; 4]) {
+    buf.clear();
+    buf.push('#');
+    let bytes = if c[3] == 255 { &c[..3] } else { &c[..] };
+    for &b in bytes {
+        buf.push(HEX_DIGITS[(b >> 4) as usize] as char);
+        buf.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
     }
+}
+
+fn format_hex(c: [u8; 4]) -> String {
+    let mut s = String::with_capacity(9);
+    write_hex(&mut s, c);
+    s
 }
 
 /// Parse `#RGB` / `#RGBA` / `#RRGGBB` / `#RRGGBBAA` (hash optional). Extra tokens ignored.
 /// When alpha digits are omitted, `preserve_alpha` is kept.
-pub fn parse_hex_color(text: &str, preserve_alpha: u8) -> Option<[u8; 4]> {
+fn parse_hex_color(text: &str, preserve_alpha: u8) -> Option<[u8; 4]> {
     let line = text.trim();
     if line.is_empty() {
         return None;
@@ -1283,7 +1341,7 @@ pub fn parse_hex_color(text: &str, preserve_alpha: u8) -> Option<[u8; 4]> {
     crate::palette::parse_hex_color_digits(digits.as_bytes(), preserve_alpha)
 }
 
-pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
     let r = r as f64 / 255.0;
     let g = g as f64 / 255.0;
     let b = b as f64 / 255.0;
@@ -1304,7 +1362,7 @@ pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
     (h, s, v)
 }
 
-pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> [u8; 3] {
+fn hsv_to_rgb(h: f64, s: f64, v: f64) -> [u8; 3] {
     let h = h.rem_euclid(360.0);
     let s = s.clamp(0.0, 1.0);
     let v = v.clamp(0.0, 1.0);
@@ -1347,19 +1405,53 @@ fn paint_rounded_checkerboard(
     ui: &egui::Ui,
     rect: egui::Rect,
     radius: u8,
-    checker: Option<&egui::TextureHandle>,
+    checker: Option<SizedTexture>,
 ) {
     let Some(tex) = checker else {
         return;
     };
     let uv = egui::Rect::from_min_max(
         egui::pos2(0.0, 0.0),
-        egui::pos2((rect.width() / 32.0).min(1.0), (rect.height() / 32.0).min(1.0)),
+        egui::pos2(
+            (rect.width() / CHECKER_TEX as f32).min(1.0),
+            (rect.height() / CHECKER_TEX as f32).min(1.0),
+        ),
     );
     egui::Image::from_texture(tex)
         .uv(uv)
         .corner_radius(CornerRadius::same(radius))
         .paint_at(ui, rect);
+}
+
+fn paint_swatch_base(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    color: [u8; 4],
+    radius: u8,
+    checker: Option<SizedTexture>,
+    border: Color32,
+) {
+    if color[3] < 255 {
+        paint_rounded_checkerboard(ui, rect, radius, checker);
+    }
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(radius), rgba_color(color));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+}
+
+fn clicked_slot(resp: &egui::Response) -> Option<ColorSlot> {
+    if resp.clicked() {
+        Some(ColorSlot::Left)
+    } else if resp.secondary_clicked() {
+        Some(ColorSlot::Right)
+    } else {
+        None
+    }
 }
 
 fn paint_slot_swatch(
@@ -1368,25 +1460,15 @@ fn paint_slot_swatch(
     color: [u8; 4],
     active: bool,
     hovered: bool,
-    checker: Option<&egui::TextureHandle>,
+    checker: Option<SizedTexture>,
     theme: &ThemeColors,
 ) {
-    if color[3] < 255 {
-        paint_rounded_checkerboard(ui, rect, 4, checker);
-    }
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(4), rgba_color(color));
     let border = if hovered {
         theme.text_secondary
     } else {
         theme.border_strong
     };
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, border),
-        StrokeKind::Inside,
-    );
+    paint_swatch_base(ui, rect, color, 4, checker, border);
     if active {
         ui.painter().rect_stroke(
             rect.expand(1.0),
@@ -1403,29 +1485,12 @@ fn paint_palette_swatch_in_rect(
     rect: egui::Rect,
     color: [u8; 4],
     radius: f32,
-    checker: Option<&egui::TextureHandle>,
+    checker: Option<SizedTexture>,
     theme: &ThemeColors,
 ) -> (Option<ColorSlot>, bool, bool) {
     let resp = ui.interact(rect, id, Sense::click_and_drag());
-    let r = radius as u8;
-    if color[3] < 255 {
-        paint_rounded_checkerboard(ui, rect, r, checker);
-    }
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(r), rgba_color(color));
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(r),
-        Stroke::new(1.0, theme.border_subtle),
-        StrokeKind::Inside,
-    );
-    let slot = if resp.clicked() {
-        Some(ColorSlot::Left)
-    } else if resp.secondary_clicked() {
-        Some(ColorSlot::Right)
-    } else {
-        None
-    };
+    paint_swatch_base(ui, rect, color, radius as u8, checker, theme.border_subtle);
+    let slot = clicked_slot(&resp);
     let middle_clicked = resp.middle_clicked();
     let start_drag = resp.dragged_by(PointerButton::Primary)
         && ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
@@ -1447,29 +1512,12 @@ fn paint_swatch_in_rect(
     rect: egui::Rect,
     color: [u8; 4],
     radius: f32,
-    checker: Option<&egui::TextureHandle>,
+    checker: Option<SizedTexture>,
     theme: &ThemeColors,
 ) -> Option<ColorSlot> {
     let resp = ui.interact(rect, id, Sense::click());
-    let r = radius as u8;
-    if color[3] < 255 {
-        paint_rounded_checkerboard(ui, rect, r, checker);
-    }
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(r), rgba_color(color));
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(r),
-        Stroke::new(1.0, theme.border_subtle),
-        StrokeKind::Inside,
-    );
-    let slot = if resp.clicked() {
-        Some(ColorSlot::Left)
-    } else if resp.secondary_clicked() {
-        Some(ColorSlot::Right)
-    } else {
-        None
-    };
+    paint_swatch_base(ui, rect, color, radius as u8, checker, theme.border_subtle);
+    let slot = clicked_slot(&resp);
     resp.on_hover_ui(|ui| {
         ui.label(format_hex(color));
     });
@@ -1505,16 +1553,52 @@ fn paint_plus_tile_in_rect(
     resp
 }
 
-fn upsert_texture(
-    ctx: &egui::Context,
-    slot: &mut Option<egui::TextureHandle>,
-    name: &str,
-    image: ColorImage,
-    options: TextureOptions,
-) {
-    match slot {
-        Some(tex) => tex.set(image, options),
-        None => *slot = Some(ctx.load_texture(name, image, options)),
+/// `x.round().clamp(0.0, 255.0) as u8` for non-negative `x` without a libm call.
+#[inline]
+fn round_u8(x: f64) -> u8 {
+    let y = x + 0.5;
+    let mut r = y as u32;
+    if x < r as f64 - 0.5 {
+        r -= 1;
+    }
+    r.min(255) as u8
+}
+
+fn sv_square_image(hue: f64) -> ColorImage {
+    let pure = pure_hue_rgb(hue);
+    let mut pixels = Vec::with_capacity(SV_TEX * SV_TEX);
+    let denom = (SV_TEX - 1) as f64;
+    for y in 0..SV_TEX {
+        let v = 1.0 - y as f64 / denom;
+        for x in 0..SV_TEX {
+            let s = x as f64 / denom;
+            let c = v * s;
+            let m = v - c;
+            pixels.push(Color32::from_rgb(
+                round_u8((c * pure[0] + m) * 255.0),
+                round_u8((c * pure[1] + m) * 255.0),
+                round_u8((c * pure[2] + m) * 255.0),
+            ));
+        }
+    }
+    ColorImage::new([SV_TEX, SV_TEX], pixels)
+}
+
+fn pure_hue_rgb(h: f64) -> [f64; 3] {
+    let h = h.rem_euclid(360.0);
+    let x = 1.0 - ((h / 60.0) % 2.0 - 1.0).abs();
+    if h < 60.0 {
+        [1.0, x, 0.0]
+    } else if h < 120.0 {
+        [x, 1.0, 0.0]
+    } else if h < 180.0 {
+        [0.0, 1.0, x]
+    } else if h < 240.0 {
+        [0.0, x, 1.0]
+    } else if h < 300.0 {
+        [x, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, x]
     }
 }
 
@@ -1527,22 +1611,29 @@ fn slider_texture_slot(kind: SliderKind) -> usize {
     }
 }
 
-fn slider_texture_name(kind: SliderKind) -> &'static str {
-    match kind {
-        SliderKind::Hue | SliderKind::Red => "wooly_bar_0",
-        SliderKind::Sat | SliderKind::Green => "wooly_bar_1",
-        SliderKind::Val | SliderKind::Blue => "wooly_bar_2",
-        SliderKind::Alpha => "wooly_bar_3",
-    }
-}
-
 fn slider_bar_image(gradient: SliderGradient) -> ColorImage {
-    let mut pixels = Vec::with_capacity(BAR_TEX_W * BAR_TEX_H);
     let denom = (BAR_TEX_W - 1) as f64;
-    for y in 0..BAR_TEX_H {
-        for x in 0..BAR_TEX_W {
+    let mut pixels = Vec::with_capacity(BAR_TEX_W * BAR_TEX_H);
+    let mut row0 = [Color32::TRANSPARENT; BAR_TEX_W];
+    for (x, slot) in row0.iter_mut().enumerate() {
+        let t = x as f64 / denom;
+        *slot = slider_bar_pixel(gradient, t, x, 0);
+    }
+    if matches!(gradient, SliderGradient::Alpha(_)) {
+        let mut row1 = [Color32::TRANSPARENT; BAR_TEX_W];
+        for (x, slot) in row1.iter_mut().enumerate() {
             let t = x as f64 / denom;
-            pixels.push(slider_bar_pixel(gradient, t, x, y));
+            *slot = slider_bar_pixel(gradient, t, x, 4);
+        }
+        for _ in 0..4 {
+            pixels.extend_from_slice(&row0);
+        }
+        for _ in 0..4 {
+            pixels.extend_from_slice(&row1);
+        }
+    } else {
+        for _ in 0..BAR_TEX_H {
+            pixels.extend_from_slice(&row0);
         }
     }
     ColorImage::new([BAR_TEX_W, BAR_TEX_H], pixels)
@@ -1608,6 +1699,32 @@ fn paint_slider_thumb(ui: &mut egui::Ui, rect: egui::Rect, t: f32, theme: &Theme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reference_sv_square(hue: f64) -> Vec<Color32> {
+        let denom = (SV_TEX - 1) as f64;
+        let mut pixels = Vec::with_capacity(SV_TEX * SV_TEX);
+        for y in 0..SV_TEX {
+            let v = 1.0 - y as f64 / denom;
+            for x in 0..SV_TEX {
+                let s = x as f64 / denom;
+                let rgb = hsv_to_rgb(hue, s, v);
+                pixels.push(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            }
+        }
+        pixels
+    }
+
+    fn reference_slider_bar_image(gradient: SliderGradient) -> Vec<Color32> {
+        let mut pixels = Vec::with_capacity(BAR_TEX_W * BAR_TEX_H);
+        let denom = (BAR_TEX_W - 1) as f64;
+        for y in 0..BAR_TEX_H {
+            for x in 0..BAR_TEX_W {
+                let t = x as f64 / denom;
+                pixels.push(slider_bar_pixel(gradient, t, x, y));
+            }
+        }
+        pixels
+    }
 
     #[test]
     fn slider_uploads_follow_gradient_inputs_and_mode_switches() {
@@ -1719,11 +1836,15 @@ mod tests {
         state.fg = [10, 20, 30, 77];
         let mut panel = ColorPanelState::new();
         panel.sync_from_state(&state);
-        assert!(panel.apply_hex_input(&mut state, "#112233"));
+        let parsed = parse_hex_color("#112233", state.fg[3]).unwrap();
+        let target = state.picker_target;
+        panel.apply_rgba_to_slot(&mut state, target, parsed);
         assert_eq!(state.fg, [0x11, 0x22, 0x33, 77]);
-        assert!(!panel.apply_hex_input(&mut state, "nope"));
+        assert_eq!(parse_hex_color("nope", state.fg[3]), None);
         assert_eq!(state.fg, [0x11, 0x22, 0x33, 77]);
-        assert!(panel.apply_hex_input(&mut state, "#aabbccdd"));
+        let parsed = parse_hex_color("#aabbccdd", state.fg[3]).unwrap();
+        let target = state.picker_target;
+        panel.apply_rgba_to_slot(&mut state, target, parsed);
         assert_eq!(state.fg, [0xaa, 0xbb, 0xcc, 0xdd]);
     }
 
@@ -1989,46 +2110,411 @@ mod tests {
 
         // Focus + blur without editing: no recent entry.
         panel.hex_edit_start = Some(state.fg);
-        panel.commit_hex_input(&mut state, "#0A141E");
+        panel.hex_buf = "#0A141E".to_string();
+        panel.commit_hex_input(&mut state);
         assert!(state.recent_colors.is_empty());
+        assert_eq!(panel.hex_buf, "#0A141E");
 
         // Editing the foreground to a new color records it.
         panel.hex_edit_start = Some(state.fg);
-        panel.commit_hex_input(&mut state, "#112233");
+        panel.hex_buf = "#112233".to_string();
+        panel.commit_hex_input(&mut state);
         assert_eq!(state.fg, [0x11, 0x22, 0x33, 255]);
         assert_eq!(state.recent_colors, vec![[0x11, 0x22, 0x33, 255]]);
+        assert_eq!(panel.hex_buf, "#112233");
 
         // Committing the unchanged value again does not record it.
         state.recent_colors.clear();
         panel.hex_edit_start = Some(state.fg);
-        panel.commit_hex_input(&mut state, "#112233");
+        panel.hex_buf = "#112233".to_string();
+        panel.commit_hex_input(&mut state);
         assert!(state.recent_colors.is_empty());
 
         // Background edits never enter LAST USED.
         state.picker_target = ColorSlot::Right;
         panel.hex_edit_start = Some(state.bg);
-        panel.commit_hex_input(&mut state, "#AABBCC");
+        panel.hex_buf = "#AABBCC".to_string();
+        panel.commit_hex_input(&mut state);
         assert_eq!(state.bg, [0xaa, 0xbb, 0xcc, 255]);
         assert!(state.recent_colors.is_empty());
+        assert_eq!(panel.hex_buf, "#AABBCC");
 
-        // Invalid input is ignored.
+        // Invalid input is ignored and the field reverts to the active color.
         state.picker_target = ColorSlot::Left;
         panel.hex_edit_start = Some(state.fg);
-        panel.commit_hex_input(&mut state, "nope");
+        panel.hex_buf = "#nope".to_string();
+        panel.commit_hex_input(&mut state);
         assert!(state.recent_colors.is_empty());
+        assert_eq!(panel.hex_buf, "#112233");
     }
 
     #[test]
-    fn recent_colors_newest_first_deduped_capped() {
+    fn pick_swatch_records_foreground_recent_history() {
         let mut state = AppState::new();
+        let mut panel = ColorPanelState::new();
         for i in 0..10u8 {
-            ColorPanelState::push_recent_color(&mut state, [i, 0, 0, 255]);
+            panel.pick_swatch(&mut state, ColorSlot::Left, [i, 0, 0, 255]);
         }
         assert_eq!(state.recent_colors.len(), 8);
         assert_eq!(state.recent_colors[0], [9, 0, 0, 255]);
-        ColorPanelState::push_recent_color(&mut state, [5, 0, 0, 255]);
+        panel.pick_swatch(&mut state, ColorSlot::Left, [5, 0, 0, 255]);
         assert_eq!(state.recent_colors[0], [5, 0, 0, 255]);
         assert_eq!(state.recent_colors.len(), 8);
+    }
+
+    #[test]
+    fn round_u8_matches_f64_round() {
+        for i in 0..=2550u32 {
+            let x = i as f64 * 0.1;
+            assert_eq!(round_u8(x), x.round().clamp(0.0, 255.0) as u8, "x={x}");
+        }
+        for x in [
+            0.0,
+            0.49999999999999994,
+            0.5,
+            0.5000000000000001,
+            127.5,
+            254.5,
+            254.99999999999997,
+            255.0,
+        ] {
+            assert_eq!(round_u8(x), x.round().clamp(0.0, 255.0) as u8, "x={x}");
+        }
+    }
+
+    #[test]
+    fn sv_square_image_matches_hsv_to_rgb_reference() {
+        let mut hues: Vec<f64> = (0..72).map(|i| i as f64 * 5.0).collect();
+        hues.extend([
+            1e-9, 59.999, 60.0, 90.0, 119.999, 179.999, 239.5, 240.0, 299.999, 359.9, 360.0,
+            -30.0, 450.0, 123.456,
+        ]);
+        for hue in hues {
+            let image = sv_square_image(hue);
+            assert_eq!(image.resolution(), [SV_TEX, SV_TEX]);
+            assert_eq!(
+                image.pixels(),
+                reference_sv_square(hue).as_slice(),
+                "sv square mismatch at hue {hue}"
+            );
+        }
+    }
+
+    #[test]
+    fn slider_bar_image_matches_reference_pixel_grid() {
+        let gradients = [
+            SliderGradient::Hue,
+            SliderGradient::Sat {
+                hue: 123.0,
+                value: 0.7,
+            },
+            SliderGradient::Val {
+                hue: 240.0,
+                saturation: 0.4,
+            },
+            SliderGradient::Red(10, 20),
+            SliderGradient::Green(30, 40),
+            SliderGradient::Blue(50, 60),
+            SliderGradient::Alpha([12, 34, 56]),
+            SliderGradient::Alpha([255, 255, 255]),
+            SliderGradient::Alpha([0, 0, 0]),
+        ];
+        for gradient in gradients {
+            let image = slider_bar_image(gradient);
+            assert_eq!(image.resolution(), [BAR_TEX_W, BAR_TEX_H]);
+            let expected = reference_slider_bar_image(gradient);
+            if let Some(i) = image
+                .pixels()
+                .iter()
+                .zip(expected.iter())
+                .position(|(a, b)| a != b)
+            {
+                panic!(
+                    "gradient mismatch at pixel {i} (x={}, y={}): got {:?}, expected {:?}",
+                    i % BAR_TEX_W,
+                    i / BAR_TEX_W,
+                    image.pixels()[i],
+                    expected[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_hex_matches_format_hex_and_reuses_capacity() {
+        let colors = [
+            [0, 0, 0, 255],
+            [255, 255, 255, 255],
+            [10, 20, 30, 255],
+            [10, 20, 30, 40],
+            [0xab, 0xcd, 0xef, 0],
+        ];
+        let mut buf = String::with_capacity(9);
+        for c in colors {
+            write_hex(&mut buf, c);
+            assert_eq!(buf, format_hex(c));
+            assert_eq!(
+                buf,
+                if c[3] == 255 {
+                    format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+                } else {
+                    format!("#{:02X}{:02X}{:02X}{:02X}", c[0], c[1], c[2], c[3])
+                }
+            );
+        }
+        let cap_after = buf.capacity();
+        assert!(cap_after <= 9);
+        for i in 0..1000u32 {
+            let c = [
+                (i & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                ((i * 7) & 0xff) as u8,
+                if i % 2 == 0 { 255 } else { (i & 0xff) as u8 },
+            ];
+            write_hex(&mut buf, c);
+            let expected = if c[3] == 255 {
+                format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+            } else {
+                format!("#{:02X}{:02X}{:02X}{:02X}", c[0], c[1], c[2], c[3])
+            };
+            assert_eq!(buf, expected);
+            assert_eq!(buf.capacity(), cap_after);
+        }
+    }
+
+    #[test]
+    fn sync_updates_hex_only_when_active_rgba_changes() {
+        let mut state = AppState::new();
+        state.fg = [10, 20, 30, 255];
+        state.bg = [40, 50, 60, 128];
+        state.picker_target = ColorSlot::Left;
+        let mut panel = ColorPanelState::new();
+        panel.sync_from_state(&state);
+        assert_eq!(panel.hex_buf, "#0A141E");
+
+        // Repeated sync with unchanged state keeps the cached string.
+        panel.sync_from_state(&state);
+        assert_eq!(panel.hex_buf, "#0A141E");
+
+        state.fg = [1, 2, 3, 4];
+        panel.sync_from_state(&state);
+        assert_eq!(panel.hex_buf, "#01020304");
+
+        // External change while editing must not clobber user text.
+        panel.hex_editing = true;
+        panel.hex_buf = "#ABCDEF".to_string();
+        state.fg = [9, 9, 9, 255];
+        panel.sync_from_state(&state);
+        assert_eq!(panel.hex_buf, "#ABCDEF");
+        panel.hex_editing = false;
+        panel.sync_from_state(&state);
+        assert_eq!(panel.hex_buf, "#090909");
+
+        // set_slot_rgba updates the active hex buffer in place.
+        panel.set_slot_rgba(&mut state, ColorSlot::Left, [7, 8, 9, 255], (0.0, 0.0, 0.0));
+        assert_eq!(panel.hex_buf, "#070809");
+        panel.set_slot_rgba(&mut state, ColorSlot::Right, [1, 2, 3, 255], (0.0, 0.0, 0.0));
+        assert_eq!(panel.hex_buf, "#070809");
+    }
+
+    #[test]
+    fn palette_swatch_grid_reuses_drag_rects_and_clears_when_idle() {
+        let ctx = egui::Context::default();
+        let theme = ThemeColors::dark();
+        let mut panel = ColorPanelState::new();
+        let mut state = AppState::new();
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [0, 0, 255, 255];
+        state.palette_book.entries[0].colors = vec![red, green, blue];
+        state.palette_book.active = 0;
+
+        let content_w = 200.0;
+        let (_cols, swatch) = palette_grid_metrics(content_w);
+        let tile_center = |idx: usize| -> egui::Pos2 {
+            egui::pos2(idx as f32 * (swatch + PALETTE_GAP) + swatch * 0.5, swatch * 0.5)
+        };
+        let mut time = 0.0;
+        let mut run = |panel: &mut ColorPanelState,
+                       state: &mut AppState,
+                       events: Vec<egui::Event>| {
+            run_ui_step(
+                &ctx,
+                &mut time,
+                egui::vec2(content_w, 80.0),
+                events,
+                |ui| {
+                    let _ = panel.palette_swatch_grid(ui, state, &theme, content_w);
+                },
+            );
+        };
+
+        run(&mut panel, &mut state, vec![]);
+        assert!(panel.drag_tile_rects.is_empty());
+        assert_eq!(panel.drag_row_rects.len(), 1);
+        let row_cap = panel.drag_row_rects.capacity();
+
+        let p0 = tile_center(0);
+        run(
+            &mut panel,
+            &mut state,
+            press_events(p0, egui::PointerButton::Primary),
+        );
+        let p1 = egui::pos2(p0.x, p0.y + 8.0);
+        run(&mut panel, &mut state, vec![egui::Event::PointerMoved(p1)]);
+        assert_eq!(panel.dragging_swatch, Some(0));
+        assert_eq!(panel.drag_tile_rects.len(), 3);
+        assert_eq!(panel.drag_row_rects.len(), 1);
+        let tile_cap = panel.drag_tile_rects.capacity();
+        assert!(tile_cap >= 3);
+
+        let p2 = tile_center(2);
+        run(&mut panel, &mut state, vec![egui::Event::PointerMoved(p2)]);
+        assert_eq!(panel.drag_tile_rects.len(), 3);
+        run(
+            &mut panel,
+            &mut state,
+            release_events(p2, egui::PointerButton::Primary),
+        );
+        assert_eq!(state.palette_book.active_colors(), &[green, blue, red]);
+        assert!(panel.drag_tile_rects.is_empty());
+        // Reused buffers keep their allocation across frames.
+        assert!(panel.drag_row_rects.capacity() >= row_cap);
+        assert!(panel.drag_tile_rects.capacity() >= tile_cap);
+    }
+
+    #[test]
+    fn palette_header_caches_active_palette_name() {
+        let ctx = egui::Context::default();
+        let theme = ThemeColors::dark();
+        let mut panel = ColorPanelState::new();
+        let mut state = AppState::new();
+        let mut atlas = IconAtlas::new();
+        let content_w = 200.0;
+        let mut time = 0.0;
+        let mut run = |panel: &mut ColorPanelState,
+                       state: &mut AppState,
+                       atlas: &mut IconAtlas| {
+            run_ui_step(
+                &ctx,
+                &mut time,
+                egui::vec2(content_w, 80.0),
+                vec![],
+                |ui| {
+                    let _ = panel.palette_header_row(ui, state, atlas, &theme, content_w);
+                },
+            );
+        };
+        run(&mut panel, &mut state, &mut atlas);
+        assert_eq!(panel.palette_name_cache, "Default");
+
+        state.palette_book.active = 1;
+        run(&mut panel, &mut state, &mut atlas);
+        assert_eq!(panel.palette_name_cache, "Pico-8");
+
+        assert!(state.palette_book.rename(1, "Retro"));
+        run(&mut panel, &mut state, &mut atlas);
+        assert_eq!(panel.palette_name_cache, "Retro");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_sv_and_slider_generation() {
+        let hues = 100;
+        let mut sink = 0u64;
+        let start = std::time::Instant::now();
+        for i in 0..hues {
+            let image = sv_square_image(i as f64 * 3.6);
+            sink += image.as_raw()[0] as u64;
+        }
+        let new_sv = start.elapsed() / hues;
+        let start = std::time::Instant::now();
+        for i in 0..hues {
+            let pixels = reference_sv_square(i as f64 * 3.6);
+            sink += pixels[0].r() as u64;
+        }
+        let old_sv = start.elapsed() / hues;
+        println!(
+            "sv_square_image: old {} ns/image, new {} ns/image ({sink})",
+            old_sv.as_nanos(),
+            new_sv.as_nanos()
+        );
+
+        let gradients = [
+            ("Hue", SliderGradient::Hue),
+            (
+                "Sat",
+                SliderGradient::Sat {
+                    hue: 120.0,
+                    value: 1.0,
+                },
+            ),
+            (
+                "Val",
+                SliderGradient::Val {
+                    hue: 120.0,
+                    saturation: 0.5,
+                },
+            ),
+            ("Alpha", SliderGradient::Alpha([12, 34, 56])),
+        ];
+        for (name, gradient) in gradients {
+            let iters = 1000;
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                let image = slider_bar_image(gradient);
+                sink += image.as_raw()[0] as u64;
+            }
+            let new_avg = start.elapsed() / iters;
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                let pixels = reference_slider_bar_image(gradient);
+                sink += pixels[0].r() as u64;
+            }
+            let old_avg = start.elapsed() / iters;
+            println!(
+                "slider_bar_image[{name}]: old {} ns/image, new {} ns/image",
+                old_avg.as_nanos(),
+                new_avg.as_nanos()
+            );
+        }
+
+        let hex_iters = 100_000u32;
+        let start = std::time::Instant::now();
+        for i in 0..hex_iters {
+            let c = [
+                (i & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                ((i * 3) & 0xff) as u8,
+                if i % 2 == 0 { 255 } else { (i & 0xff) as u8 },
+            ];
+            let s = if c[3] == 255 {
+                format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+            } else {
+                format!("#{:02X}{:02X}{:02X}{:02X}", c[0], c[1], c[2], c[3])
+            };
+            sink += s.len() as u64;
+        }
+        let old_hex = start.elapsed() / hex_iters;
+        let mut buf = String::with_capacity(9);
+        let start = std::time::Instant::now();
+        for i in 0..hex_iters {
+            let c = [
+                (i & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                ((i * 3) & 0xff) as u8,
+                if i % 2 == 0 { 255 } else { (i & 0xff) as u8 },
+            ];
+            write_hex(&mut buf, c);
+            sink += buf.len() as u64;
+        }
+        let new_hex = start.elapsed() / hex_iters;
+        println!(
+            "hex format: old {} ns/op, new {} ns/op",
+            old_hex.as_nanos(),
+            new_hex.as_nanos()
+        );
+        assert!(sink != u64::MAX);
     }
 
     #[test]
@@ -2049,27 +2535,21 @@ mod tests {
             egui::pos2(idx as f32 * (swatch + PALETTE_GAP) + swatch * 0.5, swatch * 0.5)
         };
         let mut time = 0.0;
+        let mut action = ColorPanelAction::None;
         let mut step = |panel: &mut ColorPanelState,
                         state: &mut AppState,
                         events: Vec<egui::Event>|
          -> ColorPanelAction {
-            time += 1.0 / 60.0;
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(content_w, 80.0),
-                )),
-                time: Some(time),
-                predicted_dt: 1.0 / 60.0,
+            action = ColorPanelAction::None;
+            run_ui_step(
+                &ctx,
+                &mut time,
+                egui::vec2(content_w, 80.0),
                 events,
-                ..Default::default()
-            };
-            let mut action = ColorPanelAction::None;
-            let mut out = ctx.run_ui(input, |ui| {
-                let (a, _) = panel.palette_swatch_grid(ui, state, &theme, content_w);
-                action = a;
-            });
-            out.textures_delta.clear();
+                |ui| {
+                    action = panel.palette_swatch_grid(ui, state, &theme, content_w);
+                },
+            );
             action
         };
 
@@ -2080,26 +2560,17 @@ mod tests {
         step(
             &mut panel,
             &mut state,
-            vec![
-                egui::Event::PointerMoved(p0),
-                egui::Event::PointerButton {
-                    pos: p0,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
+            press_events(p0, egui::PointerButton::Primary),
         );
-        step(&mut panel, &mut state, vec![egui::Event::PointerMoved(p2)]);
+        step(
+            &mut panel,
+            &mut state,
+            vec![egui::Event::PointerMoved(p2)],
+        );
         let a = step(
             &mut panel,
             &mut state,
-            vec![egui::Event::PointerButton {
-                pos: p2,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
+            release_events(p2, egui::PointerButton::Primary),
         );
         assert_eq!(a, ColorPanelAction::PersistSettings);
         assert_eq!(state.palette_book.active_colors(), &[green, blue, red]);
@@ -2109,25 +2580,12 @@ mod tests {
         step(
             &mut panel,
             &mut state,
-            vec![
-                egui::Event::PointerMoved(p1),
-                egui::Event::PointerButton {
-                    pos: p1,
-                    button: egui::PointerButton::Middle,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
+            press_events(p1, egui::PointerButton::Middle),
         );
         let a = step(
             &mut panel,
             &mut state,
-            vec![egui::Event::PointerButton {
-                pos: p1,
-                button: egui::PointerButton::Middle,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
+            release_events(p1, egui::PointerButton::Middle),
         );
         assert_eq!(a, ColorPanelAction::PersistSettings);
         assert_eq!(state.palette_book.active_colors(), &[green, red]);
