@@ -200,7 +200,7 @@ impl LayersPanelState {
                 if widgets::icon_button(ui, atlas, theme, UiIcon::Plus, false, "Add layer")
                     .clicked()
                 {
-                    action = self.add_layer(state);
+                    action = Self::add_layer(state);
                 }
             });
         });
@@ -277,7 +277,7 @@ impl LayersPanelState {
             Stroke::new(1.0, theme.border_subtle),
         );
         ui.add_space(4.0);
-        if let Some(next) = self.action_bar(ui, state, atlas, theme) {
+        if let Some(next) = Self::action_bar(ui, state, atlas, theme) {
             action = next;
         }
         action
@@ -547,13 +547,12 @@ impl LayersPanelState {
                     self.dragging_layer = Some(index);
                 }
                 thumb_resp.context_menu(|ui| {
-                    let flags = Self::layer_context_flags(state, index);
-                    Self::layer_context_menu(
+                    Self::row_context_menu(
                         ui,
+                        state,
                         index,
                         alpha_lock,
                         locked,
-                        flags,
                         &mut menu,
                         &mut action,
                     );
@@ -627,13 +626,12 @@ impl LayersPanelState {
                         self.dragging_layer = Some(index);
                     }
                     resp.context_menu(|ui| {
-                        let flags = Self::layer_context_flags(state, index);
-                        Self::layer_context_menu(
+                        Self::row_context_menu(
                             ui,
+                            state,
                             index,
                             alpha_lock,
                             locked,
-                            flags,
                             &mut menu,
                             &mut action,
                         );
@@ -729,6 +727,19 @@ impl LayersPanelState {
             action = Some(Self::wrap_floating_commit(state, next));
         }
         (inner.response.rect, action)
+    }
+
+    fn row_context_menu(
+        ui: &mut egui::Ui,
+        state: &AppState,
+        index: usize,
+        alpha_lock: bool,
+        locked: bool,
+        menu: &mut RowMenuState,
+        action: &mut Option<LayersAction>,
+    ) {
+        let flags = Self::layer_context_flags(state, index);
+        Self::layer_context_menu(ui, index, alpha_lock, locked, flags, menu, action);
     }
 
     fn layer_context_menu(
@@ -841,7 +852,6 @@ impl LayersPanelState {
     }
 
     fn action_bar(
-        &mut self,
         ui: &mut egui::Ui,
         state: &mut AppState,
         atlas: &mut IconAtlas,
@@ -862,14 +872,14 @@ impl LayersPanelState {
             if widgets::icon_button(ui, atlas, theme, UiIcon::Copy, false, "Duplicate layer")
                 .clicked()
             {
-                action = Some(self.duplicate_layer(state));
+                action = Some(Self::duplicate_layer(state));
             }
             let can_up = active + 1 < len;
             ui.add_enabled_ui(can_up, |ui| {
                 if widgets::icon_button(ui, atlas, theme, UiIcon::ArrowUp, false, "Move layer up")
                     .clicked()
                 {
-                    action = Some(self.move_layer_up(state));
+                    action = Some(Self::move_layer_up(state));
                 }
             });
             let can_down = active > 0;
@@ -884,14 +894,14 @@ impl LayersPanelState {
                 )
                 .clicked()
                 {
-                    action = Some(self.move_layer_down(state));
+                    action = Some(Self::move_layer_down(state));
                 }
             });
             ui.add_enabled_ui(active > 0 && !active_locked && !below_locked, |ui| {
                 if widgets::icon_button(ui, atlas, theme, UiIcon::Merge, false, "Merge down")
                     .clicked()
                 {
-                    action = Some(self.merge_down(state));
+                    action = Some(Self::merge_down(state));
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -899,7 +909,7 @@ impl LayersPanelState {
                     if widgets::icon_button(ui, atlas, theme, UiIcon::Trash, false, "Delete layer")
                         .clicked()
                     {
-                        action = Some(self.request_delete(state));
+                        action = Some(Self::request_delete(state));
                     }
                 });
             });
@@ -947,7 +957,7 @@ impl LayersPanelState {
         }
     }
 
-    fn add_layer(&mut self, state: &mut AppState) -> LayersAction {
+    fn add_layer(state: &mut AppState) -> LayersAction {
         if state.floating.is_some() {
             return Self::wrap_floating_commit(state, LayersAction::AddLayer);
         }
@@ -955,7 +965,7 @@ impl LayersPanelState {
         LayersAction::None
     }
 
-    fn duplicate_layer(&mut self, state: &mut AppState) -> LayersAction {
+    fn duplicate_layer(state: &mut AppState) -> LayersAction {
         if state.floating.is_some() {
             return Self::wrap_floating_commit(state, LayersAction::DuplicateActive);
         }
@@ -963,7 +973,7 @@ impl LayersPanelState {
         LayersAction::None
     }
 
-    fn move_layer_up(&mut self, state: &mut AppState) -> LayersAction {
+    fn move_layer_up(state: &mut AppState) -> LayersAction {
         if state.floating.is_some() {
             return Self::wrap_floating_commit(state, LayersAction::MoveLayerUp);
         }
@@ -971,7 +981,7 @@ impl LayersPanelState {
         LayersAction::None
     }
 
-    fn move_layer_down(&mut self, state: &mut AppState) -> LayersAction {
+    fn move_layer_down(state: &mut AppState) -> LayersAction {
         if state.floating.is_some() {
             return Self::wrap_floating_commit(state, LayersAction::MoveLayerDown);
         }
@@ -979,7 +989,7 @@ impl LayersPanelState {
         LayersAction::None
     }
 
-    fn merge_down(&mut self, state: &mut AppState) -> LayersAction {
+    fn merge_down(state: &mut AppState) -> LayersAction {
         if state.floating.is_some() {
             return Self::wrap_floating_commit(state, LayersAction::MergeDownActive);
         }
@@ -987,7 +997,7 @@ impl LayersPanelState {
         LayersAction::None
     }
 
-    fn request_delete(&mut self, state: &AppState) -> LayersAction {
+    fn request_delete(state: &AppState) -> LayersAction {
         if state.doc.layers.len() <= 1 {
             return LayersAction::None;
         }
@@ -1769,6 +1779,24 @@ mod tests {
             .expect("active tab cache")
     }
 
+    fn synced_panel(state: &AppState) -> (egui::Context, LayersPanelState) {
+        let ctx = egui::Context::default();
+        let mut panel = LayersPanelState::new();
+        panel.sync_thumbnails(&ctx, state);
+        (ctx, panel)
+    }
+
+    fn pasted_float() -> FloatingSelection {
+        FloatingSelection::new_pasted(2, 2, vec![255u8; 16], 0.0, 0.0)
+    }
+
+    fn expect_commit_floating(action: LayersAction) -> LayersAction {
+        match action {
+            LayersAction::CommitFloatingFirst(next) => *next,
+            _ => panic!("expected CommitFloatingFirst"),
+        }
+    }
+
     #[test]
     fn thumbnail_patches_match_full_box_filter_at_edges_and_odd_sizes() {
         let ctx = egui::Context::default();
@@ -1823,9 +1851,7 @@ mod tests {
         let mut state = AppState::new();
         state.doc = Document::new(320, 200);
         state.doc.add_layer();
-        let ctx = egui::Context::default();
-        let mut panel = LayersPanelState::new();
-        panel.sync_thumbnails(&ctx, &state);
+        let (ctx, mut panel) = synced_panel(&state);
         let id = thumb_id(&panel, &state, 1);
         let id0 = thumb_id(&panel, &state, 0);
         ctx.tex_manager().write().take_delta().clear();
@@ -2325,50 +2351,29 @@ mod tests {
     #[test]
     fn commit_floating_first_carries_requested_action() {
         let mut state = stacked_state();
-        state.floating = Some(FloatingSelection::new_pasted(
-            2,
-            2,
-            vec![255u8; 16],
-            0.0,
-            0.0,
+        state.floating = Some(pasted_float());
+        assert!(matches!(
+            expect_commit_floating(LayersPanelState::add_layer(&mut state)),
+            LayersAction::AddLayer
         ));
-        let mut panel = LayersPanelState::new();
-        match panel.add_layer(&mut state) {
-            LayersAction::CommitFloatingFirst(next) => {
-                assert!(matches!(*next, LayersAction::AddLayer));
-            }
-            _ => panic!("expected CommitFloatingFirst(AddLayer)"),
-        }
-        match panel.duplicate_layer(&mut state) {
-            LayersAction::CommitFloatingFirst(next) => {
-                assert!(matches!(*next, LayersAction::DuplicateActive));
-            }
-            _ => panic!("expected CommitFloatingFirst(DuplicateActive)"),
-        }
-        match panel.merge_down(&mut state) {
-            LayersAction::CommitFloatingFirst(next) => {
-                assert!(matches!(*next, LayersAction::MergeDownActive));
-            }
-            _ => panic!("expected CommitFloatingFirst(MergeDownActive)"),
-        }
-        match panel.request_delete(&state) {
-            LayersAction::CommitFloatingFirst(next) => {
-                assert!(matches!(*next, LayersAction::RequestDeleteLayer { .. }));
-            }
-            _ => panic!("expected CommitFloatingFirst(RequestDeleteLayer)"),
-        }
+        assert!(matches!(
+            expect_commit_floating(LayersPanelState::duplicate_layer(&mut state)),
+            LayersAction::DuplicateActive
+        ));
+        assert!(matches!(
+            expect_commit_floating(LayersPanelState::merge_down(&mut state)),
+            LayersAction::MergeDownActive
+        ));
+        assert!(matches!(
+            expect_commit_floating(LayersPanelState::request_delete(&state)),
+            LayersAction::RequestDeleteLayer { .. }
+        ));
     }
 
     #[test]
     fn execute_delete_layer_commits_floating_and_rejects_locked() {
         let mut state = stacked_state();
-        state.floating = Some(FloatingSelection::new_pasted(
-            2,
-            2,
-            vec![255u8; 16],
-            0.0,
-            0.0,
-        ));
+        state.floating = Some(pasted_float());
         let owner = state.active_tab_id;
         assert!(execute_delete_layer(&mut state, owner, 1));
         assert!(state.floating.is_none());
@@ -2416,9 +2421,7 @@ mod tests {
         state.doc.layers[0].pixels[0..4].copy_from_slice(&[1, 0, 0, 255]);
         state.doc.layers[1].pixels[0..4].copy_from_slice(&[2, 0, 0, 255]);
         state.doc.layers[2].pixels[0..4].copy_from_slice(&[3, 0, 0, 255]);
-        let ctx = egui::Context::default();
-        let mut panel = LayersPanelState::new();
-        panel.sync_thumbnails(&ctx, &state);
+        let (ctx, mut panel) = synced_panel(&state);
         let ids: Vec<_> = (0..3).map(|i| thumb_id(&panel, &state, i)).collect();
         ctx.tex_manager().write().take_delta().clear();
 
