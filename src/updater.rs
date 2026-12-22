@@ -1,22 +1,33 @@
 //! Check GitHub Releases and apply self-updates (Linux x86_64 tarball, Windows x86_64 zip).
 
 use anyhow::{bail, Context, Result};
+#[cfg(any(target_os = "linux", test))]
 use flate2::read::GzDecoder;
 use semver::Version;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::ffi::OsString;
-use std::io::{Cursor, Read};
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+use std::io::Cursor;
+use std::io::Read;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(any(unix, windows))]
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::Duration;
+#[cfg(any(target_os = "linux", test))]
 use tar::Archive;
 
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+const HTTP_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_ASSET_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 150 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: u64 = 64 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 300 * 1024 * 1024;
+const COPY_BUFFER_BYTES: usize = 64 * 1024;
 #[cfg(any(windows, test))]
 const WINDOWS_WAIT_RETRIES: u32 = 60;
 
@@ -24,14 +35,14 @@ fn repo_slug() -> &'static str {
     option_env!("WOOLYPAINT_GITHUB_REPO").unwrap_or("Ldcracknell/wooly-paint")
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct GhRelease {
     tag_name: String,
     html_url: String,
     assets: Vec<GhAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct GhAsset {
     name: String,
     browser_download_url: String,
@@ -41,11 +52,9 @@ struct GhAsset {
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
     pub version: Version,
-    #[allow(dead_code)]
     pub tag_name: String,
     pub release_page_url: String,
     pub download_url: String,
-    #[allow(dead_code)]
     pub asset_name: String,
     pub checksum_url: Option<String>,
 }
@@ -136,16 +145,20 @@ fn linux_asset_compatible() -> bool {
 }
 
 fn pick_checksum_asset<'a>(assets: &'a [GhAsset], asset_name: &str) -> Option<&'a GhAsset> {
-    let sidecar = format!("{asset_name}.sha256").to_ascii_lowercase();
-    assets
-        .iter()
-        .find(|a| a.name.to_ascii_lowercase() == sidecar)
-        .or_else(|| {
-            assets.iter().find(|a| {
-                let lower = a.name.to_ascii_lowercase();
-                lower == "sha256sums.txt" || lower == "sha256sums"
-            })
-        })
+    let sidecar = format!("{asset_name}.sha256");
+    let mut fallback = None;
+    for asset in assets {
+        if asset.name.eq_ignore_ascii_case(&sidecar) {
+            return Some(asset);
+        }
+        if fallback.is_none()
+            && (asset.name.eq_ignore_ascii_case("sha256sums.txt")
+                || asset.name.eq_ignore_ascii_case("sha256sums"))
+        {
+            fallback = Some(asset);
+        }
+    }
+    fallback
 }
 
 /// `GET /repos/.../releases/latest`. Returns `Ok(None)` when unsupported or a newer release exists
@@ -168,15 +181,20 @@ pub fn check_for_update() -> Result<Option<UpdateCheckResult>> {
         "https://api.github.com/repos/{}/releases/latest",
         repo_slug()
     );
-    let release: GhRelease = http_agent()
+    let mut response = http_agent()
         .get(&url)
-        .set("Accept", "application/vnd.github+json")
-        .set("User-Agent", USER_AGENT)
-        .set("X-GitHub-Api-Version", "2022-11-28")
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .config()
+        .timeout_global(Some(HTTP_METADATA_TIMEOUT))
+        .build()
         .call()
-        .context("GitHub API request failed")?
-        .into_json()
-        .context("parse GitHub release JSON")?;
+        .context("GitHub API request failed")?;
+    let body = response
+        .body_mut()
+        .read_to_vec()
+        .context("read GitHub release JSON")?;
+    let release: GhRelease = serde_json::from_slice(&body).context("parse GitHub release JSON")?;
 
     let remote_ver = parse_release_version(&release.tag_name)?;
     let current = packaged_version();
@@ -213,15 +231,24 @@ pub fn check_for_update() -> Result<Option<UpdateCheckResult>> {
     })))
 }
 
-fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(HTTP_CONNECT_TIMEOUT)
-        .timeout(HTTP_TIMEOUT)
-        .build()
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+        ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .proxy(None)
+                .max_redirects(5)
+                .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
+                .timeout_global(Some(HTTP_ASSET_TIMEOUT))
+                .user_agent(USER_AGENT)
+                .build(),
+        )
+    });
+    &AGENT
 }
 
-fn read_with_size_cap(mut reader: impl Read, cap: u64) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
+fn read_with_size_cap(mut reader: impl Read, cap: u64, hint: Option<u64>) -> Result<Vec<u8>> {
+    let capacity = hint.unwrap_or(0).min(cap).min(usize::MAX as u64) as usize;
+    let mut buf = Vec::with_capacity(capacity);
     let mut limited = reader.by_ref().take(cap.saturating_add(1));
     limited
         .read_to_end(&mut buf)
@@ -233,142 +260,121 @@ fn read_with_size_cap(mut reader: impl Read, cap: u64) -> Result<Vec<u8>> {
 }
 
 fn download_bytes(url: &str) -> Result<Vec<u8>> {
-    download_bytes_capped(url, MAX_UPDATE_DOWNLOAD_BYTES)
+    download_bytes_capped(url, MAX_UPDATE_DOWNLOAD_BYTES, HTTP_ASSET_TIMEOUT)
 }
 
-fn download_bytes_capped(url: &str, cap: u64) -> Result<Vec<u8>> {
-    let response = http_agent()
+fn download_bytes_capped(url: &str, cap: u64, timeout: Duration) -> Result<Vec<u8>> {
+    download_bytes_capped_with_agent(http_agent(), url, cap, timeout)
+}
+
+fn download_bytes_capped_with_agent(
+    agent: &ureq::Agent,
+    url: &str,
+    cap: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let mut response = agent
         .get(url)
-        .set("User-Agent", USER_AGENT)
-        .set("Accept", "application/octet-stream")
+        .header("Accept", "application/octet-stream")
+        .config()
+        .timeout_global(Some(timeout))
+        .build()
         .call()
         .context("download release asset")?;
-    if let Some(len) = response.header("Content-Length") {
-        if let Ok(n) = len.parse::<u64>() {
-            if n > cap {
-                bail!(
-                    "release asset Content-Length {n} exceeds download size cap of {cap} bytes"
-                );
-            }
+    let content_length = response
+        .headers()
+        .get("Content-Length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if let Some(n) = content_length {
+        if n > cap {
+            bail!("release asset Content-Length {n} exceeds download size cap of {cap} bytes");
         }
     }
-    read_with_size_cap(response.into_reader(), cap)
+    read_with_size_cap(response.body_mut().as_reader(), cap, content_length)
 }
 
-fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut w = [0u32; 64];
-    for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
-        w[i] = u32::from_be_bytes(*word);
-    }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
-    }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *state;
-    for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = hh
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(K[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
-
-        hh = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
-    }
-    for (dst, add) in state.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-        *dst = dst.wrapping_add(add);
-    }
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 digest returned as lowercase hex.
-/// Streams full blocks and pads the final block(s) in a fixed 128-byte buffer.
-fn sha256_hex(data: &[u8]) -> String {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let (blocks, rem) = data.as_chunks::<64>();
-    for block in blocks {
-        sha256_compress(&mut h, block);
-    }
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let tail_len = if rem.len() < 56 { 64 } else { 128 };
-    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
-    sha256_compress(&mut h, &tail[..64]);
-    if tail_len == 128 {
-        sha256_compress(&mut h, &tail[64..128]);
-    }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{word:08x}");
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
 }
 
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+/// FIPS 180-4 SHA-256 digest returned as lowercase hex.
+#[cfg(test)]
+fn sha256_hex(data: &[u8]) -> String {
+    hex_lower(&sha256_bytes(data))
 }
 
-fn parse_expected_sha256(text: &str, asset_name: &str) -> Result<String> {
-    let lines: Vec<&str> = text
+fn parse_sha256_hex(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+fn normalize_slashes(s: &str) -> Cow<'_, str> {
+    if s.contains('\\') {
+        Cow::Owned(s.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+fn parse_expected_sha256(text: &str, asset_name: &str) -> Result<[u8; 32]> {
+    let mut lines = text
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect();
-    if lines.len() == 1 && is_sha256_hex(lines[0]) {
-        return Ok(lines[0].to_ascii_lowercase());
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let first = lines.next();
+    let second = lines.next();
+    if let Some(line) = first {
+        if second.is_none() {
+            if let Some(digest) = parse_sha256_hex(line) {
+                return Ok(digest);
+            }
+        }
     }
-    let want = asset_name.replace('\\', "/");
-    let want_base = Path::new(&want)
+    let want = normalize_slashes(asset_name);
+    let want_base = Path::new(&*want)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(asset_name);
-    for line in lines {
+    for line in first.into_iter().chain(second).chain(lines) {
         let Some((digest, rest)) = line.split_once(char::is_whitespace) else {
             continue;
         };
-        if !is_sha256_hex(digest) {
+        let Some(digest) = parse_sha256_hex(digest) else {
             continue;
-        }
+        };
         let name = rest.trim_start().strip_prefix('*').unwrap_or(rest.trim_start());
-        let norm = name.replace('\\', "/");
-        let base = Path::new(&norm)
+        if name == asset_name {
+            return Ok(digest);
+        }
+        let norm = normalize_slashes(name);
+        let base = Path::new(&*norm)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(name);
-        if name == asset_name || base == want_base {
-            return Ok(digest.to_ascii_lowercase());
+        if base == want_base {
+            return Ok(digest);
         }
     }
     bail!("no SHA-256 entry found for {asset_name}");
@@ -376,61 +382,100 @@ fn parse_expected_sha256(text: &str, asset_name: &str) -> Result<String> {
 
 fn verify_download_sha256(bytes: &[u8], checksum_text: &str, asset_name: &str) -> Result<()> {
     let expected = parse_expected_sha256(checksum_text, asset_name)?;
-    let actual = sha256_hex(bytes);
+    let actual = sha256_bytes(bytes);
     if actual != expected {
-        bail!("SHA-256 mismatch for {asset_name}: expected {expected}, got {actual}");
+        bail!(
+            "SHA-256 mismatch for {asset_name}: expected {}, got {}",
+            hex_lower(&expected),
+            hex_lower(&actual)
+        );
     }
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn archive_path_is_safe_binary(path: &str, expected_name: &str) -> bool {
     if path.is_empty() || path.contains('\0') {
         return false;
     }
-    let normalized = path.replace('\\', "/");
+    let normalized = normalize_slashes(path);
     if normalized.split('/').any(|part| part == "..") {
         return false;
     }
-    Path::new(&normalized).file_name().and_then(|n| n.to_str()) == Some(expected_name)
+    Path::new(&*normalized).file_name().and_then(|n| n.to_str()) == Some(expected_name)
 }
 
-fn copy_capped(mut reader: impl Read, dest: &Path, cap: u64) -> Result<()> {
-    let mut out = std::fs::File::create(dest).context("create extracted binary")?;
-    let written = std::io::copy(&mut reader.by_ref().take(cap.saturating_add(1)), &mut out)
-        .context("write extracted binary")?;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn write_extracted_capped(
+    mut reader: impl Read,
+    out: &mut std::fs::File,
+    cap: u64,
+) -> Result<()> {
+    let mut buf = vec![0u8; COPY_BUFFER_BYTES];
+    let mut written: u64 = 0;
+    let limit = cap.saturating_add(1);
+    loop {
+        let remaining = limit - written;
+        if remaining == 0 {
+            break;
+        }
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = reader
+            .read(&mut buf[..want])
+            .context("write extracted binary")?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n]).context("write extracted binary")?;
+        written += n as u64;
+    }
     if written > cap {
-        drop(out);
-        let _ = std::fs::remove_file(dest);
         bail!("extracted binary exceeds size cap of {cap} bytes");
     }
-    out.sync_all().context("sync extracted binary")?;
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn copy_capped(mut reader: impl Read, dest: &Path, cap: u64) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let _ = std::fs::remove_file(dest);
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .context("create extracted binary")?;
+    if let Err(err) = write_extracted_capped(&mut reader, &mut out, cap) {
+        drop(out);
+        let _ = std::fs::remove_file(dest);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn extract_linux_binary(tgz: &[u8], dest: &Path) -> Result<()> {
     extract_linux_binary_capped(tgz, dest, MAX_EXTRACTED_BINARY_BYTES)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn extract_linux_binary_capped(tgz: &[u8], dest: &Path, cap: u64) -> Result<()> {
     let dec = GzDecoder::new(Cursor::new(tgz));
     let mut archive = Archive::new(dec);
     for entry in archive.entries().context("read tarball")? {
         let mut entry = entry.context("tar entry")?;
         let path = entry.path().context("tar path")?;
-        let path_str = path.to_string_lossy();
-        if !archive_path_is_safe_binary(&path_str, "wooly-paint") {
+        if !entry.header().entry_type().is_file() {
             continue;
         }
-        if !entry.header().entry_type().is_file() {
+        let path_str = path.to_string_lossy();
+        if !archive_path_is_safe_binary(&path_str, "wooly-paint") {
             continue;
         }
         if entry.size() > cap {
             bail!("wooly-paint binary in release tarball exceeds size cap of {cap} bytes");
         }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-        let _ = std::fs::remove_file(dest);
         copy_capped(&mut entry, dest, cap).context("unpack wooly-paint binary")?;
         #[cfg(unix)]
         {
@@ -443,40 +488,76 @@ fn extract_linux_binary_capped(tgz: &[u8], dest: &Path, cap: u64) -> Result<()> 
     bail!("no wooly-paint binary found in release tarball");
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn extract_windows_exe(zip_bytes: &[u8], dest: &Path) -> Result<()> {
     extract_windows_exe_capped(zip_bytes, dest, MAX_EXTRACTED_BINARY_BYTES)
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn extract_windows_exe_capped(zip_bytes: &[u8], dest: &Path, cap: u64) -> Result<()> {
     let reader = Cursor::new(zip_bytes);
     let mut archive = zip::ZipArchive::new(reader).context("open release zip")?;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).context("zip entry")?;
-        let name = file.name().to_string();
-        if name.ends_with('/') || !archive_path_is_safe_binary(&name, "wooly-paint.exe") {
+        let is_target = {
+            let name = file.name();
+            !name.ends_with('/') && archive_path_is_safe_binary(name, "wooly-paint.exe")
+        };
+        if !is_target {
             continue;
         }
         if file.size() > cap {
             bail!("wooly-paint.exe in release zip exceeds size cap of {cap} bytes");
         }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-        let _ = std::fs::remove_file(dest);
         copy_capped(&mut file, dest, cap).context("write exe")?;
         return Ok(());
     }
     bail!("no wooly-paint.exe found in release zip");
 }
 
-#[cfg(unix)]
-fn replace_running_binary(new_binary: &Path, current_exe: &Path) -> Result<()> {
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn staged_binary_path(current_exe: &Path) -> Result<PathBuf> {
     let parent = current_exe
         .parent()
         .context("current executable has no parent directory")?;
-    let staged = parent.join(format!(".wooly-paint.update-{}", std::process::id()));
+    Ok(parent.join(format!(".wooly-paint.update-{}", std::process::id())))
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn activate_staged_binary(staged: &Path, current_exe: &Path) -> Result<()> {
+    let parent = current_exe
+        .parent()
+        .context("current executable has no parent directory")?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o755))
+        .context("chmod staged binary")?;
+    let backup = parent.join(".wooly-paint.prev");
+    let _ = std::fs::remove_file(&backup);
+    if current_exe.exists() {
+        let backup_result = std::fs::hard_link(current_exe, &backup)
+            .or_else(|_| std::fs::copy(current_exe, &backup).map(|_| ()));
+        if let Err(err) = backup_result {
+            let _ = std::fs::remove_file(staged);
+            return Err(err).context("backup current binary");
+        }
+    }
+    // On Unix, rename atomically replaces the existing file; never move the old binary away first.
+    if let Err(err) = std::fs::rename(staged, current_exe) {
+        let _ = std::fs::remove_file(staged);
+        if current_exe.exists() {
+            let _ = std::fs::remove_file(&backup);
+        }
+        return Err(err).context("activate new binary");
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, test))]
+fn replace_running_binary(new_binary: &Path, current_exe: &Path) -> Result<()> {
+    let staged = staged_binary_path(current_exe)?;
     let _ = std::fs::remove_file(&staged);
     {
         let mut src = std::fs::File::open(new_binary).context("open new binary")?;
@@ -488,31 +569,31 @@ fn replace_running_binary(new_binary: &Path, current_exe: &Path) -> Result<()> {
         std::io::copy(&mut src, &mut dst).context("stage new binary")?;
         dst.sync_all().context("sync staged binary")?;
     }
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-        .context("chmod staged binary")?;
-    let backup = parent.join(".wooly-paint.prev");
-    let _ = std::fs::remove_file(&backup);
-    if current_exe.exists() {
-        let backup_result = std::fs::hard_link(current_exe, &backup)
-            .or_else(|_| std::fs::copy(current_exe, &backup).map(|_| ()));
-        if let Err(err) = backup_result {
-            let _ = std::fs::remove_file(&staged);
-            return Err(err).context("backup current binary");
-        }
-    }
-    // On Unix, rename atomically replaces the existing file; never move the old binary away first.
-    if let Err(err) = std::fs::rename(&staged, current_exe) {
-        let _ = std::fs::remove_file(&staged);
-        if current_exe.exists() {
-            let _ = std::fs::remove_file(&backup);
-        }
-        return Err(err).context("activate new binary");
-    }
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    activate_staged_binary(&staged, current_exe)
+}
+
+#[cfg(target_os = "linux")]
+fn sync_staged_binary(staged: &Path) -> Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(staged)
+        .context("open staged binary")?;
+    file.sync_all().context("sync staged binary")?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn stage_and_activate_linux_binary(archive: Vec<u8>, current_exe: &Path) -> Result<()> {
+    let staged = staged_binary_path(current_exe)?;
+    let _ = std::fs::remove_file(&staged);
+    let staged_result =
+        extract_linux_binary(&archive, &staged).and_then(|()| sync_staged_binary(&staged));
+    drop(archive);
+    if let Err(err) = staged_result {
+        let _ = std::fs::remove_file(&staged);
+        return Err(err);
+    }
+    activate_staged_binary(&staged, current_exe)
 }
 
 #[cfg(any(windows, test))]
@@ -555,6 +636,8 @@ fn windows_updater_script(
          if not errorlevel 1 goto ok\r\n\
          echo %DATE% %TIME% Update failed: could not replace \"{cur_s}\" with \"{new_s}\" > \"%TEMP%\\wooly-paint-update.log\"\r\n\
          start \"\" \"{cur_s}\"\r\n\
+         del \"%~f0\"\r\n\
+         rmdir /s /q \"{tmp_s}\" 2>nul\r\n\
          exit /b 1\r\n\
          :ok\r\n\
          start \"\" \"{cur_s}\"\r\n\
@@ -580,10 +663,23 @@ fn relaunch_log_path() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn spawn_relaunch_helper_to(exe: &Path, args: &[OsString], log: &Path) -> Result<()> {
+const RELAUNCH_DELAY_SECS: &str = "0.5";
+
+#[cfg(unix)]
+fn relaunch_helper_script(sleep_secs: &str) -> String {
+    format!(r#"sleep {sleep_secs}; log="$1"; shift; exec "$@" 2>>"$log""#)
+}
+
+#[cfg(unix)]
+fn spawn_relaunch_helper_to_sleep(
+    exe: &Path,
+    args: &[OsString],
+    log: &Path,
+    sleep_secs: &str,
+) -> Result<()> {
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
-        .arg(r#"sleep 0.5; log="$1"; shift; exec "$@" 2>>"$log""#)
+        .arg(relaunch_helper_script(sleep_secs))
         .arg("_")
         .arg(log)
         .arg(exe);
@@ -598,9 +694,13 @@ fn spawn_relaunch_helper_to(exe: &Path, args: &[OsString], log: &Path) -> Result
     Ok(())
 }
 
+#[cfg(unix)]
+fn spawn_relaunch_helper_to(exe: &Path, args: &[OsString], log: &Path) -> Result<()> {
+    spawn_relaunch_helper_to_sleep(exe, args, log, RELAUNCH_DELAY_SECS)
+}
+
 /// Spawn a detached helper that waits briefly, then execs the updated binary.
 /// Used after the UI has saved settings and is ready to exit.
-#[allow(dead_code)]
 pub fn spawn_relaunch_helper(exe: &Path, args: &[OsString]) -> Result<()> {
     #[cfg(unix)]
     {
@@ -669,11 +769,13 @@ fn spawn_windows_updater(new_exe: &Path, current_exe: &Path, tmp_dir: &Path) -> 
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", test))]
 struct TempDirGuard {
     path: PathBuf,
     cleanup: bool,
 }
 
+#[cfg(any(target_os = "windows", test))]
 impl TempDirGuard {
     fn new(path: PathBuf) -> Self {
         Self {
@@ -692,6 +794,7 @@ impl TempDirGuard {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         if self.cleanup {
@@ -700,6 +803,7 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn create_private_temp_dir() -> Result<TempDirGuard> {
     let base = std::env::temp_dir();
     let nanos = std::time::SystemTime::now()
@@ -736,21 +840,21 @@ pub fn download_and_apply(info: &UpdateInfo) -> Result<UpdateApplyResult> {
     let checksum_url = info.checksum_url.as_deref().context(
         "release has no SHA-256 checksum asset; refusing to install an unverified update",
     )?;
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    bail!("self-update is only supported on Linux and Windows x86_64");
+
     let bytes = download_bytes(&info.download_url)?;
-    let checksum_bytes = download_bytes_capped(checksum_url, MAX_CHECKSUM_BYTES)
-        .context("download release checksum")?;
+    let checksum_bytes =
+        download_bytes_capped(checksum_url, MAX_CHECKSUM_BYTES, HTTP_METADATA_TIMEOUT)
+            .context("download release checksum")?;
     let checksum_text =
         std::str::from_utf8(&checksum_bytes).context("parse release checksum as UTF-8")?;
     verify_download_sha256(&bytes, checksum_text, &info.asset_name)?;
     let current = std::env::current_exe().context("current_exe")?;
-    let tmp_dir = create_private_temp_dir()?;
 
     #[cfg(target_os = "linux")]
     {
-        let extracted = tmp_dir.path().join("wooly-paint");
-        extract_linux_binary(&bytes, &extracted)?;
-        replace_running_binary(&extracted, &current)?;
-        drop(tmp_dir);
+        stage_and_activate_linux_binary(bytes, &current)?;
         Ok(UpdateApplyResult::ReadyToRelaunch {
             exe: current,
             args: std::env::args_os().skip(1).collect(),
@@ -759,9 +863,10 @@ pub fn download_and_apply(info: &UpdateInfo) -> Result<UpdateApplyResult> {
 
     #[cfg(target_os = "windows")]
     {
-        let mut tmp_dir = tmp_dir;
+        let mut tmp_dir = create_private_temp_dir()?;
         let extracted = tmp_dir.path().join("wooly-paint.exe");
         extract_windows_exe(&bytes, &extracted)?;
+        drop(bytes);
         spawn_windows_updater(&extracted, &current, tmp_dir.path())?;
         tmp_dir.disarm();
         Ok(UpdateApplyResult::ExitForWindowsReplace)
@@ -769,8 +874,8 @@ pub fn download_and_apply(info: &UpdateInfo) -> Result<UpdateApplyResult> {
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = (bytes, current, tmp_dir);
-        bail!("self-update is only supported on Linux and Windows x86_64");
+        let _ = (bytes, checksum_text, current);
+        unreachable!("unsupported platform returned above")
     }
 }
 
@@ -898,6 +1003,19 @@ mod tests {
         gz.finish().unwrap()
     }
 
+    fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            if predicate() {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn t08_extract_linux_binary_nested_file() {
         let temp_dir =
@@ -936,6 +1054,19 @@ mod tests {
         extract_linux_binary(&tgz, &dest).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn extract_linux_binary_skips_non_regular_entries_named_like_binary() {
+        let temp_dir = create_private_temp_dir().unwrap();
+        let payload = b"REAL_BIN";
+        let tgz = make_tgz(&[
+            ("pkg/wooly-paint", EntryType::Symlink, b""),
+            ("pkg/wooly-paint", EntryType::Regular, payload),
+        ]);
+        let dest = temp_dir.path().join("wooly-paint");
+        extract_linux_binary(&tgz, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
     }
 
     #[test]
@@ -1033,7 +1164,7 @@ mod tests {
 
         let current_exe = temp_dir.join("wooly-paint");
         let new_binary = temp_dir.join("new-wooly-paint");
-        let staged = temp_dir.join(".wooly-paint.update");
+        let staged = staged_binary_path(&current_exe).unwrap();
         let backup = temp_dir.join(".wooly-paint.prev");
 
         std::fs::write(&current_exe, b"existing").unwrap();
@@ -1068,7 +1199,7 @@ mod tests {
 
         let current_exe = temp_dir.join("wooly-paint");
         let new_binary = temp_dir.join("new-wooly-paint");
-        let staged = temp_dir.join(".wooly-paint.update");
+        let staged = staged_binary_path(&current_exe).unwrap();
         let backup = temp_dir.join(".wooly-paint.prev");
 
         std::fs::write(&new_binary, b"new_content").unwrap();
@@ -1116,6 +1247,18 @@ mod tests {
         ));
         assert!(!archive_path_is_safe_binary(
             "wooly-paint.sh",
+            "wooly-paint"
+        ));
+        assert!(archive_path_is_safe_binary(
+            "pkg\\wooly-paint",
+            "wooly-paint"
+        ));
+        assert!(archive_path_is_safe_binary(
+            "bundle\\wooly-paint.exe",
+            "wooly-paint.exe"
+        ));
+        assert!(!archive_path_is_safe_binary(
+            "..\\wooly-paint",
             "wooly-paint"
         ));
     }
@@ -1168,10 +1311,107 @@ mod tests {
     #[test]
     fn t11_download_size_cap_rejects_oversized_payload() {
         let data = vec![7u8; 32];
-        let err = read_with_size_cap(Cursor::new(data), 16).unwrap_err();
+        let err = read_with_size_cap(Cursor::new(data), 16, None).unwrap_err();
         assert!(err.to_string().contains("download size cap"));
-        let ok = read_with_size_cap(Cursor::new(vec![1u8; 16]), 16).unwrap();
+        let ok = read_with_size_cap(Cursor::new(vec![1u8; 16]), 16, None).unwrap();
         assert_eq!(ok.len(), 16);
+    }
+
+    #[test]
+    fn read_with_size_cap_preallocates_from_hint_and_enforces_cap() {
+        let data = vec![3u8; 1024];
+        let out = read_with_size_cap(Cursor::new(&data[..]), 1024, Some(1024)).unwrap();
+        assert_eq!(out.len(), 1024);
+        assert!((1024..2048).contains(&out.capacity()));
+        let out = read_with_size_cap(Cursor::new(&data[..]), 1024, Some(4096)).unwrap();
+        assert_eq!(out.len(), 1024);
+        assert!((1024..2048).contains(&out.capacity()));
+        let out = read_with_size_cap(Cursor::new(&data[..]), 2048, Some(100)).unwrap();
+        assert_eq!(out.len(), 1024);
+        let err = read_with_size_cap(Cursor::new(&data[..]), 512, Some(1024)).unwrap_err();
+        assert!(err.to_string().contains("download size cap"));
+    }
+
+    #[test]
+    fn download_bytes_capped_reads_http_body_and_enforces_cap() {
+        use std::net::TcpListener;
+
+        fn serve_once(response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break Some(stream),
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= deadline {
+                                break None;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break None,
+                    }
+                };
+                let Some(mut stream) = stream else {
+                    return;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n".as_slice()) {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            });
+            (format!("http://{addr}/asset"), handle)
+        }
+
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build(),
+        );
+
+        let body = b"hello-ureq3";
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        let (url, handle) = serve_once(response);
+        let got =
+            download_bytes_capped_with_agent(&agent, &url, 1024, Duration::from_secs(5)).unwrap();
+        assert_eq!(got, body);
+        handle.join().unwrap();
+
+        let mut response =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend_from_slice(&vec![b'x'; 2048]);
+        let (url, handle) = serve_once(response);
+        let err = download_bytes_capped_with_agent(&agent, &url, 1024, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Content-Length 2048 exceeds download size cap"));
+        let _ = handle.join();
+
+        let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend_from_slice(&vec![b'y'; 2048]);
+        let (url, handle) = serve_once(response);
+        let err = download_bytes_capped_with_agent(&agent, &url, 1024, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(err.to_string().contains("download size cap"));
+        let _ = handle.join();
     }
 
     #[test]
@@ -1194,12 +1434,33 @@ mod tests {
         assert!(script.contains(r#"start "" "C:\Apps\wooly & paint\wooly-paint.exe""#));
         assert!(script.contains("wooly-paint-update.log"));
         assert!(script.contains(r#"rmdir /s /q "C:\Temp\wooly-paint-update-1-2""#));
+        let replace_branch = script
+            .split(":replace")
+            .nth(1)
+            .unwrap()
+            .split(":ok")
+            .next()
+            .unwrap();
+        assert!(replace_branch.contains("del \"%~f0\""));
+        assert!(replace_branch.contains(r#"rmdir /s /q "C:\Temp\wooly-paint-update-1-2""#));
+        let ok_branch = script.split(":ok").nth(1).unwrap();
+        assert!(ok_branch.contains("del \"%~f0\""));
+        assert!(ok_branch.contains(r#"rmdir /s /q "C:\Temp\wooly-paint-update-1-2""#));
         assert!(windows_updater_script("bad\"path.exe", "ok.exe", 1, "tmp").is_err());
     }
 
     #[test]
     fn t11_http_agent_builds_with_timeouts() {
-        let _agent = http_agent();
+        let agent = http_agent();
+        assert!(std::ptr::eq(agent, http_agent()));
+        let config = agent.config();
+        let timeouts = config.timeouts();
+        assert_eq!(timeouts.connect, Some(HTTP_CONNECT_TIMEOUT));
+        assert_eq!(timeouts.global, Some(HTTP_ASSET_TIMEOUT));
+        assert_eq!(HTTP_METADATA_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(config.max_redirects(), 5);
+        assert!(config.proxy().is_none());
+        assert!(format!("{:?}", config.user_agent()).contains(USER_AGENT));
         assert_eq!(MAX_UPDATE_DOWNLOAD_BYTES, 150 * 1024 * 1024);
     }
 
@@ -1226,28 +1487,33 @@ mod tests {
     #[test]
     fn t11_spawn_relaunch_helper_execs_after_delay() {
         use std::os::unix::fs::PermissionsExt;
-        let temp_dir =
-            std::env::temp_dir().join(format!("wooly_paint_t11_relaunch_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let marker = temp_dir.join("relaunched");
-        let script = temp_dir.join("wooly-paint");
+        let temp_dir = create_private_temp_dir().unwrap();
+        let marker = temp_dir.path().join("relaunched");
+        let script = temp_dir.path().join("wooly-paint");
         std::fs::write(
             &script,
             format!("#!/bin/sh\necho ok > '{}'\n", marker.display()),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        spawn_relaunch_helper(&script, &[]).unwrap();
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(3) {
-            if marker.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        let log = temp_dir.path().join("relaunch.log");
+        spawn_relaunch_helper_to_sleep(&script, &[], &log, "0").unwrap();
+        assert!(wait_until(Duration::from_secs(3), || marker.exists()));
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "ok");
-        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relaunch_helper_script_matches_production_delay() {
+        assert_eq!(RELAUNCH_DELAY_SECS, "0.5");
+        assert_eq!(
+            relaunch_helper_script(RELAUNCH_DELAY_SECS),
+            r#"sleep 0.5; log="$1"; shift; exec "$@" 2>>"$log""#
+        );
+        assert_eq!(
+            relaunch_helper_script("0"),
+            r#"sleep 0; log="$1"; shift; exec "$@" 2>>"$log""#
+        );
     }
 
     #[test]
@@ -1307,7 +1573,65 @@ mod tests {
             pick_checksum_asset(&assets[..1], "pkg.tar.gz").map(|a| a.browser_download_url.as_str()),
             Some("u_sums")
         );
+        verify_checksum_asset_case_insensitive();
         assert!(pick_checksum_asset(&[], "pkg.tar.gz").is_none());
+    }
+
+    fn verify_checksum_asset_case_insensitive() {
+        let assets = vec![
+            GhAsset {
+                name: "sha256sums".into(),
+                browser_download_url: "u_sums".into(),
+            },
+            GhAsset {
+                name: "PKG.TAR.GZ.SHA256".into(),
+                browser_download_url: "u_sidecar".into(),
+            },
+        ];
+        assert_eq!(
+            pick_checksum_asset(&assets, "pkg.tar.gz").map(|a| a.browser_download_url.as_str()),
+            Some("u_sidecar")
+        );
+        assert_eq!(
+            pick_checksum_asset(&assets[..1], "pkg.tar.gz").map(|a| a.browser_download_url.as_str()),
+            Some("u_sums")
+        );
+    }
+
+    #[test]
+    fn parse_expected_sha256_handles_single_digest_paths_and_backslashes() {
+        let digest = sha256_hex(b"payload");
+        let expected = sha256_bytes(b"payload");
+        assert_eq!(
+            parse_expected_sha256(&digest, "any.tar.gz").unwrap(),
+            expected
+        );
+        let upper = digest.to_ascii_uppercase();
+        assert_eq!(
+            parse_expected_sha256(&format!("{upper}\n"), "any.tar.gz").unwrap(),
+            expected
+        );
+        let sums = format!(
+            "# comment\n\n0000000000000000000000000000000000000000000000000000000000000000  other.zip\n             {upper} *dir\\wooly-paint-2.0.1-linux-arch-x86_64.tar.gz\n"
+        );
+        assert_eq!(
+            parse_expected_sha256(&sums, "wooly-paint-2.0.1-linux-arch-x86_64.tar.gz").unwrap(),
+            expected
+        );
+        let backslash_asset = format!("{digest}  pkg/wooly-paint.tar.gz");
+        assert_eq!(
+            parse_expected_sha256(&backslash_asset, "pkg\\wooly-paint.tar.gz").unwrap(),
+            expected
+        );
+        let short = format!("{}  pkg.tar.gz", &digest[..63]);
+        assert!(parse_expected_sha256(&short, "pkg.tar.gz").is_err());
+        let non_hex = format!("{}  pkg.tar.gz", "z".repeat(64));
+        assert!(parse_expected_sha256(&non_hex, "pkg.tar.gz").is_err());
+        assert!(parse_expected_sha256(&"z".repeat(64), "pkg.tar.gz").is_err());
+        let err = verify_download_sha256(b"tampered", &digest, "pkg.tar.gz").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&digest));
+        assert!(msg.contains(&sha256_hex(b"tampered")));
     }
 
     #[test]
@@ -1459,6 +1783,85 @@ mod tests {
     }
 
     #[test]
+    fn copy_capped_streams_large_payload_across_buffer_boundaries() {
+        let temp_dir = create_private_temp_dir().unwrap();
+        let dest = temp_dir.path().join("out");
+        let payload: Vec<u8> = (0..(COPY_BUFFER_BYTES * 2 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        copy_capped(Cursor::new(&payload[..]), &dest, payload.len() as u64).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        let err =
+            copy_capped(Cursor::new(&payload[..]), &dest, payload.len() as u64 - 1).unwrap_err();
+        assert!(err.to_string().contains("size cap"));
+        assert!(!dest.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_apply_extracts_directly_to_staged_path_and_activates() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = create_private_temp_dir().unwrap();
+        let current = temp_dir.path().join("wooly-paint");
+        std::fs::write(&current, b"old-binary").unwrap();
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let payload = b"NEW_LINUX_BINARY";
+        let tgz = make_tgz(&[("pkg/wooly-paint", EntryType::Regular, payload)]);
+        stage_and_activate_linux_binary(tgz, &current).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), payload);
+        assert_eq!(
+            std::fs::read(temp_dir.path().join(".wooly-paint.prev")).unwrap(),
+            b"old-binary"
+        );
+        assert_eq!(
+            std::fs::metadata(&current)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        let staged = temp_dir
+            .path()
+            .join(format!(".wooly-paint.update-{}", std::process::id()));
+        assert!(!staged.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_apply_cleans_up_staged_file_on_extract_failure() {
+        let temp_dir = create_private_temp_dir().unwrap();
+        let current = temp_dir.path().join("wooly-paint");
+        std::fs::write(&current, b"old-binary").unwrap();
+        let staged = temp_dir
+            .path()
+            .join(format!(".wooly-paint.update-{}", std::process::id()));
+
+        let tgz = make_tgz(&[("pkg/other", EntryType::Regular, b"nope")]);
+        let err = stage_and_activate_linux_binary(tgz, &current).unwrap_err();
+        assert!(err.to_string().contains("no wooly-paint binary"));
+        assert_eq!(std::fs::read(&current).unwrap(), b"old-binary");
+        assert!(!staged.exists());
+        assert!(!temp_dir.path().join(".wooly-paint.prev").exists());
+
+        let mut state = 0x1234_5678u32;
+        let payload: Vec<u8> = (0..256 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let tgz = make_tgz(&[("pkg/wooly-paint", EntryType::Regular, &payload)]);
+        let corrupt = tgz[..tgz.len() / 2].to_vec();
+        let err = stage_and_activate_linux_binary(corrupt, &current).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read(&current).unwrap(), b"old-binary");
+        assert!(!staged.exists());
+    }
+
+    #[test]
     fn private_temp_dir_is_unique_and_cleaned_up() {
         let a = create_private_temp_dir().unwrap();
         let b = create_private_temp_dir().unwrap();
@@ -1516,27 +1919,141 @@ mod tests {
     #[test]
     fn relaunch_helper_captures_stderr_to_log() {
         use std::os::unix::fs::PermissionsExt;
-        let temp_dir =
-            std::env::temp_dir().join(format!("wooly_paint_relaunch_log_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let script = temp_dir.join("wooly-paint");
+        let temp_dir = create_private_temp_dir().unwrap();
+        let script = temp_dir.path().join("wooly-paint");
         std::fs::write(&script, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let log = temp_dir.join("relaunch.log");
-        spawn_relaunch_helper_to(&script, &[], &log).unwrap();
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(3) {
-            if log.exists()
+        let log = temp_dir.path().join("relaunch.log");
+        spawn_relaunch_helper_to_sleep(&script, &[], &log, "0").unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            log.exists()
                 && std::fs::read_to_string(&log)
                     .unwrap_or_default()
                     .contains("boom")
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        }));
         assert!(std::fs::read_to_string(&log).unwrap().contains("boom"));
-        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn bench_updater_paths() {
+        use std::time::Instant;
+        let payload_len = 8 * 1024 * 1024usize;
+        let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+        let cap = 64 * 1024 * 1024u64;
+
+        let mut best = Duration::MAX;
+        let mut capacity = 0;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let out =
+                read_with_size_cap(Cursor::new(&payload[..]), cap, Some(payload.len() as u64))
+                    .unwrap();
+            best = best.min(start.elapsed());
+            capacity = out.capacity();
+            std::hint::black_box(&out);
+        }
+        println!("read_with_size_cap 8MiB: {best:?} capacity={capacity}");
+
+        let temp = create_private_temp_dir().unwrap();
+        let dest = temp.path().join("copy.bin");
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            copy_capped(Cursor::new(&payload[..]), &dest, cap).unwrap();
+            best = best.min(start.elapsed());
+        }
+        println!("copy_capped 8MiB: {best:?}");
+
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let digest = sha256_hex(&payload);
+            best = best.min(start.elapsed());
+            std::hint::black_box(digest);
+        }
+        println!("sha256_hex 8MiB: {best:?}");
+
+        let tgz = make_tgz(&[("pkg/wooly-paint", EntryType::Regular, &payload)]);
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let extracted = temp.path().join("wooly-paint");
+            extract_linux_binary(&tgz, &extracted).unwrap();
+            best = best.min(start.elapsed());
+        }
+        println!("extract_linux_binary 8MiB: {best:?}");
+
+        let current = temp.path().join("current-wooly-paint");
+        std::fs::write(&current, b"old").unwrap();
+        let new_binary = temp.path().join("new-wooly-paint");
+        std::fs::write(&new_binary, &payload).unwrap();
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            replace_running_binary(&new_binary, &current).unwrap();
+            best = best.min(start.elapsed());
+        }
+        println!("replace_running_binary 8MiB: {best:?}");
+
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let extracted = temp.path().join("wooly-paint-apply");
+            extract_linux_binary(&tgz, &extracted).unwrap();
+            replace_running_binary(&extracted, &current).unwrap();
+            best = best.min(start.elapsed());
+        }
+        println!("apply path extract+replace 8MiB: {best:?}");
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut best = Duration::MAX;
+            for _ in 0..3 {
+                let archive = tgz.clone();
+                let start = Instant::now();
+                stage_and_activate_linux_binary(archive, &current).unwrap();
+                best = best.min(start.elapsed());
+            }
+            println!("apply path direct staged 8MiB: {best:?}");
+        }
+
+        let sums = format!("{}  pkg.tar.gz\n", sha256_hex(&payload));
+        let assets = vec![
+            GhAsset {
+                name: "SHA256SUMS.txt".into(),
+                browser_download_url: "u_sums".into(),
+            },
+            GhAsset {
+                name: "pkg.tar.gz.sha256".into(),
+                browser_download_url: "u_sidecar".into(),
+            },
+        ];
+        let start = Instant::now();
+        for _ in 0..10_000 {
+            std::hint::black_box(parse_expected_sha256(&sums, "pkg.tar.gz").unwrap());
+            std::hint::black_box(pick_checksum_asset(&assets, "pkg.tar.gz"));
+        }
+        println!("checksum helpers x10000: {:?}", start.elapsed());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_download_cap_memory() {
+        let mut payload = vec![0u8; MAX_UPDATE_DOWNLOAD_BYTES as usize];
+        payload.fill(1);
+        let out = read_with_size_cap(
+            Cursor::new(&payload[..]),
+            MAX_UPDATE_DOWNLOAD_BYTES,
+            Some(MAX_UPDATE_DOWNLOAD_BYTES),
+        )
+        .unwrap();
+        println!(
+            "read_with_size_cap 150MB: len={} capacity={}",
+            out.len(),
+            out.capacity()
+        );
+        std::hint::black_box(&out);
     }
 }
