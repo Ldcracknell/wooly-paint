@@ -2331,7 +2331,7 @@ fn finish_active_drag_only(state: &mut AppState) {
 
 fn mark_floating_changed(state: &mut AppState) {
     state.modified = true;
-    state.save_revision = state.save_revision.wrapping_add(1);
+    state.bump_floating_revision();
 }
 
 fn text_error_message(err: TextStampError) -> &'static str {
@@ -5449,11 +5449,8 @@ mod tests {
         view.sync_gpu_textures(&ctx, &mut state);
         let id = view.canvas_texture.as_ref().unwrap().id();
         ctx.tex_manager().write().take_delta().clear();
-        let mut out = CanvasOutcome::default();
-        dispatch_press(&mut state, ToolKind::Brush, (10.0, 10.0), false, &mut out);
-        view.sync_gpu_textures(&ctx, &mut state);
-        ctx.tex_manager().write().take_delta().clear();
 
+        state.brush_stroke_in_progress = true;
         state.begin_stroke_undo();
         clear_rect(&mut state.doc.layers[0], 130, 130, 8, 8);
         assert!(state.commit_stroke_undo());
