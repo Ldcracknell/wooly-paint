@@ -24,7 +24,6 @@ const BAR_TEX_H: usize = 8;
 const LABEL_W: f32 = 26.0;
 const ROW_GAP: f32 = 6.0;
 const DRAG_W: f32 = 38.0;
-const RECENT_CAP: usize = 8;
 const CHECKER_LIGHT: Color32 = Color32::from_rgb(158, 158, 158);
 const CHECKER_DARK: Color32 = Color32::from_rgb(97, 97, 97);
 
@@ -52,6 +51,7 @@ pub struct ColorPanelState {
     last_synced_bg: [u8; 4],
     hex_buf: String,
     hex_editing: bool,
+    hex_edit_start: Option<[u8; 4]>,
     sv_texture: Option<egui::TextureHandle>,
     sv_hue: f64,
     bar_textures: [Option<(SliderGradient, egui::TextureHandle)>; 4],
@@ -89,6 +89,7 @@ impl ColorPanelState {
             last_synced_bg: bg,
             hex_buf: format_hex(fg),
             hex_editing: false,
+            hex_edit_start: None,
             sv_texture: None,
             sv_hue: f64::NAN,
             bar_textures: [None, None, None, None],
@@ -169,8 +170,8 @@ impl ColorPanelState {
         std::mem::swap(&mut self.fg_hsv, &mut self.bg_hsv);
         std::mem::swap(&mut self.last_synced_fg, &mut self.last_synced_bg);
         self.hex_editing = false;
+        self.hex_edit_start = None;
         self.hex_buf = format_hex(active_rgba(state));
-        sync_picker_hue(state, self.active_hsv(state).0);
     }
 
     pub fn reset_default_colors(&mut self, state: &mut AppState) {
@@ -181,14 +182,12 @@ impl ColorPanelState {
         self.last_synced_fg = state.fg;
         self.last_synced_bg = state.bg;
         self.hex_editing = false;
+        self.hex_edit_start = None;
         self.hex_buf = format_hex(active_rgba(state));
-        sync_picker_hue(state, self.active_hsv(state).0);
     }
 
     pub fn push_recent_color(state: &mut AppState, color: [u8; 4]) {
-        state.recent_colors.retain(|c| *c != color);
-        state.recent_colors.insert(0, color);
-        state.recent_colors.truncate(RECENT_CAP);
+        crate::palette::push_recent_color(&mut state.recent_colors, color);
     }
 
     fn active_hsv(&self, state: &AppState) -> (f64, f64, f64) {
@@ -219,9 +218,6 @@ impl ColorPanelState {
         }
         if slot == state.picker_target && !self.hex_editing {
             self.hex_buf = format_hex(rgba);
-        }
-        if slot == state.picker_target {
-            sync_picker_hue(state, hsv.0);
         }
     }
 
@@ -443,12 +439,10 @@ impl ColorPanelState {
                     state.picker_target = ColorSlot::Left;
                     self.hex_editing = false;
                     self.hex_buf = format_hex(state.fg);
-                    sync_picker_hue(state, self.fg_hsv.0);
                 } else if bg_click.clicked() {
                     state.picker_target = ColorSlot::Right;
                     self.hex_editing = false;
                     self.hex_buf = format_hex(state.bg);
-                    sync_picker_hue(state, self.bg_hsv.0);
                 }
                 fg_click.on_hover_text(format!("Foreground  {}", format_hex(state.fg)));
                 bg_click.on_hover_text(format!("Background  {}", format_hex(state.bg)));
@@ -487,7 +481,13 @@ impl ColorPanelState {
                     StrokeKind::Inside,
                 );
 
+                if edit.gained_focus() {
+                    self.hex_edit_start = Some(active_rgba(state));
+                }
                 if edit.has_focus() {
+                    if self.hex_edit_start.is_none() {
+                        self.hex_edit_start = Some(active_rgba(state));
+                    }
                     self.hex_editing = true;
                     if edit.changed() {
                         let current_alpha = active_rgba(state)[3];
@@ -500,11 +500,7 @@ impl ColorPanelState {
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if edit.lost_focus() || (edit.has_focus() && enter) {
                     let text = self.hex_buf.clone();
-                    if self.apply_hex_input(state, &text) {
-                        Self::push_recent_color(state, active_rgba(state));
-                    }
-                    self.hex_buf = format_hex(active_rgba(state));
-                    self.hex_editing = false;
+                    self.commit_hex_input(state, &text);
                 }
                 edit.on_hover_text("Hex color (#RRGGBB or #RRGGBBAA)");
             },
@@ -704,6 +700,19 @@ impl ColorPanelState {
         }
     }
 
+    fn commit_hex_input(&mut self, state: &mut AppState, text: &str) {
+        let target = state.picker_target;
+        let start = self.hex_edit_start.take();
+        if self.apply_hex_input(state, text)
+            && target == ColorSlot::Left
+            && start.is_some_and(|before| state.fg != before)
+        {
+            Self::push_recent_color(state, state.fg);
+        }
+        self.hex_buf = format_hex(active_rgba(state));
+        self.hex_editing = false;
+    }
+
     fn channel_sliders(
         &mut self,
         ui: &mut egui::Ui,
@@ -730,7 +739,10 @@ impl ColorPanelState {
                     rgba,
                     state.picker_target,
                 ) {
-                    let mut next = hsv;
+                    let mut next = match slot {
+                        ColorSlot::Left => self.fg_hsv,
+                        ColorSlot::Right => self.bg_hsv,
+                    };
                     next.0 = h.clamp(0.0, 360.0);
                     state.picker_target = slot;
                     self.apply_hsv_to_slot(state, slot, next);
@@ -1237,15 +1249,6 @@ fn slot_rgba(state: &AppState, slot: ColorSlot) -> [u8; 4] {
     }
 }
 
-fn sync_picker_hue(state: &mut AppState, hue_deg: f64) {
-    let h = if (hue_deg - 360.0).abs() < 1e-9 {
-        1.0
-    } else {
-        (hue_deg / 360.0).clamp(0.0, 1.0)
-    };
-    state.picker_hue = h;
-}
-
 fn clamp_hsv(hsv: (f64, f64, f64)) -> (f64, f64, f64) {
     (
         hsv.0.clamp(0.0, 360.0),
@@ -1276,60 +1279,8 @@ pub fn parse_hex_color(text: &str, preserve_alpha: u8) -> Option<[u8; 4]> {
     let token = line
         .split(|c: char| c == ',' || c.is_whitespace())
         .find(|t| !t.is_empty())?;
-    let mut digits = token;
-    if let Some(rest) = digits.strip_prefix('#') {
-        digits = rest;
-    }
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    match digits.len() {
-        3 => {
-            let r = hex_nibble(digits.as_bytes()[0])?;
-            let g = hex_nibble(digits.as_bytes()[1])?;
-            let b = hex_nibble(digits.as_bytes()[2])?;
-            Some([r << 4 | r, g << 4 | g, b << 4 | b, preserve_alpha])
-        }
-        4 => {
-            let r = hex_nibble(digits.as_bytes()[0])?;
-            let g = hex_nibble(digits.as_bytes()[1])?;
-            let b = hex_nibble(digits.as_bytes()[2])?;
-            let a = hex_nibble(digits.as_bytes()[3])?;
-            Some([r << 4 | r, g << 4 | g, b << 4 | b, a << 4 | a])
-        }
-        6 => {
-            let b = digits.as_bytes();
-            Some([
-                hex_pair(b[0], b[1])?,
-                hex_pair(b[2], b[3])?,
-                hex_pair(b[4], b[5])?,
-                preserve_alpha,
-            ])
-        }
-        8 => {
-            let b = digits.as_bytes();
-            Some([
-                hex_pair(b[0], b[1])?,
-                hex_pair(b[2], b[3])?,
-                hex_pair(b[4], b[5])?,
-                hex_pair(b[6], b[7])?,
-            ])
-        }
-        _ => None,
-    }
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(10 + (b - b'a')),
-        b'A'..=b'F' => Some(10 + (b - b'A')),
-        _ => None,
-    }
-}
-
-fn hex_pair(hi: u8, lo: u8) -> Option<u8> {
-    Some(hex_nibble(hi)? << 4 | hex_nibble(lo)?)
+    let digits = token.strip_prefix('#').unwrap_or(token);
+    crate::palette::parse_hex_color_digits(digits.as_bytes(), preserve_alpha)
 }
 
 pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
@@ -1753,6 +1704,11 @@ mod tests {
         assert_eq!(parse_hex_color("#ff000080", 255), Some([255, 0, 0, 128]));
         assert_eq!(parse_hex_color("00ff00", 255), Some([0, 255, 0, 255]));
         assert_eq!(parse_hex_color("#ff0000 extra", 64), Some([255, 0, 0, 64]));
+        assert_eq!(parse_hex_color("f00", 255), Some([255, 0, 0, 255]));
+        assert_eq!(
+            parse_hex_color("facade", 255),
+            Some([0xfa, 0xca, 0xde, 255])
+        );
         assert_eq!(parse_hex_color("#gg0000", 255), None);
         assert_eq!(parse_hex_color("not-a-color", 255), None);
         assert_eq!(parse_hex_color("", 255), None);
@@ -1787,6 +1743,279 @@ mod tests {
         assert_eq!(state.bg, [255, 255, 255, 255]);
         assert_eq!(panel.fg_hsv(), (0.0, 0.0, 0.0));
         assert_eq!(panel.bg_hsv().2, 1.0);
+    }
+
+    fn run_ui_step(
+        ctx: &egui::Context,
+        time: &mut f64,
+        screen: egui::Vec2,
+        events: Vec<egui::Event>,
+        mut add: impl FnMut(&mut egui::Ui),
+    ) {
+        *time += 1.0 / 60.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            time: Some(*time),
+            predicted_dt: 1.0 / 60.0,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            add(ui);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn press_events(pos: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn release_events(pos: egui::Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton {
+            pos,
+            button,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn secondary_button_slider_edits_preserve_target_slot() {
+        let ctx = egui::Context::default();
+        let theme = ThemeColors::dark();
+        let mut panel = ColorPanelState::new();
+        let mut state = AppState::new();
+        state.fg = [255, 0, 0, 255];
+        state.bg = [0, 0, 51, 255];
+        state.picker_target = ColorSlot::Left;
+        panel.sync_from_state(&state);
+
+        let content_w = 200.0;
+        let bar_w = content_w - LABEL_W - ROW_GAP - DRAG_W - ROW_GAP;
+        let bar_x = LABEL_W + ROW_GAP;
+        let row_y = |row: usize| row as f32 * (SLIDER_H + ROW_GAP) + SLIDER_H * 0.5;
+        let slider_pos = |row: usize, t: f32| egui::pos2(bar_x + bar_w * t, row_y(row));
+        let mut time = 0.0;
+
+        let mut click_slider = |panel: &mut ColorPanelState,
+                                state: &mut AppState,
+                                row: usize,
+                                t: f32,
+                                button: egui::PointerButton| {
+            let pos = slider_pos(row, t);
+            run_ui_step(
+                &ctx,
+                &mut time,
+                egui::vec2(content_w, 200.0),
+                vec![],
+                |ui| {
+                    panel.channel_sliders(ui, state, &theme, content_w);
+                },
+            );
+            run_ui_step(
+                &ctx,
+                &mut time,
+                egui::vec2(content_w, 200.0),
+                press_events(pos, button),
+                |ui| {
+                    panel.channel_sliders(ui, state, &theme, content_w);
+                },
+            );
+            run_ui_step(
+                &ctx,
+                &mut time,
+                egui::vec2(content_w, 200.0),
+                release_events(pos, button),
+                |ui| {
+                    panel.channel_sliders(ui, state, &theme, content_w);
+                },
+            );
+        };
+
+        // Secondary-click H at 120 degrees: BG keeps its S=1, V=0.2.
+        click_slider(
+            &mut panel,
+            &mut state,
+            0,
+            1.0 / 3.0,
+            egui::PointerButton::Secondary,
+        );
+        assert_eq!(state.fg, [255, 0, 0, 255]);
+        assert_eq!(state.bg, [0, 51, 0, 255]);
+        assert_eq!(state.picker_target, ColorSlot::Right);
+        let (h, s, v) = panel.bg_hsv();
+        assert!((h - 120.0).abs() < 1e-3, "hue: {h}");
+        assert!((s - 1.0).abs() < 1e-9, "sat: {s}");
+        assert!((v - 0.2).abs() < 1e-9, "val: {v}");
+
+        // Secondary-click S at 50%: BG keeps H=120, V=0.2.
+        click_slider(
+            &mut panel,
+            &mut state,
+            1,
+            0.5,
+            egui::PointerButton::Secondary,
+        );
+        assert_eq!(state.bg, [26, 51, 26, 255]);
+        assert_eq!(state.fg, [255, 0, 0, 255]);
+
+        // Secondary-click V at 50%: BG keeps H=120, S=0.5.
+        click_slider(
+            &mut panel,
+            &mut state,
+            2,
+            0.5,
+            egui::PointerButton::Secondary,
+        );
+        assert_eq!(state.bg, [64, 128, 64, 255]);
+        assert_eq!(state.fg, [255, 0, 0, 255]);
+
+        // Primary-click H at 50%: FG changes, BG stays.
+        click_slider(&mut panel, &mut state, 0, 0.5, egui::PointerButton::Primary);
+        assert_eq!(state.fg, [0, 255, 255, 255]);
+        assert_eq!(state.bg, [64, 128, 64, 255]);
+        assert_eq!(state.picker_target, ColorSlot::Left);
+
+        // RGB mode: secondary-button edits on R/G/B/A only touch BG.
+        panel.mode = ColorMode::Rgb;
+        state.fg = [10, 20, 30, 40];
+        state.bg = [100, 110, 120, 130];
+        state.picker_target = ColorSlot::Left;
+        panel.sync_from_state(&state);
+
+        click_slider(
+            &mut panel,
+            &mut state,
+            0,
+            0.5,
+            egui::PointerButton::Secondary,
+        );
+        assert_eq!(state.bg, [128, 110, 120, 130]);
+        click_slider(
+            &mut panel,
+            &mut state,
+            1,
+            0.0,
+            egui::PointerButton::Secondary,
+        );
+        assert_eq!(state.bg, [128, 0, 120, 130]);
+        click_slider(
+            &mut panel,
+            &mut state,
+            2,
+            1.0,
+            egui::PointerButton::Secondary,
+        );
+        assert_eq!(state.bg, [128, 0, 255, 130]);
+        click_slider(
+            &mut panel,
+            &mut state,
+            3,
+            0.5,
+            egui::PointerButton::Secondary,
+        );
+        assert_eq!(state.bg, [128, 0, 255, 128]);
+        assert_eq!(state.fg, [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn secondary_button_sv_square_edits_background_only() {
+        let ctx = egui::Context::default();
+        let theme = ThemeColors::dark();
+        let mut panel = ColorPanelState::new();
+        let mut state = AppState::new();
+        state.fg = [255, 0, 0, 255];
+        state.bg = [0, 0, 51, 255];
+        state.picker_target = ColorSlot::Left;
+        panel.sync_from_state(&state);
+
+        let content_w = 200.0;
+        let pos = egui::pos2(content_w * 0.25, SV_HEIGHT * 0.75);
+        let mut time = 0.0;
+        run_ui_step(
+            &ctx,
+            &mut time,
+            egui::vec2(content_w, SV_HEIGHT + 20.0),
+            vec![],
+            |ui| {
+                panel.sv_square(ui, &mut state, &theme, content_w);
+            },
+        );
+        run_ui_step(
+            &ctx,
+            &mut time,
+            egui::vec2(content_w, SV_HEIGHT + 20.0),
+            press_events(pos, egui::PointerButton::Secondary),
+            |ui| {
+                panel.sv_square(ui, &mut state, &theme, content_w);
+            },
+        );
+        run_ui_step(
+            &ctx,
+            &mut time,
+            egui::vec2(content_w, SV_HEIGHT + 20.0),
+            release_events(pos, egui::PointerButton::Secondary),
+            |ui| {
+                panel.sv_square(ui, &mut state, &theme, content_w);
+            },
+        );
+
+        assert_eq!(state.fg, [255, 0, 0, 255]);
+        assert_eq!(state.bg, [48, 48, 64, 255]);
+        assert_eq!(state.picker_target, ColorSlot::Right);
+        let (h, s, v) = panel.bg_hsv();
+        assert!((h - 240.0).abs() < 1e-9, "hue: {h}");
+        assert!((s - 0.25).abs() < 1e-9, "sat: {s}");
+        assert!((v - 0.25).abs() < 1e-9, "val: {v}");
+    }
+
+    #[test]
+    fn hex_commit_only_records_changed_foreground() {
+        let mut state = AppState::new();
+        state.fg = [10, 20, 30, 255];
+        state.bg = [40, 50, 60, 255];
+        state.picker_target = ColorSlot::Left;
+        let mut panel = ColorPanelState::new();
+        panel.sync_from_state(&state);
+
+        // Focus + blur without editing: no recent entry.
+        panel.hex_edit_start = Some(state.fg);
+        panel.commit_hex_input(&mut state, "#0A141E");
+        assert!(state.recent_colors.is_empty());
+
+        // Editing the foreground to a new color records it.
+        panel.hex_edit_start = Some(state.fg);
+        panel.commit_hex_input(&mut state, "#112233");
+        assert_eq!(state.fg, [0x11, 0x22, 0x33, 255]);
+        assert_eq!(state.recent_colors, vec![[0x11, 0x22, 0x33, 255]]);
+
+        // Committing the unchanged value again does not record it.
+        state.recent_colors.clear();
+        panel.hex_edit_start = Some(state.fg);
+        panel.commit_hex_input(&mut state, "#112233");
+        assert!(state.recent_colors.is_empty());
+
+        // Background edits never enter LAST USED.
+        state.picker_target = ColorSlot::Right;
+        panel.hex_edit_start = Some(state.bg);
+        panel.commit_hex_input(&mut state, "#AABBCC");
+        assert_eq!(state.bg, [0xaa, 0xbb, 0xcc, 255]);
+        assert!(state.recent_colors.is_empty());
+
+        // Invalid input is ignored.
+        state.picker_target = ColorSlot::Left;
+        panel.hex_edit_start = Some(state.fg);
+        panel.commit_hex_input(&mut state, "nope");
+        assert!(state.recent_colors.is_empty());
     }
 
     #[test]

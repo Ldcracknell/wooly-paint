@@ -133,10 +133,23 @@ pub const GAMEBOY_4_COLORS: &[[u8; 4]] = &[
     [155, 188, 15, 255],
 ];
 
+/// Maximum number of entries kept in the LAST USED recent-colours list.
+pub const RECENT_COLOR_CAP: usize = 8;
+
+/// Insert `color` at the front of `recents`, deduplicating and capping at [`RECENT_COLOR_CAP`].
+pub fn push_recent_color(recents: &mut Vec<[u8; 4]>, color: [u8; 4]) {
+    recents.retain(|c| *c != color);
+    recents.insert(0, color);
+    recents.truncate(RECENT_COLOR_CAP);
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NamedPalette {
     pub name: String,
     pub colors: Vec<[u8; 4]>,
+    /// Original built-in preset name when this entry is a built-in (survives renames).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_id: Option<String>,
 }
 
 impl NamedPalette {
@@ -144,6 +157,15 @@ impl NamedPalette {
         Self {
             name: name.into(),
             colors,
+            builtin_id: None,
+        }
+    }
+
+    fn builtin(name: &str, colors: Vec<[u8; 4]>) -> Self {
+        Self {
+            name: name.to_string(),
+            colors,
+            builtin_id: Some(name.to_string()),
         }
     }
 }
@@ -175,12 +197,12 @@ impl PaletteBook {
     pub fn new_builtin_only() -> Self {
         Self {
             entries: vec![
-                NamedPalette::new(BUILTIN_PALETTE_NAME, BUILTIN_SWATCHES.to_vec()),
-                NamedPalette::new("Pico-8", PICO8_COLORS.to_vec()),
-                NamedPalette::new("Endesga 32", ENDESGA_32_COLORS.to_vec()),
-                NamedPalette::new("Sweetie 16", SWEETIE_16_COLORS.to_vec()),
-                NamedPalette::new("DawnBringer 16", DAWNBRINGER_16_COLORS.to_vec()),
-                NamedPalette::new("Game Boy", GAMEBOY_4_COLORS.to_vec()),
+                NamedPalette::builtin(BUILTIN_PALETTE_NAME, BUILTIN_SWATCHES.to_vec()),
+                NamedPalette::builtin("Pico-8", PICO8_COLORS.to_vec()),
+                NamedPalette::builtin("Endesga 32", ENDESGA_32_COLORS.to_vec()),
+                NamedPalette::builtin("Sweetie 16", SWEETIE_16_COLORS.to_vec()),
+                NamedPalette::builtin("DawnBringer 16", DAWNBRINGER_16_COLORS.to_vec()),
+                NamedPalette::builtin("Game Boy", GAMEBOY_4_COLORS.to_vec()),
             ],
             active: 0,
             deleted_builtin_palettes: Vec::new(),
@@ -205,27 +227,50 @@ impl PaletteBook {
     }
 
     /// Append any built-in named palettes that are not already in the book (for upgrades / old settings files).
-    /// Names listed in [`Self::deleted_builtin_palettes`] stay deleted.
+    /// Built-ins listed in [`Self::deleted_builtin_palettes`] stay deleted, and any stale copies are removed.
     pub fn merge_missing_builtin_presets(&mut self) -> bool {
         let builtins = Self::new_builtin_only().entries;
-        let mut names: std::collections::HashSet<String> =
-            self.entries.iter().map(|e| e.name.clone()).collect();
-        let deleted: std::collections::HashSet<&str> = self
+        let deleted: std::collections::HashSet<String> = self
             .deleted_builtin_palettes
             .iter()
-            .map(String::as_str)
+            .filter(|name| name.as_str() != BUILTIN_PALETTE_NAME)
+            .cloned()
             .collect();
-        let mut added = false;
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.builtin_id.is_none()
+                && is_builtin_preset_name(&entry.name)
+                && !deleted.contains(&entry.name)
+            {
+                entry.builtin_id = Some(entry.name.clone());
+                changed = true;
+            }
+        }
+        let before = self.entries.len();
+        self.entries.retain(|e| {
+            e.builtin_id
+                .as_deref()
+                .is_none_or(|id| !deleted.contains(id))
+        });
+        if self.entries.len() != before {
+            changed = true;
+        }
+        let mut present: std::collections::HashSet<String> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.builtin_id.clone())
+            .collect();
         for bp in builtins {
-            if names.contains(&bp.name) || deleted.contains(bp.name.as_str()) {
+            let id = bp.builtin_id.clone().unwrap_or_else(|| bp.name.clone());
+            if present.contains(&id) || deleted.contains(&id) {
                 continue;
             }
-            names.insert(bp.name.clone());
+            present.insert(id);
             self.entries.push(bp);
-            added = true;
+            changed = true;
         }
         self.clamp_active();
-        added
+        changed
     }
 
     pub fn active_palette(&self) -> &NamedPalette {
@@ -293,15 +338,14 @@ impl PaletteBook {
         if index == 0 || index >= self.entries.len() || self.entries.len() <= 1 {
             return false;
         }
-        let removed_name = self.entries[index].name.clone();
-        self.entries.remove(index);
-        if is_builtin_preset_name(&removed_name)
-            && !self
-                .deleted_builtin_palettes
-                .iter()
-                .any(|n| n == &removed_name)
-        {
-            self.deleted_builtin_palettes.push(removed_name);
+        let removed = self.entries.remove(index);
+        let builtin_id = removed
+            .builtin_id
+            .or_else(|| is_builtin_preset_name(&removed.name).then(|| removed.name.clone()));
+        if let Some(id) = builtin_id {
+            if !self.deleted_builtin_palettes.iter().any(|n| n == &id) {
+                self.deleted_builtin_palettes.push(id);
+            }
         }
         if self.active >= self.entries.len() {
             self.active = self.entries.len() - 1;
@@ -346,16 +390,23 @@ impl PaletteBook {
     }
 }
 
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 pub fn parse_gpl_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
-    let mut lines = text.lines();
+    let mut lines = strip_bom(text)
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| line.is_empty());
     if !lines
         .next()
-        .is_some_and(|line| line.trim().eq_ignore_ascii_case("GIMP Palette"))
+        .is_some_and(|line| line.eq_ignore_ascii_case("GIMP Palette"))
     {
         return Err("Missing GIMP Palette header".into());
     }
     let mut colors = Vec::new();
-    for line in lines.map(str::trim) {
+    for line in lines {
         if line.is_empty()
             || line.starts_with('#')
             || line.starts_with("Name:")
@@ -544,7 +595,8 @@ pub fn parse_palette_bytes(bytes: &[u8]) -> Result<Vec<[u8; 4]>, String> {
     if bytes.starts_with(b"ASEF") {
         return parse_ase_bytes(bytes);
     }
-    let text = std::str::from_utf8(bytes).map_err(|e| format!("Palette is not UTF-8: {e}"))?;
+    let text =
+        strip_bom(std::str::from_utf8(bytes).map_err(|e| format!("Palette is not UTF-8: {e}"))?);
     let first = text
         .lines()
         .map(str::trim)
@@ -643,7 +695,8 @@ fn rgb12_to_rgb24(r: u8, g: u8, b: u8) -> [u8; 3] {
 }
 
 /// Parse `RGB`, `RGBA`, `RRGGBB`, or `RRGGBBAA` from a byte slice of ASCII hex digits (no `#`).
-fn parse_hex_color_digits(slice: &[u8]) -> Option<[u8; 4]> {
+/// When alpha digits are omitted, `preserve_alpha` is kept.
+pub(crate) fn parse_hex_color_digits(slice: &[u8], preserve_alpha: u8) -> Option<[u8; 4]> {
     if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -654,7 +707,7 @@ fn parse_hex_color_digits(slice: &[u8]) -> Option<[u8; 4]> {
             let g = hex_value(slice[1])?;
             let b = hex_value(slice[2])?;
             let [r, g, b] = rgb12_to_rgb24(r, g, b);
-            Some([r, g, b, 255])
+            Some([r, g, b, preserve_alpha])
         }
         4 => {
             let r = hex_value(slice[0])?;
@@ -668,7 +721,7 @@ fn parse_hex_color_digits(slice: &[u8]) -> Option<[u8; 4]> {
             parse_hex_nibble_pair(slice[0], slice[1])?,
             parse_hex_nibble_pair(slice[2], slice[3])?,
             parse_hex_nibble_pair(slice[4], slice[5])?,
-            255,
+            preserve_alpha,
         ]),
         8 => Some([
             parse_hex_nibble_pair(slice[0], slice[1])?,
@@ -717,7 +770,7 @@ fn color_from_token(mut token: &[u8]) -> Option<[u8; 4]> {
     if !had_hash && token.iter().all(|b| b.is_ascii_alphabetic()) {
         return None;
     }
-    parse_hex_color_digits(token)
+    parse_hex_color_digits(token, 255)
 }
 
 fn colors_from_line(line: &[u8]) -> Vec<[u8; 4]> {
@@ -747,7 +800,7 @@ fn line_is_hash_comment(line: &str) -> bool {
 /// Parse hex palette text: lines of `#RRGGBB` or plain `RRGGBB` (Pico-8 export), optional `#RRGGBBAA` / `RRGGBBAA`, `#RGB`, `;` / `# ` comments, comma/whitespace-separated tokens.
 pub fn parse_hex_palette_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
     let mut colors = Vec::new();
-    for raw in text.lines() {
+    for raw in strip_bom(text).lines() {
         let line = raw.trim();
         if line.is_empty() {
             continue;
@@ -776,7 +829,10 @@ fn parse_jasc_channel(token: &str) -> Option<u8> {
 
 /// Parse a JASC-PAL (`*.pal`) file: `JASC-PAL` header, version, count, then `R G B` decimal triples.
 pub fn parse_jasc_pal_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mut lines = strip_bom(text)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
     let Some(header) = lines.next() else {
         return Err("Empty JASC-PAL file".to_string());
     };
@@ -829,7 +885,7 @@ pub fn parse_jasc_pal_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
 /// Auto-detect JASC-PAL vs hex palette text.
 #[cfg(test)]
 pub fn parse_palette_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
-    let first = text
+    let first = strip_bom(text)
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
@@ -851,7 +907,7 @@ fn color_from_token_lenient(mut token: &[u8]) -> Option<[u8; 4]> {
     if token.is_empty() {
         return None;
     }
-    parse_hex_color_digits(token)
+    parse_hex_color_digits(token, 255)
 }
 
 /// Parse a single color from a text field (optional `#`, one token; ignores extra whitespace).
@@ -1117,5 +1173,174 @@ mod tests {
         assert!(book.merge_missing_builtin_presets());
         assert!(!book.entries.iter().any(|e| e.name == "Pico-8"));
         assert!(book.entries.iter().any(|e| e.name == "Endesga 32"));
+    }
+
+    fn reload_book(book: &PaletteBook) -> PaletteBook {
+        let mut loaded = PaletteBook::from_loaded(book.entries.clone(), book.active);
+        loaded.deleted_builtin_palettes = book.deleted_builtin_palettes.clone();
+        loaded.merge_missing_builtin_presets();
+        loaded
+    }
+
+    #[test]
+    fn renamed_builtin_palette_does_not_resurrect_on_reload() {
+        let mut book = PaletteBook::new_builtin_only();
+        let pico = book
+            .entries
+            .iter()
+            .position(|p| p.name == "Pico-8")
+            .unwrap();
+        assert!(book.rename(pico, "Retro"));
+        assert_eq!(book.entries[pico].builtin_id.as_deref(), Some("Pico-8"));
+
+        let reloaded = reload_book(&book);
+        assert_eq!(reloaded.entries.len(), 6);
+        assert!(!reloaded.entries.iter().any(|p| p.name == "Pico-8"));
+        assert!(reloaded.entries.iter().any(|p| p.name == "Retro"));
+
+        let mut book = reloaded;
+        let retro = book.entries.iter().position(|p| p.name == "Retro").unwrap();
+        assert!(book.remove_at(retro));
+        assert!(book.deleted_builtin_palettes.iter().any(|n| n == "Pico-8"));
+        let reloaded = reload_book(&book);
+        assert_eq!(reloaded.entries.len(), 5);
+        assert!(!reloaded.entries.iter().any(|p| p.name == "Pico-8"));
+        assert!(!reloaded.entries.iter().any(|p| p.name == "Retro"));
+    }
+
+    #[test]
+    fn renamed_default_slot_is_not_duplicated_on_reload() {
+        let mut book = PaletteBook::new_builtin_only();
+        assert!(book.rename(0, "Mine"));
+        let reloaded = reload_book(&book);
+        assert_eq!(reloaded.entries.len(), 6);
+        assert_eq!(reloaded.entries[0].name, "Mine");
+        assert!(!reloaded.entries.iter().any(|p| p.name == "Default"));
+    }
+
+    #[test]
+    fn deleted_builtin_is_removed_even_on_fallback_load() {
+        let mut book = PaletteBook::new_builtin_only();
+        book.deleted_builtin_palettes = vec!["Pico-8".into()];
+        assert!(book.merge_missing_builtin_presets());
+        assert_eq!(book.entries.len(), 5);
+        assert!(!book.entries.iter().any(|p| p.name == "Pico-8"));
+
+        let mut book = PaletteBook::new_builtin_only();
+        book.deleted_builtin_palettes = vec!["Default".into(), "Pico-8".into()];
+        book.merge_missing_builtin_presets();
+        assert!(book.entries.iter().any(|p| p.name == "Default"));
+        assert!(!book.entries.iter().any(|p| p.name == "Pico-8"));
+    }
+
+    #[test]
+    fn legacy_builtin_entries_without_ids_keep_identity() {
+        let legacy: Vec<NamedPalette> = serde_json::from_str(
+            r#"[{"name":"Default","colors":[[0,0,0,255]]},{"name":"Pico-8","colors":[[1,2,3,255]]},{"name":"Custom","colors":[[4,5,6,255]]}]"#,
+        )
+        .unwrap();
+        let mut book = PaletteBook::from_loaded(legacy, 0);
+        book.merge_missing_builtin_presets();
+        let pico = book
+            .entries
+            .iter()
+            .position(|p| p.name == "Pico-8")
+            .unwrap();
+        assert_eq!(book.entries[pico].builtin_id.as_deref(), Some("Pico-8"));
+        assert!(book.rename(pico, "Retro"));
+        let reloaded = reload_book(&book);
+        assert_eq!(reloaded.entries.len(), 7);
+        assert!(!reloaded.entries.iter().any(|p| p.name == "Pico-8"));
+        assert!(reloaded.entries.iter().any(|p| p.name == "Retro"));
+
+        // A legacy custom palette that happens to share a deleted built-in's name is kept.
+        let legacy: Vec<NamedPalette> = serde_json::from_str(
+            r#"[{"name":"Default","colors":[[0,0,0,255]]},{"name":"Pico-8","colors":[[1,2,3,255]]}]"#,
+        )
+        .unwrap();
+        let mut book = PaletteBook::from_loaded(legacy, 0);
+        book.deleted_builtin_palettes = vec!["Pico-8".into()];
+        book.merge_missing_builtin_presets();
+        let pico: Vec<_> = book.entries.iter().filter(|p| p.name == "Pico-8").collect();
+        assert_eq!(pico.len(), 1);
+        assert_eq!(pico[0].colors, vec![[1, 2, 3, 255]]);
+    }
+
+    #[test]
+    fn named_palette_builtin_id_serde_roundtrip() {
+        let book = PaletteBook::new_builtin_only();
+        let json = serde_json::to_string(&book.entries).unwrap();
+        let restored: Vec<NamedPalette> = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, book.entries);
+        assert_eq!(restored[1].builtin_id.as_deref(), Some("Pico-8"));
+        let legacy: NamedPalette =
+            serde_json::from_str(r#"{"name":"Custom","colors":[[1,2,3,255]]}"#).unwrap();
+        assert_eq!(legacy.builtin_id, None);
+    }
+
+    #[test]
+    fn bom_and_leading_blank_lines_are_handled() {
+        let hex = "\u{feff}#000000\n#1D2B53\n";
+        assert_eq!(
+            parse_palette_bytes(hex.as_bytes()).unwrap(),
+            vec![[0, 0, 0, 255], [0x1d, 0x2b, 0x53, 255]]
+        );
+        let gpl = "\u{feff}GIMP Palette\nName: x\n1 2 3\n";
+        assert_eq!(
+            parse_palette_bytes(gpl.as_bytes()).unwrap(),
+            vec![[1, 2, 3, 255]]
+        );
+        let jasc = "\u{feff}JASC-PAL\n0100\n1\n255 0 0\n";
+        assert_eq!(
+            parse_palette_bytes(jasc.as_bytes()).unwrap(),
+            vec![[255, 0, 0, 255]]
+        );
+        let blank_gpl = "\n\n  \nGIMP Palette\n4 5 6\n";
+        assert_eq!(
+            parse_palette_bytes(blank_gpl.as_bytes()).unwrap(),
+            vec![[4, 5, 6, 255]]
+        );
+        let blank_jasc = "\nJASC-PAL\n0100\n1\n0 255 0\n";
+        assert_eq!(
+            parse_palette_bytes(blank_jasc.as_bytes()).unwrap(),
+            vec![[0, 255, 0, 255]]
+        );
+        assert_eq!(
+            parse_hex_palette_text("\u{feff}#ffffff\n").unwrap(),
+            vec![[255, 255, 255, 255]]
+        );
+        assert_eq!(
+            parse_gpl_text("\u{feff}GIMP Palette\n7 8 9\n").unwrap(),
+            vec![[7, 8, 9, 255]]
+        );
+    }
+
+    #[test]
+    fn shared_recent_color_helper_dedupes_and_caps_at_eight() {
+        let mut recents = Vec::new();
+        for i in 0..10u8 {
+            push_recent_color(&mut recents, [i, 0, 0, 255]);
+        }
+        assert_eq!(RECENT_COLOR_CAP, 8);
+        assert_eq!(recents.len(), 8);
+        assert_eq!(recents[0], [9, 0, 0, 255]);
+        assert_eq!(recents[7], [2, 0, 0, 255]);
+        push_recent_color(&mut recents, [5, 0, 0, 255]);
+        assert_eq!(recents[0], [5, 0, 0, 255]);
+        assert_eq!(recents.len(), 8);
+    }
+
+    #[test]
+    fn shared_hex_digit_parser_preserves_alpha() {
+        assert_eq!(parse_hex_color_digits(b"f00", 77), Some([255, 0, 0, 77]));
+        assert_eq!(parse_hex_color_digits(b"f008", 77), Some([255, 0, 0, 0x88]));
+        assert_eq!(parse_hex_color_digits(b"ff0000", 77), Some([255, 0, 0, 77]));
+        assert_eq!(
+            parse_hex_color_digits(b"ff000080", 77),
+            Some([255, 0, 0, 0x80])
+        );
+        assert_eq!(parse_hex_color_digits(b"ff000", 77), None);
+        assert_eq!(parse_hex_color_digits(b"gg0000", 77), None);
+        assert_eq!(parse_hex_color_digits(b"", 77), None);
     }
 }
