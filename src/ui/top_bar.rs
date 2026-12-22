@@ -1,7 +1,7 @@
 //! Darkline top tab strip, inset workspace toolbar, and status HUD.
 
 use super::theme::ThemeColors;
-use super::widgets::{self, tab_pill};
+use super::widgets;
 use crate::assets_embed::{IconAtlas, UiIcon};
 use crate::settings::ColorTheme;
 use crate::state::AppState;
@@ -132,8 +132,7 @@ pub fn show_tab_strip(
             show_app_menu(ui, state, has_closed_tabs, actions);
         });
 
-        let ids = state.tab_ids();
-        let tab_count = ids.len();
+        let tab_count = state.tabs.len();
         // Leave room for the + button and right-aligned CSD window controls.
         let tabs_width = (ui.available_width() - 36.0 - controls_w - 16.0).max(80.0);
         egui::ScrollArea::horizontal()
@@ -144,15 +143,23 @@ pub fn show_tab_strip(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for (tab_pos, id) in ids.into_iter().enumerate() {
+                    for (tab_pos, slot) in state.tabs.iter().enumerate() {
+                        let id = slot.id;
                         let has_right = tab_pos + 1 < tab_count;
                         let title = state.tab_display_base_name(id);
-                        let tooltip = state.tab_tooltip(id);
                         let active = id == state.active_tab_id;
-                        let modified =
-                            state.tab_modified(id).unwrap_or(false) || state.tab_has_floating(id);
-                        let (resp, close_clicked) = tab_pill(
-                            ui, atlas, theme, &title, &tooltip, active, modified,
+                        let modified = match slot.inactive.as_ref() {
+                            Some(d) => d.modified || d.floating.is_some(),
+                            None => state.modified || state.floating.is_some(),
+                        };
+                        let (resp, close_clicked) = widgets::tab_pill_with_tooltip(
+                            ui,
+                            atlas,
+                            theme,
+                            title,
+                            || state.tab_tooltip(id),
+                            active,
+                            modified,
                         );
                         if close_clicked || resp.middle_clicked() {
                             actions.push(TopBarAction::CloseTab(id));
@@ -687,14 +694,13 @@ pub fn show_workspace_toolbar(
                         }
                         for &tool in *group {
                             let active = state.tool == tool;
-                            let tooltip = tool_tooltip(state, tool);
-                            if widgets::icon_button_compact(
+                            if widgets::icon_button_compact_lazy(
                                 ui,
                                 atlas,
                                 theme,
                                 UiIcon::Tool(tool),
                                 active,
-                                &tooltip,
+                                || tool_tooltip(state, tool),
                             )
                             .clicked()
                             {
@@ -706,8 +712,11 @@ pub fn show_workspace_toolbar(
             });
     });
 
-    ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             if widgets::icon_button_compact(
                 ui,
@@ -732,21 +741,22 @@ pub fn show_workspace_toolbar(
             {
                 actions.push(TopBarAction::ZoomIn);
             }
-            let zoom_label = format!("{:.0}%", state.zoom * 100.0);
+            let zoom_id = egui::Id::unique(("zoom_label", theme.dark));
+            let zoom_text = cached_keyed_galley(ui, zoom_id, state.zoom.to_bits(), || {
+                (
+                    format!("{:.0}%", state.zoom * 100.0),
+                    egui::FontId::monospace(11.5),
+                    theme.text_secondary,
+                )
+            });
             let zoom_btn = ui.add_sized(
                 egui::vec2(36.0, 20.0),
-                egui::Button::new(
-                    egui::RichText::new(zoom_label)
-                        .monospace()
-                        .size(11.5)
-                        .color(theme.text_secondary),
-                )
-                .frame(false),
+                egui::Button::new(zoom_text).frame(false),
             );
             if zoom_btn.clicked() {
                 actions.push(TopBarAction::Zoom100);
             }
-            zoom_btn.on_hover_text("Reset zoom to 100%");
+            widgets::hover_tooltip(zoom_btn, "Reset zoom to 100%");
             if widgets::icon_button_compact(ui, atlas, theme, UiIcon::Minus, false, "Zoom out")
                 .clicked()
             {
@@ -765,22 +775,28 @@ pub fn show_workspace_toolbar(
                 actions.push(TopBarAction::TogglePixelGrid);
             }
             widgets::subtle_divider(ui, theme);
-            ui.add_enabled_ui(can_redo, |ui| {
-                if widgets::icon_button_compact(ui, atlas, theme, UiIcon::Redo, false, "Redo")
-                    .clicked()
-                {
-                    actions.push(TopBarAction::Redo);
-                }
-            });
-            ui.add_enabled_ui(can_undo, |ui| {
-                if widgets::icon_button_compact(ui, atlas, theme, UiIcon::Undo, false, "Undo")
-                    .clicked()
-                {
-                    actions.push(TopBarAction::Undo);
-                }
-            });
-        });
-    });
+            let mut history_button =
+                |ui: &mut egui::Ui, enabled: bool, icon: UiIcon, label: &str, action: TopBarAction| {
+                    if enabled {
+                        if widgets::icon_button_compact(ui, atlas, theme, icon, false, label)
+                            .clicked()
+                        {
+                            actions.push(action);
+                        }
+                    } else {
+                        ui.add_enabled_ui(false, |ui| {
+                            if widgets::icon_button_compact(ui, atlas, theme, icon, false, label)
+                                .clicked()
+                            {
+                                actions.push(action);
+                            }
+                        });
+                    }
+                };
+            history_button(ui, can_redo, UiIcon::Redo, "Redo", TopBarAction::Redo);
+            history_button(ui, can_undo, UiIcon::Undo, "Undo", TopBarAction::Undo);
+        },
+    );
 }
 
 pub fn show_tool_options_bar(
@@ -1113,7 +1129,15 @@ fn compact_action_button(
     } else {
         theme.bg_elevated
     };
-    let btn = egui::Button::new(egui::RichText::new(label).size(11.5).color(text_color))
+    let id = egui::Id::unique(("compact_action_button", label, primary, theme.dark));
+    let text = cached_galley(ui, id, || {
+        (
+            label.to_owned(),
+            egui::FontId::proportional(11.5),
+            text_color,
+        )
+    });
+    let btn = egui::Button::new(text)
         .fill(fill)
         .stroke(if primary {
             egui::Stroke::NONE
@@ -1229,12 +1253,15 @@ fn compact_pct_slider(
     max: i32,
 ) -> bool {
     let slider = widgets::darkline_slider(ui, theme, value, min, max, 56.0);
-    ui.label(
-        egui::RichText::new(format!("{}%", *value))
-            .size(11.0)
-            .color(theme.text_secondary)
-            .monospace(),
-    );
+    let id = egui::Id::unique(("compact_pct_slider", *value, theme.dark));
+    let text = cached_galley(ui, id, || {
+        (
+            format!("{}%", *value),
+            egui::FontId::monospace(11.0),
+            theme.text_secondary,
+        )
+    });
+    ui.label(text);
     slider.changed()
 }
 
@@ -1258,11 +1285,48 @@ fn compact_int_slider(
 }
 
 fn compact_label(ui: &mut egui::Ui, theme: &ThemeColors, text: &str) {
-    ui.label(
-        egui::RichText::new(text)
-            .size(11.0)
-            .color(theme.text_muted),
-    );
+    let id = egui::Id::unique(("compact_label", text, theme.dark));
+    let galley = cached_galley(ui, id, || {
+        (
+            text.to_owned(),
+            egui::FontId::proportional(11.0),
+            theme.text_muted,
+        )
+    });
+    ui.label(galley);
+}
+
+fn cached_galley(
+    ui: &egui::Ui,
+    id: egui::Id,
+    build: impl FnOnce() -> (String, egui::FontId, egui::Color32),
+) -> std::sync::Arc<egui::Galley> {
+    if let Some(galley) = ui.data(|d| d.get_temp::<std::sync::Arc<egui::Galley>>(id)) {
+        return galley;
+    }
+    let (text, font_id, color) = build();
+    let galley = ui.painter().layout_no_wrap(text, font_id, color);
+    ui.data_mut(|d| d.insert_temp(id, galley.clone()));
+    galley
+}
+
+fn cached_keyed_galley<K: PartialEq + Clone + Send + Sync + 'static>(
+    ui: &egui::Ui,
+    id: egui::Id,
+    key: K,
+    build: impl FnOnce() -> (String, egui::FontId, egui::Color32),
+) -> std::sync::Arc<egui::Galley> {
+    if let Some((cached_key, galley)) =
+        ui.data(|d| d.get_temp::<(K, std::sync::Arc<egui::Galley>)>(id))
+    {
+        if cached_key == key {
+            return galley;
+        }
+    }
+    let (text, font_id, color) = build();
+    let galley = ui.painter().layout_no_wrap(text, font_id, color);
+    ui.data_mut(|d| d.insert_temp(id, (key, galley.clone())));
+    galley
 }
 
 fn tool_tooltip(state: &AppState, tool: ToolKind) -> String {
@@ -1287,78 +1351,165 @@ pub fn show_status_hud(
 ) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        ui.label(
-            egui::RichText::new(format!("{} × {} px", state.doc.width, state.doc.height))
-                .size(11.0)
-                .color(theme.text_secondary)
-                .monospace(),
+        let doc_id = egui::Id::unique(("hud_doc", theme.dark));
+        let doc_text = cached_keyed_galley(
+            ui,
+            doc_id,
+            (state.doc.width, state.doc.height),
+            || {
+                (
+                    format!("{} × {} px", state.doc.width, state.doc.height),
+                    egui::FontId::monospace(11.0),
+                    theme.text_secondary,
+                )
+            },
         );
-        if let Some(sel) = selection_size(state) {
-            ui.label(
-                egui::RichText::new(sel)
-                    .size(11.0)
-                    .color(theme.text_secondary)
-                    .monospace(),
-            );
+        ui.label(doc_text);
+        if let Some((sw, sh)) = selection_size(state) {
+            let id = egui::Id::unique(("hud_sel", theme.dark));
+            let text = cached_keyed_galley(ui, id, (sw, sh), || {
+                (
+                    format!("{sw} × {sh}"),
+                    egui::FontId::monospace(11.0),
+                    theme.text_secondary,
+                )
+            });
+            ui.label(text);
         }
         let layer_idx = state.doc.active_layer.min(state.doc.layers.len().saturating_sub(1));
         if let Some(layer) = state.doc.layers.get(layer_idx) {
-            let name = if layer.name.is_empty() {
-                format!("Layer {}", layer_idx + 1)
-            } else {
-                layer.name.clone()
-            };
             let warn = !layer.visible || layer.opacity <= 0.0;
             let color = if warn {
                 theme.danger
             } else {
                 theme.text_secondary
             };
-            ui.label(egui::RichText::new(name).size(11.0).color(color));
+            let id = egui::Id::unique(("hud_layer", theme.dark));
+            let hit = ui.data_mut(|d| {
+                let entry = d.get_temp_mut_or_insert_with(id, || {
+                    (
+                        (usize::MAX, String::new(), false),
+                        None::<std::sync::Arc<egui::Galley>>,
+                    )
+                });
+                if entry.0.0 == layer_idx && entry.0.2 == warn && entry.0.1 == layer.name {
+                    entry.1.clone()
+                } else {
+                    None
+                }
+            });
+            let text = match hit {
+                Some(text) => text,
+                None => {
+                    let name = if layer.name.is_empty() {
+                        format!("Layer {}", layer_idx + 1)
+                    } else {
+                        layer.name.clone()
+                    };
+                    let key = (layer_idx, name.clone(), warn);
+                    let text = ui.painter().layout_no_wrap(
+                        name,
+                        egui::FontId::proportional(11.0),
+                        color,
+                    );
+                    ui.data_mut(|d| d.insert_temp(id, (key, Some(text.clone()))));
+                    text
+                }
+            };
+            ui.label(text);
             if layer.locked {
-                ui.label(egui::RichText::new("[Locked]").size(11.0).color(theme.danger));
+                let id = egui::Id::unique(("hud_locked", theme.dark));
+                let text = cached_galley(ui, id, || {
+                    (
+                        "[Locked]".to_owned(),
+                        egui::FontId::proportional(11.0),
+                        theme.danger,
+                    )
+                });
+                ui.label(text);
             }
             if layer.alpha_lock {
-                ui.label(egui::RichText::new("[α]").size(11.0).color(theme.text_muted));
+                let id = egui::Id::unique(("hud_alpha", theme.dark));
+                let text = cached_galley(ui, id, || {
+                    (
+                        "[α]".to_owned(),
+                        egui::FontId::proportional(11.0),
+                        theme.text_muted,
+                    )
+                });
+                ui.label(text);
             }
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let coords = match cursor_doc_pos {
-                Some((x, y)) => format!("({}, {})", x.floor() as i64, y.floor() as i64),
-                None => "(—, —)".to_string(),
-            };
-            ui.label(
-                egui::RichText::new(coords)
-                    .size(11.0)
-                    .color(theme.text_muted)
-                    .monospace(),
-            );
+            let coords_key = cursor_doc_pos.map(|(x, y)| (x.floor() as i64, y.floor() as i64));
+            let coords_id = egui::Id::unique(("hud_coords", theme.dark));
+            let coords = cached_keyed_galley(ui, coords_id, coords_key, || {
+                let coords = match coords_key {
+                    Some((x, y)) => format!("({x}, {y})"),
+                    None => "(—, —)".to_owned(),
+                };
+                (
+                    coords,
+                    egui::FontId::monospace(11.0),
+                    theme.text_muted,
+                )
+            });
+            ui.label(coords);
             if io.is_saving_tab(state.active_tab_id) {
                 // The I/O worker requests a repaint on completion.
-                ui.label(egui::RichText::new("Saving…").size(11.0).color(theme.text_secondary));
+                let id = egui::Id::unique(("hud_saving", theme.dark));
+                let text = cached_galley(ui, id, || {
+                    (
+                        "Saving…".to_owned(),
+                        egui::FontId::proportional(11.0),
+                        theme.text_secondary,
+                    )
+                });
+                ui.label(text);
             }
             if let Some(msg) = toast {
-                ui.label(
-                    egui::RichText::new(msg)
-                        .size(11.0)
-                        .color(theme.text_primary),
-                );
+                let id = egui::Id::unique(("hud_toast", theme.dark));
+                let hit = ui.data_mut(|d| {
+                    let entry = d.get_temp_mut_or_insert_with(id, || {
+                        (None::<String>, None::<std::sync::Arc<egui::Galley>>)
+                    });
+                    if entry.0.as_deref() == Some(msg) {
+                        entry.1.clone()
+                    } else {
+                        None
+                    }
+                });
+                let text = match hit {
+                    Some(text) => text,
+                    None => {
+                        let text = ui.painter().layout_no_wrap(
+                            msg.to_owned(),
+                            egui::FontId::proportional(11.0),
+                            theme.text_primary,
+                        );
+                        ui.data_mut(|d| {
+                            d.insert_temp(id, (Some(msg.to_owned()), Some(text.clone())))
+                        });
+                        text
+                    }
+                };
+                ui.label(text);
             }
         });
     });
 }
 
-fn selection_size(state: &AppState) -> Option<String> {
+fn selection_size(state: &AppState) -> Option<(i32, i32)> {
     if let Some(f) = &state.floating {
         let w = (f.w as f64 * f.scale_x.abs()).round() as i32;
         let h = (f.h as f64 * f.scale_y.abs()).round() as i32;
-        return Some(format!("{w} × {h}"));
+        return Some((w, h));
     }
     match &state.selection {
-        Some(crate::selection::Selection::Rect(_, _, w, h)) => Some(format!("{w} × {h}")),
+        Some(crate::selection::Selection::Rect(_, _, w, h)) => Some((*w, *h)),
         Some(crate::selection::Selection::Region { tight_bbox, .. }) => {
-            tight_bbox.map(|(_, _, w, h)| format!("{w} × {h}"))
+            tight_bbox.map(|(_, _, w, h)| (w, h))
         }
         None => None,
     }
