@@ -1,10 +1,11 @@
 //! Async file I/O, native dialogs, OS clipboard, and updater worker.
 
+use crate::document::composite::premultiply_in_place;
 #[cfg(not(test))]
-use crate::document::{composite::premultiply_in_place, MAX_CANVAS_DIMENSION};
-use crate::document::{premul_to_straight_rgba, Document};
+use crate::document::{premul_to_straight_rgba, MAX_CANVAS_DIMENSION};
+use crate::document::Document;
 use crate::selection::{region_mask_outline_segments, Selection, SelectionOp};
-use crate::state::{AppState, FloatingSelection};
+use crate::state::{AppState, ClipboardImage, FloatingSelection};
 use crate::tools::flood_select_with_options;
 use crate::updater::{self, UpdateApplyResult, UpdateCheckResult, UpdateInfo};
 use std::cell::{Cell, RefCell};
@@ -150,6 +151,41 @@ fn try_acquire_dialog(flag: &Arc<AtomicBool>) -> Option<DialogGuard> {
     }
 }
 
+type LoadJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Persistent worker pair for queued document loads, created on first use.
+struct LoadPool {
+    tx: Sender<LoadJob>,
+}
+
+impl LoadPool {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<LoadJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        for index in 0..MAX_CONCURRENT_LOADS {
+            let rx = Arc::clone(&rx);
+            std::thread::Builder::new()
+                .name(format!("wooly-load-{index}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(job) => job(),
+                        Err(_) => break,
+                    }
+                })
+                .expect("failed to spawn load worker");
+        }
+        Self { tx }
+    }
+
+    fn submit(&self, job: LoadJob) -> Result<(), LoadJob> {
+        self.tx.send(job).map_err(|err| err.0)
+    }
+}
+
 /// Owns the I/O channel and in-flight save / load / update guards.
 pub struct IoManager {
     tx: Sender<IoEvent>,
@@ -157,6 +193,7 @@ pub struct IoManager {
     in_flight_saves: HashMap<u64, PathBuf>,
     active_loads: usize,
     load_queue: VecDeque<(egui::Context, PathBuf)>,
+    load_pool: Option<LoadPool>,
     update_in_flight: bool,
     pending_manual_check: bool,
     pending_download: Option<(egui::Context, UpdateInfo)>,
@@ -186,6 +223,7 @@ impl IoManager {
             in_flight_saves: HashMap::new(),
             active_loads: 0,
             load_queue: VecDeque::new(),
+            load_pool: None,
             update_in_flight: false,
             pending_manual_check: false,
             pending_download: None,
@@ -279,13 +317,21 @@ impl IoManager {
             };
             self.active_loads += 1;
             let tx = self.tx.clone();
-            std::thread::spawn(move || {
+            let job: LoadJob = Box::new(move || {
                 let (result, notice) = match load_document(&path) {
                     Ok((doc, notice)) => (Ok(doc), notice),
                     Err(e) => (Err(e.to_string()), None),
                 };
                 send_event(&tx, &ctx, IoEvent::DocumentLoaded { path, result, notice });
             });
+            let submitted = self
+                .load_pool
+                .get_or_insert_with(LoadPool::new)
+                .submit(job);
+            if let Err(job) = submitted {
+                self.load_pool = None;
+                std::thread::spawn(job);
+            }
         }
     }
 
@@ -866,9 +912,7 @@ pub fn clone_tab_doc_with_floating_committed(state: &AppState, tab_id: u64) -> O
 #[cfg(not(test))]
 enum ClipboardCommand {
     SetImage {
-        width: usize,
-        height: usize,
-        bytes: Vec<u8>,
+        image: ClipboardImage,
     },
     GetImage {
         reply: Sender<ClipboardRead>,
@@ -906,16 +950,14 @@ fn clipboard_worker() -> &'static Sender<ClipboardCommand> {
             let mut clipboard: Option<arboard::Clipboard> = None;
             while let Ok(cmd) = rx.recv() {
                 match cmd {
-                    ClipboardCommand::SetImage {
-                        width,
-                        height,
-                        bytes,
-                    } => {
+                    ClipboardCommand::SetImage { image } => {
                         if let Some(cb) = ensure_clipboard(&mut clipboard) {
+                            let (w, h, premul) = image.as_ref();
+                            let straight = premul_to_straight_rgba(premul);
                             let _ = cb.set_image(arboard::ImageData {
-                                width,
-                                height,
-                                bytes: bytes.into(),
+                                width: *w as usize,
+                                height: *h as usize,
+                                bytes: straight.into(),
                             });
                         }
                     }
@@ -923,32 +965,12 @@ fn clipboard_worker() -> &'static Sender<ClipboardCommand> {
                         let outcome = match ensure_clipboard(&mut clipboard) {
                             None => ClipboardRead::Unavailable,
                             Some(cb) => match cb.get_image() {
-                                Ok(image) => {
-                                    if image.width > 0 && image.height > 0 {
-                                        let expected = image
-                                            .width
-                                            .saturating_mul(image.height)
-                                            .saturating_mul(4);
-                                        if image.bytes.len() >= expected {
-                                            let mut premul = image.bytes.into_owned();
-                                            premul.truncate(expected);
-                                            premultiply_in_place(&mut premul);
-                                            match (
-                                                i32::try_from(image.width),
-                                                i32::try_from(image.height),
-                                            ) {
-                                                (Ok(w), Ok(h)) => {
-                                                    ClipboardRead::Image(w, h, premul)
-                                                }
-                                                _ => ClipboardRead::NoImage,
-                                            }
-                                        } else {
-                                            ClipboardRead::NoImage
-                                        }
-                                    } else {
-                                        ClipboardRead::NoImage
-                                    }
-                                }
+                                Ok(image) => prepare_clipboard_image(
+                                    image.width,
+                                    image.height,
+                                    image.bytes.into_owned(),
+                                    MAX_CANVAS_DIMENSION,
+                                ),
                                 Err(err) => classify_clipboard_error(&err),
                             },
                         };
@@ -961,36 +983,71 @@ fn clipboard_worker() -> &'static Sender<ClipboardCommand> {
     })
 }
 
-fn cap_clipboard_image(w: i32, h: i32, premul: Vec<u8>, max_dim: u32) -> (i32, i32, Vec<u8>) {
+fn cap_clipboard_image_in_place(
+    w: i32,
+    h: i32,
+    pixels: &mut Vec<u8>,
+    max_dim: u32,
+) -> (i32, i32) {
     if w <= 0 || h <= 0 {
-        return (w, h, premul);
+        return (w, h);
     }
-    let max_dim = max_dim as i32;
+    let max_dim = max_dim.min(i32::MAX as u32) as i32;
     if w <= max_dim && h <= max_dim {
-        return (w, h, premul);
+        return (w, h);
     }
     let new_w = w.min(max_dim);
     let new_h = h.min(max_dim);
     let src_stride = w as usize * 4;
     let dst_stride = new_w as usize * 4;
-    let mut out = vec![0u8; dst_stride * new_h as usize];
+    let dst_len = dst_stride * new_h as usize;
+    let orig_len = pixels.len();
+    if orig_len < dst_len {
+        pixels.resize(dst_len, 0);
+    }
     for row in 0..new_h as usize {
         let src_start = row * src_stride;
         let src_end = src_start + dst_stride;
-        if src_end <= premul.len() {
-            out[row * dst_stride..(row + 1) * dst_stride]
-                .copy_from_slice(&premul[src_start..src_end]);
+        let dst_start = row * dst_stride;
+        if src_end <= orig_len {
+            pixels.copy_within(src_start..src_end, dst_start);
+        } else {
+            pixels[dst_start..dst_start + dst_stride].fill(0);
         }
     }
-    (new_w, new_h, out)
+    pixels.truncate(dst_len);
+    pixels.shrink_to_fit();
+    (new_w, new_h)
 }
 
-/// Convert premul RGBA to straight, stash premul internally, and write the OS clipboard.
+fn prepare_clipboard_image(
+    width: usize,
+    height: usize,
+    mut bytes: Vec<u8>,
+    max_dim: u32,
+) -> ClipboardRead {
+    if width == 0 || height == 0 {
+        return ClipboardRead::NoImage;
+    }
+    let expected = width.saturating_mul(height).saturating_mul(4);
+    if bytes.len() < expected {
+        return ClipboardRead::NoImage;
+    }
+    bytes.truncate(expected);
+    let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+        return ClipboardRead::NoImage;
+    };
+    let (w, h) = cap_clipboard_image_in_place(w, h, &mut bytes, max_dim);
+    premultiply_in_place(&mut bytes);
+    ClipboardRead::Image(w, h, bytes)
+}
+
+/// Stash premul RGBA internally and send it to the OS clipboard worker.
 pub fn copy_premul_to_clipboard(
     w: i32,
     h: i32,
     mut premul_rgba: Vec<u8>,
-    internal_fallback: &mut Option<(i32, i32, Vec<u8>)>,
+    internal_fallback: &mut Option<ClipboardImage>,
 ) {
     if w <= 0 || h <= 0 {
         return;
@@ -1005,21 +1062,17 @@ pub fn copy_premul_to_clipboard(
         return;
     }
     premul_rgba.truncate(expected);
-    let (_, _, premul) = internal_fallback.insert((w, h, premul_rgba));
-    let straight = premul_to_straight_rgba(premul);
+    let image: ClipboardImage = Arc::new((w, h, premul_rgba));
     #[cfg(not(test))]
     let _ = clipboard_worker().send(ClipboardCommand::SetImage {
-        width: w as usize,
-        height: h as usize,
-        bytes: straight,
+        image: Arc::clone(&image),
     });
-    #[cfg(test)]
-    let _ = straight;
+    *internal_fallback = Some(image);
 }
 
 /// Read the OS clipboard as premul RGBA, falling back to the in-app copy.
 pub fn paste_premul_from_clipboard(
-    internal_fallback: &Option<(i32, i32, Vec<u8>)>,
+    internal_fallback: &Option<ClipboardImage>,
 ) -> Option<(i32, i32, Vec<u8>)> {
     #[cfg(not(test))]
     {
@@ -1030,18 +1083,16 @@ pub fn paste_premul_from_clipboard(
         {
             if let Ok(outcome) = reply_rx.recv() {
                 match outcome {
-                    ClipboardRead::Image(w, h, premul) => {
-                        let (w, h, premul) =
-                            cap_clipboard_image(w, h, premul, MAX_CANVAS_DIMENSION);
-                        return Some((w, h, premul));
-                    }
+                    ClipboardRead::Image(w, h, premul) => return Some((w, h, premul)),
                     ClipboardRead::NoImage => return None,
                     ClipboardRead::Unavailable => {}
                 }
             }
         }
     }
-    internal_fallback.clone()
+    internal_fallback
+        .as_ref()
+        .map(|image| (image.0, image.1, image.2.clone()))
 }
 
 fn send_event(tx: &Sender<IoEvent>, ctx: &egui::Context, event: IoEvent) {
@@ -1415,6 +1466,28 @@ mod tests {
         }
     }
 
+    fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+        crate::ui::canvas::alloc_counter::start();
+        let result = f();
+        let (allocs, bytes) = crate::ui::canvas::alloc_counter::stop();
+        (result, allocs, bytes)
+    }
+
+    fn current_thread_count() -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            let status = fs::read_to_string("/proc/self/status").ok()?;
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Threads:"))
+                .and_then(|value| value.trim().parse().ok())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     fn wait_for_events(
         io: &mut IoManager,
         count: usize,
@@ -1627,17 +1700,24 @@ mod tests {
     #[test]
     fn copy_and_paste_clipboard_roundtrip_uses_fallback() {
         let premul = vec![128, 0, 0, 128, 0, 255, 0, 255];
-        let mut fallback = None;
+        let mut fallback: Option<ClipboardImage> = None;
         let original = premul.as_ptr();
         copy_premul_to_clipboard(2, 1, premul, &mut fallback);
-        assert_eq!(fallback.as_ref().map(|c| (c.0, c.1)), Some((2, 1)));
-        assert_eq!(fallback.as_ref().unwrap().2.as_ptr(), original);
-        assert_eq!(fallback.as_ref().unwrap().2, [128, 0, 0, 128, 0, 255, 0, 255]);
+        let image = fallback.as_ref().expect("fallback");
+        assert_eq!((image.0, image.1), (2, 1));
+        assert_eq!(image.2.as_ptr(), original);
+        assert_eq!(image.2, [128, 0, 0, 128, 0, 255, 0, 255]);
+        let shared = fallback.clone().expect("fallback");
+        assert!(
+            Arc::ptr_eq(image, &shared),
+            "fallback clones must be refcount bumps"
+        );
 
         let pasted = paste_premul_from_clipboard(&fallback).expect("paste");
         assert_eq!(pasted.0, 2);
         assert_eq!(pasted.1, 1);
         assert_eq!(pasted.2, [128, 0, 0, 128, 0, 255, 0, 255]);
+        assert_eq!(fallback.as_ref().unwrap().2.as_ptr(), original);
         assert!(paste_premul_from_clipboard(&None).is_none());
     }
 
@@ -1951,11 +2031,37 @@ mod tests {
         for i in 0..(3 * 3 * 4) {
             data.push(i as u8);
         }
-        let (w, h, capped) = cap_clipboard_image(3, 3, data, 2);
+        let (w, h) = cap_clipboard_image_in_place(3, 3, &mut data, 2);
         assert_eq!((w, h), (2, 2));
-        assert_eq!(capped.len(), 2 * 2 * 4);
-        assert_eq!(&capped[0..8], &[0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(&capped[8..16], &[12, 13, 14, 15, 16, 17, 18, 19]);
+        assert_eq!(data.len(), 2 * 2 * 4);
+        assert_eq!(&data[0..8], &[0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(&data[8..16], &[12, 13, 14, 15, 16, 17, 18, 19]);
+    }
+
+    #[test]
+    fn prepare_clipboard_image_crops_before_premultiplying() {
+        let mut straight = Vec::new();
+        for _ in 0..2 {
+            for _ in 0..3 {
+                straight.extend_from_slice(&[200, 100, 50, 128]);
+            }
+        }
+        let ClipboardRead::Image(w, h, premul) = prepare_clipboard_image(3, 2, straight, 2) else {
+            panic!("expected image");
+        };
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(premul.len(), 2 * 2 * 4);
+        for px in premul.as_chunks::<4>().0 {
+            assert_eq!(px, &[100, 50, 25, 128]);
+        }
+        assert!(matches!(
+            prepare_clipboard_image(0, 2, vec![0; 16], 2),
+            ClipboardRead::NoImage
+        ));
+        assert!(matches!(
+            prepare_clipboard_image(2, 2, vec![0; 15], 2),
+            ClipboardRead::NoImage
+        ));
     }
 
     #[test]
@@ -2029,6 +2135,197 @@ mod tests {
         }
         assert_eq!(io.pending_load_count(), 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_queue_caps_concurrency_and_reuses_pool() {
+        let root = temp_dir("load_cap");
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let mut paths = Vec::new();
+        for i in 0..5 {
+            let path = root.join(format!("img_{i}.png"));
+            Document::new(4, 4).save_raster_image(&path).unwrap();
+            paths.push(path);
+        }
+        for path in &paths {
+            io.spawn_load_file(ctx.clone(), path.clone());
+        }
+        assert_eq!(io.active_loads, MAX_CONCURRENT_LOADS);
+        assert_eq!(io.load_queue.len(), paths.len() - MAX_CONCURRENT_LOADS);
+        assert_eq!(io.pending_load_count(), paths.len());
+        let pool = io.load_pool.as_ref().expect("load pool created") as *const LoadPool;
+
+        let mut loaded = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while loaded.len() < paths.len() && Instant::now() < deadline {
+            for event in io.poll_events() {
+                if let IoEvent::DocumentLoaded { path, result, .. } = event {
+                    assert!(result.is_ok(), "{:?}", result.err());
+                    loaded.push(path);
+                }
+            }
+            assert!(io.active_loads <= MAX_CONCURRENT_LOADS);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(loaded.len(), paths.len());
+        loaded.sort();
+        let mut expected = paths.clone();
+        expected.sort();
+        assert_eq!(loaded, expected);
+        assert_eq!(io.pending_load_count(), 0);
+        assert_eq!(
+            io.load_pool.as_ref().expect("load pool retained") as *const LoadPool,
+            pool
+        );
+
+        io.spawn_load_file(ctx, paths[0].clone());
+        let _ = wait_for_event(&mut io, |event| {
+            matches!(event, IoEvent::DocumentLoaded { .. })
+        });
+        assert_eq!(
+            io.load_pool.as_ref().expect("load pool reused") as *const LoadPool,
+            pool
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with --ignored --nocapture bench_"]
+    fn bench_load_batch() {
+        let root = temp_dir("bench_load_batch");
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let count = 100;
+        let mut paths = Vec::with_capacity(count);
+        for i in 0..count {
+            let path = root.join(format!("img_{i}.png"));
+            Document::new(64, 64).save_raster_image(&path).unwrap();
+            paths.push(path);
+        }
+        let threads_before = current_thread_count();
+        let start = Instant::now();
+        for path in &paths {
+            io.spawn_load_file(ctx.clone(), path.clone());
+        }
+        let spawn_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let events = wait_for_events(&mut io, count, |event| {
+            matches!(event, IoEvent::DocumentLoaded { .. })
+        });
+        let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let threads_after = current_thread_count();
+        for event in events {
+            if let IoEvent::DocumentLoaded { result, .. } = event {
+                assert!(result.is_ok(), "{:?}", result.err());
+            }
+        }
+        println!(
+            "BENCH load_batch count={count} spawn_ms={spawn_ms:.2} total_ms={total_ms:.2} threads_before={threads_before:?} threads_after={threads_after:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with --ignored --nocapture bench_"]
+    fn bench_clipboard_oversize_crop() {
+        let width = 20000usize;
+        let height = 2000usize;
+        let bytes = vec![200u8; width * height * 4];
+        let start = Instant::now();
+        let (out, alloc_count, alloc_bytes) = measure_allocs(|| {
+            let ClipboardRead::Image(w, h, out) = prepare_clipboard_image(
+                width,
+                height,
+                bytes,
+                crate::document::MAX_CANVAS_DIMENSION,
+            ) else {
+                panic!("expected image");
+            };
+            assert_eq!((w, h), (16384, 2000));
+            out
+        });
+        assert_eq!(out.len(), 16384 * 2000 * 4);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH clipboard_oversize_crop ms={ms:.2} allocs={alloc_count} alloc_mb={:.1} out_mb={:.1}",
+            alloc_bytes as f64 / (1024.0 * 1024.0),
+            (16384.0 * 2000.0 * 4.0) / (1024.0 * 1024.0),
+        );
+        if let Ok(status) = fs::read_to_string("/proc/self/status") {
+            if let Some(line) = status.lines().find(|l| l.starts_with("VmHWM:")) {
+                println!("BENCH clipboard_oversize_crop {line}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with --ignored --nocapture bench_"]
+    fn bench_load_pool_overhead() {
+        let n = 1000;
+        let start = Instant::now();
+        let mut handles = Vec::with_capacity(n);
+        for _ in 0..n {
+            handles.push(std::thread::spawn(|| {}));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let spawn_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        let pool = LoadPool::new();
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        for _ in 0..n {
+            let tx = tx.clone();
+            assert!(pool
+                .submit(Box::new(move || {
+                    let _ = tx.send(());
+                }))
+                .is_ok());
+        }
+        for _ in 0..n {
+            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        let pool_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH load_pool_overhead jobs={n} spawn_join_ms={spawn_ms:.2} pool_ms={pool_ms:.2}"
+        );
+    }
+
+    #[test]
+    fn load_pool_reuses_two_workers() {
+        let pool = LoadPool::new();
+        let (tx, rx) = mpsc::channel();
+        let barrier = Arc::new(std::sync::Barrier::new(MAX_CONCURRENT_LOADS));
+        for _ in 0..MAX_CONCURRENT_LOADS {
+            let tx = tx.clone();
+            let barrier = Arc::clone(&barrier);
+            assert!(pool
+                .submit(Box::new(move || {
+                    barrier.wait();
+                    let _ = tx.send(std::thread::current().id());
+                }))
+                .is_ok());
+        }
+        let first: Vec<_> = (0..MAX_CONCURRENT_LOADS)
+            .map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        assert_ne!(first[0], first[1], "both workers should run concurrently");
+        for _ in 0..6 {
+            let tx = tx.clone();
+            assert!(pool
+                .submit(Box::new(move || {
+                    let _ = tx.send(std::thread::current().id());
+                }))
+                .is_ok());
+        }
+        for _ in 0..6 {
+            let id = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                first.contains(&id),
+                "job ran on a fresh thread instead of a pooled worker"
+            );
+        }
     }
 
     #[test]

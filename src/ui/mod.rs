@@ -19,7 +19,7 @@ use crate::palette::parse_palette_bytes;
 use crate::recovery::RecoveryEntry;
 use crate::selection::Selection;
 use crate::settings::{self, ColorTheme};
-use crate::state::{AppState, FloatingSelection, LiveFilterBackup};
+use crate::state::{AppState, ClipboardImage, FloatingSelection, LiveFilterBackup};
 use crate::tools::{copy_rect, copy_region_selection, DirtyRect, ToolKind};
 use crate::updater::{self, UpdateApplyResult, UpdateCheckResult};
 use color_panel::{ColorPanelAction, ColorPanelState};
@@ -68,11 +68,23 @@ static CSD_BORDER_LAYER_ID: std::sync::LazyLock<egui::LayerId> = std::sync::Lazy
     )
 });
 
+type ClipboardFallback = Option<ClipboardImage>;
 type PastePayload = Option<(i32, i32, Vec<u8>)>;
 
 struct PendingPaste {
     as_new_layer: bool,
-    rx: std::sync::mpsc::Receiver<(PastePayload, PastePayload)>,
+    rx: std::sync::mpsc::Receiver<(ClipboardFallback, PastePayload)>,
+    fallback: ClipboardFallback,
+}
+
+fn run_paste_worker(
+    fallback: ClipboardFallback,
+    tx: std::sync::mpsc::Sender<(ClipboardFallback, PastePayload)>,
+    ctx: egui::Context,
+) {
+    let result = paste_premul_from_clipboard(&fallback);
+    let _ = tx.send((fallback, result));
+    ctx.request_repaint();
 }
 
 pub struct WoolyApp {
@@ -1307,26 +1319,30 @@ impl WoolyApp {
         let Some(pending) = self.pending_paste.as_ref() else {
             return;
         };
-        let (fallback, result) = match pending.rx.try_recv() {
-            Ok(value) => value,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.pending_paste = None;
-                return;
-            }
-        };
+        let received = pending.rx.try_recv();
         let as_new_layer = pending.as_new_layer;
-        self.pending_paste = None;
-        if self.state.clipboard.is_none() {
-            self.state.clipboard = fallback;
-        }
-        let Some((w, h, premul)) = result else {
-            return;
-        };
-        if as_new_layer {
-            self.finish_paste_as_new_layer(w, h, premul);
-        } else {
-            self.finish_paste(w, h, premul);
+        match received {
+            Ok((fallback, result)) => {
+                self.pending_paste = None;
+                if self.state.clipboard.is_none() {
+                    self.state.clipboard = fallback;
+                }
+                let Some((w, h, premul)) = result else {
+                    return;
+                };
+                if as_new_layer {
+                    self.finish_paste_as_new_layer(w, h, premul);
+                } else {
+                    self.finish_paste(w, h, premul);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let fallback = self.pending_paste.take().and_then(|p| p.fallback);
+                if self.state.clipboard.is_none() {
+                    self.state.clipboard = fallback;
+                }
+            }
         }
     }
 
@@ -2455,14 +2471,15 @@ impl WoolyApp {
             return;
         }
         let fallback = self.state.clipboard.take();
+        let pending_fallback = fallback.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = paste_premul_from_clipboard(&fallback);
-            let _ = tx.send((fallback, result));
-            worker_ctx.request_repaint();
+        std::thread::spawn(move || run_paste_worker(fallback, tx, worker_ctx));
+        self.pending_paste = Some(PendingPaste {
+            as_new_layer,
+            rx,
+            fallback: pending_fallback,
         });
-        self.pending_paste = Some(PendingPaste { as_new_layer, rx });
         ctx.request_repaint();
     }
 
@@ -3597,6 +3614,7 @@ mod visual_tests {
     use egui_kittest::kittest::Queryable;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     // Serializes harness/render tests: parallel wgpu/Vulkan visual tests can SIGSEGV.
     static VISUAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4177,7 +4195,8 @@ mod visual_tests {
             let app = harness.state_mut();
             app.state.selection = Some(crate::selection::Selection::Rect(20, 20, 8, 8));
             app.copy();
-            let (w, h, data) = app.state.clipboard.clone().expect("copy stashed clipboard");
+            let clipboard = app.state.clipboard.clone().expect("copy stashed clipboard");
+            let (w, h, data) = (clipboard.0, clipboard.1, clipboard.2.clone());
             app.finish_paste(w, h, data);
         }
         harness.run_steps(2);
@@ -5316,7 +5335,7 @@ mod visual_tests {
         let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
-        state.clipboard = Some((2, 2, [255, 0, 0, 255].repeat(4)));
+        state.clipboard = Some(Arc::new((2, 2, [255, 0, 0, 255].repeat(4))));
         let mut app = WoolyApp::new_for_test(state);
         app.paste(&ctx);
         assert!(app.pending_paste.is_some());
@@ -5333,6 +5352,7 @@ mod visual_tests {
         app.pending_paste = Some(PendingPaste {
             as_new_layer: false,
             rx,
+            fallback: None,
         });
         app.poll_pending_paste();
         assert!(app.state.floating.is_some());
@@ -5342,9 +5362,56 @@ mod visual_tests {
         app.pending_paste = Some(PendingPaste {
             as_new_layer: false,
             rx,
+            fallback: None,
         });
         app.poll_pending_paste();
         assert!(matches!(app.modal, Some(ModalDialog::OversizePaste { .. })));
+    }
+
+    #[test]
+    fn spawn_paste_shares_clipboard_fallback_without_copying() {
+        let _clipboard = lock_clipboard_tests();
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        let fallback = Arc::new((2, 2, [255, 0, 0, 255].repeat(4)));
+        state.clipboard = Some(Arc::clone(&fallback));
+        let mut app = WoolyApp::new_for_test(state);
+        app.paste(&ctx);
+        let pending = app.pending_paste.as_ref().expect("pending paste");
+        assert!(Arc::ptr_eq(pending.fallback.as_ref().unwrap(), &fallback));
+        assert!(app.state.clipboard.is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.pending_paste.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            app.poll_pending_paste();
+        }
+        assert!(app.pending_paste.is_none());
+        assert!(Arc::ptr_eq(app.state.clipboard.as_ref().unwrap(), &fallback));
+        assert!(app.state.floating.is_some());
+    }
+
+    #[test]
+    fn paste_worker_requests_repaint_after_sending_result() {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let mut out = ctx.run_pass(egui::RawInput::default(), |_| {});
+            out.textures_delta.clear();
+        }
+        assert!(!ctx.has_requested_repaint());
+        let fallback = Some(Arc::new((1, 1, vec![9, 9, 9, 255])));
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_paste_worker(fallback.clone(), tx, ctx.clone());
+        let (returned, result) = rx.recv().unwrap();
+        assert!(Arc::ptr_eq(
+            returned.as_ref().unwrap(),
+            fallback.as_ref().unwrap()
+        ));
+        assert_eq!(result.unwrap().2, vec![9, 9, 9, 255]);
+        assert!(
+            ctx.has_requested_repaint(),
+            "paste worker must wake the UI after sending the result"
+        );
     }
 
     #[test]
@@ -6144,14 +6211,15 @@ mod visual_tests {
     }
 
     #[test]
-    fn paste_disconnected_channel_clears_pending_and_empty_keeps_it() {
+    fn paste_disconnected_channel_clears_pending_and_restores_fallback() {
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
         let mut app = WoolyApp::new_for_test(state);
-        let (tx, rx) = std::sync::mpsc::channel::<(PastePayload, PastePayload)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(ClipboardFallback, PastePayload)>();
         app.pending_paste = Some(PendingPaste {
             as_new_layer: false,
             rx,
+            fallback: None,
         });
         app.poll_pending_paste();
         assert!(app.pending_paste.is_some());
@@ -6159,17 +6227,37 @@ mod visual_tests {
         app.poll_pending_paste();
         assert!(app.pending_paste.is_none());
 
-        let sentinel = Some((1, 1, vec![9, 9, 9, 255]));
+        let fallback = Some(Arc::new((1, 1, vec![9, 9, 9, 255])));
+        app.state.clipboard = None;
+        let (tx, rx) = std::sync::mpsc::channel::<(ClipboardFallback, PastePayload)>();
+        app.pending_paste = Some(PendingPaste {
+            as_new_layer: false,
+            rx,
+            fallback: fallback.clone(),
+        });
+        drop(tx);
+        app.poll_pending_paste();
+        assert!(app.pending_paste.is_none());
+        assert!(Arc::ptr_eq(
+            app.state.clipboard.as_ref().unwrap(),
+            fallback.as_ref().unwrap()
+        ));
+
+        let sentinel = Some(Arc::new((1, 1, vec![9, 9, 9, 255])));
         app.state.clipboard = None;
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send((sentinel.clone(), Some((2, 2, vec![255; 16])))).unwrap();
         app.pending_paste = Some(PendingPaste {
             as_new_layer: false,
             rx,
+            fallback: None,
         });
         app.poll_pending_paste();
         assert!(app.pending_paste.is_none());
-        assert_eq!(app.state.clipboard, sentinel);
+        assert!(Arc::ptr_eq(
+            app.state.clipboard.as_ref().unwrap(),
+            sentinel.as_ref().unwrap()
+        ));
         assert!(app.state.floating.is_some());
     }
 
@@ -6231,7 +6319,8 @@ mod visual_tests {
         let mut app = WoolyApp::new_for_test(state);
         app.handle_top_bar_action(&ctx, TopBarAction::CopyMerged);
         assert_eq!(app.active_toast(), Some("Copied merged"));
-        let (w, h, data) = app.state.clipboard.as_ref().expect("clipboard").clone();
+        let clipboard = app.state.clipboard.as_ref().expect("clipboard");
+        let (w, h, data) = (clipboard.0, clipboard.1, clipboard.2.clone());
         assert_eq!((w, h), (3, 3));
         let mut expected = crate::document::Layer::new(8, 8, "m");
         expected.pixels.copy_from_slice(&app.state.doc.composite());
@@ -6242,7 +6331,8 @@ mod visual_tests {
 
         app.state.selection = None;
         app.handle_top_bar_action(&ctx, TopBarAction::CopyMerged);
-        let (w, h, data) = app.state.clipboard.as_ref().expect("clipboard").clone();
+        let clipboard = app.state.clipboard.as_ref().expect("clipboard");
+        let (w, h, data) = (clipboard.0, clipboard.1, clipboard.2.clone());
         assert_eq!((w, h), (8, 8));
         assert_eq!(data, app.state.doc.composite());
 
@@ -6262,7 +6352,8 @@ mod visual_tests {
             .unwrap()
             .composite();
         app.handle_top_bar_action(&ctx, TopBarAction::CopyMerged);
-        let (w, h, data) = app.state.clipboard.as_ref().expect("clipboard").clone();
+        let clipboard = app.state.clipboard.as_ref().expect("clipboard");
+        let (w, h, data) = (clipboard.0, clipboard.1, clipboard.2.clone());
         assert_eq!((w, h), (8, 8));
         assert_eq!(data, expected);
     }
@@ -6356,12 +6447,12 @@ mod visual_tests {
         state.doc.layers[0].pixels.fill_color([10, 20, 30, 255]);
         state.doc.layers[0].locked = true;
         state.selection = Some(Selection::Rect(0, 0, 4, 4));
-        state.clipboard = Some((1, 1, vec![9, 9, 9, 255]));
+        state.clipboard = Some(Arc::new((1, 1, vec![9, 9, 9, 255])));
         let mut app = WoolyApp::new_for_test(state);
         app.handle_top_bar_action(&ctx, TopBarAction::Cut);
         assert_eq!(
             app.state.clipboard,
-            Some((1, 1, vec![9, 9, 9, 255]))
+            Some(Arc::new((1, 1, vec![9, 9, 9, 255])))
         );
         assert!(matches!(
             app.state.selection,
@@ -6376,7 +6467,8 @@ mod visual_tests {
         state.selection = Some(Selection::Rect(0, 0, 4, 4));
         let mut app = WoolyApp::new_for_test(state);
         app.handle_top_bar_action(&ctx, TopBarAction::Cut);
-        let (w, h, data) = app.state.clipboard.as_ref().expect("clipboard").clone();
+        let clipboard = app.state.clipboard.as_ref().expect("clipboard");
+        let (w, h, data) = (clipboard.0, clipboard.1, clipboard.2.clone());
         assert_eq!((w, h), (4, 4));
         assert_eq!(data, [10, 20, 30, 255].repeat(16));
         assert_eq!(app.state.doc.layers[0].pixel_premul(0, 0), [0, 0, 0, 0]);
@@ -7229,10 +7321,49 @@ mod visual_tests {
                 app.state
                     .clipboard
                     .as_ref()
-                    .map(|(_, _, b)| b.len() as f64 / (1024.0 * 1024.0))
+                    .map(|image| image.2.len() as f64 / (1024.0 * 1024.0))
                     .unwrap_or(0.0),
             );
             app.state.clipboard = None;
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with --ignored --nocapture bench_"]
+    fn bench_clipboard_copy_paste_4096() {
+        let _clipboard = lock_clipboard_tests();
+        let (ctx, mut app) = bench_app_4096();
+        app.state.selection = None;
+        let start = std::time::Instant::now();
+        let ((), alloc_count, alloc_bytes) = measure_allocs(|| app.copy());
+        let copy_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH clipboard_copy_4096 ms={copy_ms:.2} allocs={alloc_count} alloc_mb={:.1} clipboard_mb={:.1}",
+            alloc_bytes as f64 / (1024.0 * 1024.0),
+            app.state
+                .clipboard
+                .as_ref()
+                .map(|image| image.2.len() as f64 / (1024.0 * 1024.0))
+                .unwrap_or(0.0),
+        );
+
+        let start = std::time::Instant::now();
+        let ((), alloc_count, alloc_bytes) = measure_allocs(|| app.paste(&ctx));
+        let paste_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH clipboard_paste_4096 ms={paste_ms:.2} allocs={alloc_count} alloc_mb={:.1}",
+            alloc_bytes as f64 / (1024.0 * 1024.0),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.pending_paste.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+            app.poll_pending_paste();
+        }
+        assert!(app.pending_paste.is_none());
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(line) = status.lines().find(|l| l.starts_with("VmHWM:")) {
+                println!("BENCH clipboard_copy_paste_4096 {line}");
+            }
         }
     }
 }
