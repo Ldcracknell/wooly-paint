@@ -2,6 +2,7 @@
 //! Hotspots are SVG user-space points (24×24 viewBox) mapped with the same transform as the glyph
 //! so they line up with `widget_to_doc`: brush/eraser = circle center, pencil = tip, shapes = first corner, etc.
 
+use resvg::{tiny_skia, usvg};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
