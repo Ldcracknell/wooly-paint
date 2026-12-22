@@ -29,7 +29,7 @@ const TOOL_GROUPS: [&[ToolKind]; 5] = [
     &[ToolKind::Crop, ToolKind::Move, ToolKind::Hand],
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum TopBarAction {
     NewTab,
     QuickNewTab,
@@ -113,7 +113,7 @@ pub enum TopBarAction {
 
 pub fn show_tab_strip(
     ui: &mut egui::Ui,
-    state: &mut AppState,
+    state: &AppState,
     atlas: &mut IconAtlas,
     theme: &ThemeColors,
     has_closed_tabs: bool,
@@ -122,7 +122,8 @@ pub fn show_tab_strip(
     let is_maximized = ui
         .ctx()
         .input(|i| i.viewport().maximized.unwrap_or(false));
-    let controls_w = 3.0 * 34.0 + 2.0 * 2.0;
+    let controls_w =
+        3.0 * widgets::WINDOW_CONTROL_W + 2.0 * widgets::WINDOW_CONTROL_SPACING;
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -196,8 +197,10 @@ pub fn show_tab_strip(
         // Empty titlebar drag region (click+drag moves window, double-click toggles maximize).
         let drag_w = (ui.available_width() - controls_w - 4.0).max(0.0);
         if drag_w > 0.0 {
-            let (_drag_rect, drag_resp) =
-                ui.allocate_exact_size(egui::vec2(drag_w, 26.0), egui::Sense::click_and_drag());
+            let (_drag_rect, drag_resp) = ui.allocate_exact_size(
+                egui::vec2(drag_w, widgets::WINDOW_CONTROL_H),
+                egui::Sense::click_and_drag(),
+            );
             if drag_resp.double_clicked() {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
@@ -208,7 +211,7 @@ pub fn show_tab_strip(
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.x = widgets::WINDOW_CONTROL_SPACING;
             if widgets::window_control_button(
                 ui,
                 theme,
@@ -249,26 +252,41 @@ pub fn show_tab_strip(
 fn layer_menu_flags(state: &AppState) -> (bool, bool, bool, bool) {
     let locked = state.active_layer_locked();
     let layer_count = state.doc.layers.len();
-    let visible_count = state.doc.layers.iter().filter(|l| l.visible).count();
     let active_idx = state.doc.active_layer;
+    let mut visible_count = 0usize;
+    let mut visible_locked = false;
+    let mut any_locked = false;
+    for layer in &state.doc.layers {
+        if layer.visible {
+            visible_count += 1;
+            visible_locked |= layer.locked;
+        }
+        any_locked |= layer.locked;
+    }
     let below_locked = active_idx > 0
         && state
             .doc
             .layers
             .get(active_idx - 1)
             .is_some_and(|l| l.locked);
-    let visible_locked = state
-        .doc
-        .layers
-        .iter()
-        .any(|l| l.visible && l.locked);
-    let any_locked = state.doc.layers.iter().any(|l| l.locked);
     (
         layer_count > 1 && !locked,
         active_idx > 0 && !locked && !below_locked,
         visible_count >= 2 && !visible_locked,
         layer_count > 1 && !any_locked,
     )
+}
+
+fn check_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    action: TopBarAction,
+    actions: &mut Vec<TopBarAction>,
+) {
+    if ui.button(text).clicked() {
+        actions.push(action);
+        ui.close();
+    }
 }
 
 fn show_app_menu(
@@ -382,10 +400,7 @@ fn show_app_menu(
         } else {
             "    Pixel Grid"
         };
-        if ui.button(grid_label).clicked() {
-            actions.push(TopBarAction::TogglePixelGrid);
-            ui.close();
-        }
+        check_button(ui, grid_label, TopBarAction::TogglePixelGrid, actions);
     });
     ui.menu_button("Layer", |ui| {
         let locked = state.active_layer_locked();
@@ -414,19 +429,13 @@ fn show_app_menu(
         } else {
             "    Alpha Lock"
         };
-        if ui.button(alpha_label).clicked() {
-            actions.push(TopBarAction::LayerToggleAlphaLock);
-            ui.close();
-        }
+        check_button(ui, alpha_label, TopBarAction::LayerToggleAlphaLock, actions);
         let lock_label = if locked {
             "✓  Lock Layer"
         } else {
             "    Lock Layer"
         };
-        if ui.button(lock_label).clicked() {
-            actions.push(TopBarAction::LayerToggleLock);
-            ui.close();
-        }
+        check_button(ui, lock_label, TopBarAction::LayerToggleLock, actions);
         ui.separator();
         ui.add_enabled_ui(can_merge_down, |ui| {
             menu_item(ui, "Merge Down", "", TopBarAction::LayerMergeDown, actions);
@@ -534,10 +543,7 @@ fn show_app_menu(
         } else {
             "    Pixel Grid"
         };
-        if ui.button(grid_label).clicked() {
-            actions.push(TopBarAction::TogglePixelGrid);
-            ui.close();
-        }
+        check_button(ui, grid_label, TopBarAction::TogglePixelGrid, actions);
         ui.separator();
         menu_item(
             ui,
@@ -618,10 +624,7 @@ fn appearance_item(
     } else {
         format!("    {label}")
     };
-    if ui.button(text).clicked() {
-        actions.push(TopBarAction::SetTheme(theme));
-        ui.close();
-    }
+    check_button(ui, &text, TopBarAction::SetTheme(theme), actions);
 }
 
 fn menu_item(
@@ -640,6 +643,18 @@ fn menu_item(
         actions.push(action);
         ui.close();
     }
+}
+
+fn horizontal_toolbar_scroll(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::ScrollArea::horizontal()
+        .id_salt(id_salt)
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, add_contents);
 }
 
 pub fn show_workspace_toolbar(
@@ -668,48 +683,44 @@ pub fn show_workspace_toolbar(
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
         ui.set_clip_rect(left_rect);
-        egui::ScrollArea::horizontal()
-            .id_salt("workspace_toolbar_left")
-            .auto_shrink([false, true])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 1.5;
-                    if widgets::icon_button_compact(
-                        ui,
-                        atlas,
-                        theme,
-                        UiIcon::PanelLeft,
-                        sidebar_open,
-                        "Color sidebar",
-                    )
-                    .clicked()
-                    {
-                        actions.push(TopBarAction::ToggleSidebar);
+        horizontal_toolbar_scroll(ui, "workspace_toolbar_left", |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 1.5;
+                if widgets::icon_button_compact(
+                    ui,
+                    atlas,
+                    theme,
+                    UiIcon::PanelLeft,
+                    sidebar_open,
+                    "Color sidebar",
+                )
+                .clicked()
+                {
+                    actions.push(TopBarAction::ToggleSidebar);
+                }
+                widgets::subtle_divider(ui, theme);
+                for (group_idx, group) in TOOL_GROUPS.iter().enumerate() {
+                    if group_idx > 0 {
+                        widgets::subtle_divider(ui, theme);
                     }
-                    widgets::subtle_divider(ui, theme);
-                    for (group_idx, group) in TOOL_GROUPS.iter().enumerate() {
-                        if group_idx > 0 {
-                            widgets::subtle_divider(ui, theme);
-                        }
-                        for &tool in *group {
-                            let active = state.tool == tool;
-                            if widgets::icon_button_compact_lazy(
-                                ui,
-                                atlas,
-                                theme,
-                                UiIcon::Tool(tool),
-                                active,
-                                || tool_tooltip(state, tool),
-                            )
-                            .clicked()
-                            {
-                                actions.push(TopBarAction::SwitchTool(tool));
-                            }
+                    for &tool in *group {
+                        let active = state.tool == tool;
+                        if widgets::icon_button_compact_lazy(
+                            ui,
+                            atlas,
+                            theme,
+                            UiIcon::Tool(tool),
+                            active,
+                            || tool_tooltip(state, tool),
+                        )
+                        .clicked()
+                        {
+                            actions.push(TopBarAction::SwitchTool(tool));
                         }
                     }
-                });
+                }
             });
+        });
     });
 
     ui.scope_builder(
@@ -807,16 +818,12 @@ pub fn show_tool_options_bar(
 ) {
     let full = ui.available_rect_before_wrap();
     ui.set_min_size(full.size());
-    egui::ScrollArea::horizontal()
-        .id_salt("workspace_tool_options")
-        .auto_shrink([false, true])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                show_tool_options(ui, state, theme, actions);
-            });
+    horizontal_toolbar_scroll(ui, "workspace_tool_options", |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            show_tool_options(ui, state, theme, actions);
         });
+    });
 }
 
 fn show_tool_options(
@@ -830,8 +837,7 @@ fn show_tool_options(
 
     match state.tool {
         ToolKind::Brush => {
-            compact_label(ui, theme, "Size");
-            compact_size(ui, &mut state.brush_size, 1.0, 256.0);
+            compact_size_field(ui, theme, &mut state.brush_size, 1.0, 256.0);
             compact_label(ui, theme, "Hard");
             let mut hardness_pct = (state.brush_hardness * 100.0).round() as i32;
             if compact_pct_slider(ui, theme, &mut hardness_pct, 0, 100) {
@@ -844,8 +850,7 @@ fn show_tool_options(
             }
         }
         ToolKind::Pixel => {
-            compact_label(ui, theme, "Size");
-            compact_size(ui, &mut state.brush_size, 1.0, 64.0);
+            compact_size_field(ui, theme, &mut state.brush_size, 1.0, 64.0);
             compact_label(ui, theme, "Opacity");
             let mut opacity_pct = (state.brush_opacity * 100.0).round() as i32;
             if compact_pct_slider(ui, theme, &mut opacity_pct, 1, 100) {
@@ -858,8 +863,7 @@ fn show_tool_options(
                 state.eraser_pixel_mode = mode == 1;
             }
             let max_size = if state.eraser_pixel_mode { 64.0 } else { 256.0 };
-            compact_label(ui, theme, "Size");
-            compact_size(ui, &mut state.brush_size, 1.0, max_size);
+            compact_size_field(ui, theme, &mut state.brush_size, 1.0, max_size);
             if !state.eraser_pixel_mode {
                 compact_label(ui, theme, "Hard");
                 let mut hardness_pct = (state.brush_hardness * 100.0).round() as i32;
@@ -883,13 +887,7 @@ fn show_tool_options(
             }
         }
         ToolKind::Fill => {
-            compact_label(ui, theme, "Tol");
-            let mut tol = state.fill_tolerance as i32;
-            if compact_int_slider(ui, theme, &mut tol, 0, 255) {
-                state.fill_tolerance = tol.clamp(0, 255) as u8;
-            }
-            ui.checkbox(&mut state.fill_contiguous, "Contiguous");
-            ui.checkbox(&mut state.fill_sample_all_layers, "All Layers");
+            show_tolerance_controls(ui, theme, state);
         }
         ToolKind::Gradient => {
             let mut kind = match state.gradient_kind {
@@ -918,22 +916,15 @@ fn show_tool_options(
             }
         }
         ToolKind::Line => {
-            compact_label(ui, theme, "Size");
-            compact_size(ui, &mut state.brush_size, 1.0, 256.0);
+            compact_size_field(ui, theme, &mut state.brush_size, 1.0, 256.0);
             ui.checkbox(&mut state.shape_anti_alias, "Anti-alias");
         }
         ToolKind::Curve => {
-            compact_label(ui, theme, "Size");
-            compact_size(ui, &mut state.brush_size, 1.0, 256.0);
+            compact_size_field(ui, theme, &mut state.brush_size, 1.0, 256.0);
             ui.checkbox(&mut state.shape_anti_alias, "Anti-alias");
             if state.curve_draft.is_some() {
                 widgets::subtle_divider(ui, theme);
-                if compact_action_button(ui, theme, "Commit", true) {
-                    actions.push(TopBarAction::CommitActiveDraft);
-                }
-                if compact_action_button(ui, theme, "Cancel", false) {
-                    actions.push(TopBarAction::CancelActiveDraft);
-                }
+                draft_action_buttons(ui, theme, actions, "Commit", true);
             }
         }
         ToolKind::Rect | ToolKind::Ellipse | ToolKind::Polygon => {
@@ -952,22 +943,14 @@ fn show_tool_options(
                 };
             }
             if state.shape_fill_mode != ShapeFillMode::Fill {
-                compact_label(ui, theme, "Size");
-                compact_size(ui, &mut state.brush_size, 1.0, 256.0);
+                compact_size_field(ui, theme, &mut state.brush_size, 1.0, 256.0);
             }
             ui.checkbox(&mut state.shape_anti_alias, "Anti-alias");
             if state.tool == ToolKind::Polygon {
                 if let Some(draft) = &state.polygon_draft {
                     if !draft.points.is_empty() {
                         widgets::subtle_divider(ui, theme);
-                        if draft.points.len() >= 3
-                            && compact_action_button(ui, theme, "Commit", true)
-                        {
-                            actions.push(TopBarAction::CommitActiveDraft);
-                        }
-                        if compact_action_button(ui, theme, "Cancel", false) {
-                            actions.push(TopBarAction::CancelActiveDraft);
-                        }
+                        draft_action_buttons(ui, theme, actions, "Commit", draft.points.len() >= 3);
                     }
                 }
             }
@@ -979,16 +962,14 @@ fn show_tool_options(
                 .selected_text(state.text_style.font_name.as_str())
                 .show_ui(ui, |ui| {
                     for name in font_names {
-                        ui.selectable_value(
-                            &mut state.text_style.font_name,
-                            name.clone(),
-                            name.as_str(),
-                        );
+                        let selected = state.text_style.font_name == *name;
+                        if ui.selectable_label(selected, name.as_str()).clicked() {
+                            state.text_style.font_name = name.clone();
+                        }
                     }
                 });
-            compact_label(ui, theme, "Size");
             let mut sz = state.text_style.size_px as f64;
-            compact_size(ui, &mut sz, 6.0, 256.0);
+            compact_size_field(ui, theme, &mut sz, 6.0, 256.0);
             state.text_style.size_px = sz as f32;
             if ui
                 .selectable_label(state.text_style.bold, egui::RichText::new("B").strong())
@@ -1013,12 +994,7 @@ fn show_tool_options(
             }
             if state.text_draft.is_some() {
                 widgets::subtle_divider(ui, theme);
-                if compact_action_button(ui, theme, "Commit", true) {
-                    actions.push(TopBarAction::CommitActiveDraft);
-                }
-                if compact_action_button(ui, theme, "Cancel", false) {
-                    actions.push(TopBarAction::CancelActiveDraft);
-                }
+                draft_action_buttons(ui, theme, actions, "Commit", true);
             }
         }
         ToolKind::SelectRect | ToolKind::SelectEllipse | ToolKind::SelectLasso => {
@@ -1034,13 +1010,7 @@ fn show_tool_options(
             }
         }
         ToolKind::MagicSelect => {
-            compact_label(ui, theme, "Tol");
-            let mut tol = state.fill_tolerance as i32;
-            if compact_int_slider(ui, theme, &mut tol, 0, 255) {
-                state.fill_tolerance = tol.clamp(0, 255) as u8;
-            }
-            ui.checkbox(&mut state.fill_contiguous, "Contiguous");
-            ui.checkbox(&mut state.fill_sample_all_layers, "All Layers");
+            show_tolerance_controls(ui, theme, state);
             show_selection_op_control(ui, theme, &mut state.selection_op);
         }
         ToolKind::Crop => {
@@ -1051,12 +1021,7 @@ fn show_tool_options(
                         .size(11.5)
                         .color(theme.text_secondary),
                 );
-                if compact_action_button(ui, theme, "Apply Crop", true) {
-                    actions.push(TopBarAction::CommitActiveDraft);
-                }
-                if compact_action_button(ui, theme, "Cancel", false) {
-                    actions.push(TopBarAction::CancelActiveDraft);
-                }
+                draft_action_buttons(ui, theme, actions, "Apply Crop", true);
             }
         }
         ToolKind::Move => {
@@ -1074,12 +1039,7 @@ fn show_tool_options(
                     actions.push(TopBarAction::FloatRotateCcw);
                 }
                 widgets::subtle_divider(ui, theme);
-                if compact_action_button(ui, theme, "Commit", true) {
-                    actions.push(TopBarAction::CommitActiveDraft);
-                }
-                if compact_action_button(ui, theme, "Cancel", false) {
-                    actions.push(TopBarAction::CancelActiveDraft);
-                }
+                draft_action_buttons(ui, theme, actions, "Commit", true);
             }
         }
         ToolKind::Hand => {}
@@ -1106,6 +1066,31 @@ fn show_selection_op_control(
             3 => SelectionOp::Intersect,
             _ => SelectionOp::Replace,
         };
+    }
+}
+
+fn show_tolerance_controls(ui: &mut egui::Ui, theme: &ThemeColors, state: &mut AppState) {
+    compact_label(ui, theme, "Tol");
+    let mut tol = state.fill_tolerance as i32;
+    if compact_int_slider(ui, theme, &mut tol, 0, 255) {
+        state.fill_tolerance = tol.clamp(0, 255) as u8;
+    }
+    ui.checkbox(&mut state.fill_contiguous, "Contiguous");
+    ui.checkbox(&mut state.fill_sample_all_layers, "All Layers");
+}
+
+fn draft_action_buttons(
+    ui: &mut egui::Ui,
+    theme: &ThemeColors,
+    actions: &mut Vec<TopBarAction>,
+    commit_label: &str,
+    show_commit: bool,
+) {
+    if show_commit && compact_action_button(ui, theme, commit_label, true) {
+        actions.push(TopBarAction::CommitActiveDraft);
+    }
+    if compact_action_button(ui, theme, "Cancel", false) {
+        actions.push(TopBarAction::CancelActiveDraft);
     }
 }
 
@@ -1155,7 +1140,9 @@ const WHEEL_LINES_PER_PAGE: f64 = 5.0;
 fn consume_vertical_wheel_steps(ui: &egui::Ui, id: egui::Id, active: bool) -> i32 {
     let accum_id = id.with("wheel_accum");
     if !active {
-        ui.data_mut(|d| d.remove_temp::<f64>(accum_id));
+        if ui.data(|d| d.get_temp::<f64>(accum_id)).is_some() {
+            ui.data_mut(|d| d.remove_temp::<f64>(accum_id));
+        }
         return 0;
     }
 
@@ -1221,6 +1208,17 @@ fn consume_vertical_wheel_steps(ui: &egui::Ui, id: egui::Id, active: bool) -> i3
     steps
 }
 
+fn compact_size_field(
+    ui: &mut egui::Ui,
+    theme: &ThemeColors,
+    value: &mut f64,
+    min: f64,
+    max: f64,
+) {
+    compact_label(ui, theme, "Size");
+    compact_size(ui, value, min, max);
+}
+
 fn compact_size(ui: &mut egui::Ui, value: &mut f64, min: f64, max: f64) {
     let mut shown = value.clamp(min, max);
     let resp = ui.add_sized(
@@ -1241,7 +1239,7 @@ fn compact_size(ui: &mut egui::Ui, value: &mut f64, min: f64, max: f64) {
         }
     }
     if changed {
-        *value = shown.clamp(min, max);
+        *value = shown;
     }
 }
 
@@ -1280,7 +1278,6 @@ fn compact_int_slider(
             .speed(1.0)
             .max_decimals(0),
     );
-    *value = (*value).clamp(min, max);
     slider.changed() || drag.changed()
 }
 
@@ -1526,6 +1523,34 @@ mod tests {
         Vec2,
     };
 
+    fn raw_input(screen_rect: Rect, time: f64, events: Vec<Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(screen_rect),
+            time: Some(time),
+            predicted_dt: 1.0 / 60.0,
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn spin_button_rect_from_output(out: &egui::FullOutput) -> Rect {
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit update");
+        let (_id, node) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::SpinButton)
+            .expect("size SpinButton node");
+        let b = node.bounds().expect("SpinButton bounds");
+        Rect::from_min_max(
+            Pos2::new(b.x0 as f32, b.y0 as f32),
+            Pos2::new(b.x1 as f32, b.y1 as f32),
+        )
+    }
+
     struct ToolbarHarness {
         ctx: egui::Context,
         state: AppState,
@@ -1540,7 +1565,6 @@ mod tests {
     impl ToolbarHarness {
         fn new(tool: ToolKind, brush_size: f64, width: f32) -> Self {
             let ctx = egui::Context::default();
-            ctx.enable_accesskit();
             let mut state = AppState::new();
             state.tool = tool;
             state.brush_size = brush_size;
@@ -1561,13 +1585,7 @@ mod tests {
             if let Some(pos) = self.pointer_pos {
                 events.insert(0, Event::PointerMoved(pos));
             }
-            let input = RawInput {
-                screen_rect: Some(self.screen_rect),
-                time: Some(self.time),
-                predicted_dt: 1.0 / 60.0,
-                events,
-                ..Default::default()
-            };
+            let input = raw_input(self.screen_rect, self.time, events);
             let mut actions = Vec::new();
             let mut remaining = Vec2::ZERO;
             let mut output = self.ctx.run_ui(input, |ui| {
@@ -1608,21 +1626,9 @@ mod tests {
         }
 
         fn spin_button_rect(&mut self) -> Rect {
+            self.ctx.enable_accesskit();
             let output = self.step(Vec::new());
-            let update = output
-                .platform_output
-                .accesskit_update
-                .expect("accesskit update");
-            let (_id, node) = update
-                .nodes
-                .iter()
-                .find(|(_, node)| node.role() == Role::SpinButton)
-                .expect("size SpinButton node");
-            let b = node.bounds().expect("SpinButton bounds");
-            Rect::from_min_max(
-                Pos2::new(b.x0 as f32, b.y0 as f32),
-                Pos2::new(b.x1 as f32, b.y1 as f32),
-            )
+            spin_button_rect_from_output(&output)
         }
 
         fn hover(&mut self, pos: Pos2) {
@@ -1677,15 +1683,16 @@ mod tests {
         brush.wheel(MouseWheelUnit::Line, egui::vec2(0.0, 5.0), Modifiers::NONE);
         assert_eq!(brush.state.brush_size, 256.0);
 
-        let mut pixel = ToolbarHarness::new(ToolKind::Pixel, 63.0, 1280.0);
-        let rect = pixel.spin_button_rect();
-        pixel.hover(rect.center());
-        pixel.wheel(MouseWheelUnit::Line, egui::vec2(0.0, 5.0), Modifiers::NONE);
-        assert_eq!(pixel.state.brush_size, 64.0);
+        brush.state.tool = ToolKind::Pixel;
+        brush.state.brush_size = 63.0;
+        let rect = brush.spin_button_rect();
+        brush.hover(rect.center());
+        brush.wheel(MouseWheelUnit::Line, egui::vec2(0.0, 5.0), Modifiers::NONE);
+        assert_eq!(brush.state.brush_size, 64.0);
 
-        pixel.state.brush_size = 2.0;
-        pixel.wheel(MouseWheelUnit::Line, egui::vec2(0.0, -5.0), Modifiers::NONE);
-        assert_eq!(pixel.state.brush_size, 1.0);
+        brush.state.brush_size = 2.0;
+        brush.wheel(MouseWheelUnit::Line, egui::vec2(0.0, -5.0), Modifiers::NONE);
+        assert_eq!(brush.state.brush_size, 1.0);
     }
 
     #[test]
@@ -1738,13 +1745,7 @@ mod tests {
 
         let mut run = |events: Vec<Event>| -> (egui::FullOutput, Vec2, f64) {
             time += 1.0 / 60.0;
-            let input = RawInput {
-                screen_rect: Some(screen_rect),
-                time: Some(time),
-                predicted_dt: 1.0 / 60.0,
-                events,
-                ..Default::default()
-            };
+            let input = raw_input(screen_rect, time, events);
             let mut offset = Vec2::ZERO;
             let mut out = ctx.run_ui(input, |ui| {
                 let res = egui::ScrollArea::horizontal()
@@ -1766,14 +1767,7 @@ mod tests {
 
         let _ = run(Vec::new());
         let (out, _, _) = run(Vec::new());
-        let update = out.platform_output.accesskit_update.expect("accesskit update");
-        let (_, node) = update
-            .nodes
-            .iter()
-            .find(|(_, n)| n.role() == Role::SpinButton)
-            .expect("size SpinButton node");
-        let b = node.bounds().expect("bounds");
-        let center = Pos2::new(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+        let center = spin_button_rect_from_output(&out).center();
 
         let _ = run(vec![Event::PointerMoved(center)]);
         let (_, offset_after_wheel, val_after_wheel) = run(vec![
@@ -1820,20 +1814,71 @@ mod tests {
 
     #[test]
     fn tool_options_bar_renders_for_all_tools() {
+        let mut h = ToolbarHarness::new(ToolKind::Brush, 8.0, 1280.0);
         for tool in ToolKind::ALL {
-            let mut h = ToolbarHarness::new(tool, 8.0, 1280.0);
-            if tool == ToolKind::Crop {
-                h.state.crop_draft = Some(crate::state::CropDraft {
+            h.state.tool = tool;
+            h.state.crop_draft = if tool == ToolKind::Crop {
+                Some(crate::state::CropDraft {
                     x: 0,
                     y: 0,
                     w: 100,
                     h: 80,
                     drag: None,
-                });
-            }
+                })
+            } else {
+                None
+            };
             let _ = h.step(Vec::new());
             let _ = h.step(Vec::new());
         }
+    }
+
+    #[test]
+    fn check_button_pushes_action_on_click() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 60.0));
+        let mut actions = Vec::new();
+        let mut button_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(raw_input(screen, 0.0, Vec::new()), |ui| {
+            check_button(
+                ui,
+                "✓  Pixel Grid",
+                TopBarAction::TogglePixelGrid,
+                &mut actions,
+            );
+            button_rect = ui.min_rect();
+        });
+        out.textures_delta.clear();
+        assert!(actions.is_empty());
+        let pos = button_rect.center();
+        let events = vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let mut out = ctx.run_ui(raw_input(screen, 1.0, events), |ui| {
+            check_button(
+                ui,
+                "✓  Pixel Grid",
+                TopBarAction::TogglePixelGrid,
+                &mut actions,
+            );
+        });
+        out.textures_delta.clear();
+        assert!(matches!(
+            actions.as_slice(),
+            [TopBarAction::TogglePixelGrid]
+        ));
     }
 
     #[test]
