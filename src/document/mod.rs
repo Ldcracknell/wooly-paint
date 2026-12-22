@@ -11,37 +11,59 @@ pub use composite::{
 };
 pub use history::{History, HistoryRestore, LayerMetaSnapshot};
 pub use layer::{BlendMode, Layer};
-use pixels::{LayerPixels, SIDE, TILE_BYTES};
+use pixels::{
+    classify_result_tile, compact_tile, tile_has_hidden_rgb, LayerPixels, Tile, CLEAR, SIDE,
+    TILE_BYTES,
+};
 
 use anyhow::{bail, Context, Result};
-use image::{ImageBuffer, ImageEncoder, ImageFormat, RgbImage, RgbaImage};
+use image::{ImageBuffer, ImageFormat, RgbImage, RgbaImage};
+use rayon::prelude::*;
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScaleFilter {
     Nearest,
-    #[default]
     Bilinear,
     Bicubic,
     Lanczos3,
 }
 
 pub const MAX_CANVAS_DIMENSION: u32 = 16384;
+const MAX_CANVAS_PIXELS: u64 = (MAX_CANVAS_DIMENSION as u64) * (MAX_CANVAS_DIMENSION as u64);
+const MAX_CANVAS_RGBA_BYTES: u64 = MAX_CANVAS_PIXELS * 4;
 static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_ORA_STACK_XML_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ORA_LAYERS: usize = 1000;
-const MAX_ORA_LAYER_PNG_BYTES: u64 =
-    (MAX_CANVAS_DIMENSION as u64) * (MAX_CANVAS_DIMENSION as u64) * 4 + 1024 * 1024;
+const MAX_ORA_LAYER_PNG_BYTES: u64 = MAX_CANVAS_RGBA_BYTES + 1024 * 1024;
+const MAX_ORA_PARALLEL_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ORA_PARALLEL_DECODERS: usize = 4;
 
 fn decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(
-        (MAX_CANVAS_DIMENSION as u64) * (MAX_CANVAS_DIMENSION as u64) * 4 + 64 * 1024 * 1024,
-    );
+    limits.max_alloc = Some(MAX_CANVAS_RGBA_BYTES + 64 * 1024 * 1024);
     limits
+}
+
+fn premultiply_rows_in_place(buf: &mut [u8], row_bytes: usize) {
+    if row_bytes > 0 && buf.len() >= 256 * 1024 {
+        buf.par_chunks_exact_mut(row_bytes)
+            .for_each(composite::premultiply_in_place);
+    } else {
+        composite::premultiply_in_place(buf);
+    }
+}
+
+fn unpremultiply_rows_in_place(buf: &mut [u8], row_bytes: usize) {
+    if row_bytes > 0 && buf.len() >= 256 * 1024 {
+        buf.par_chunks_exact_mut(row_bytes)
+            .for_each(composite::unpremultiply_in_place);
+    } else {
+        composite::unpremultiply_in_place(buf);
+    }
 }
 
 #[derive(Clone)]
@@ -55,8 +77,16 @@ pub struct Document {
 
 impl Document {
     pub fn new(width: u32, height: u32) -> Self {
-        let mut bg = Layer::new(width, height, "Background");
-        bg.pixels.fill(255);
+        Self::new_filled(width, height, [255; 4])
+    }
+
+    pub fn new_filled(width: u32, height: u32, color: [u8; 4]) -> Self {
+        let bg = Layer::from_pixels(
+            width,
+            height,
+            "Background",
+            LayerPixels::new_filled(width, height, color),
+        );
         Self {
             width,
             height,
@@ -86,45 +116,58 @@ impl Document {
 
     /// Single-layer import that also reports user-facing notices (such as multi-frame GIF truncation).
     pub fn load_raster_image_with_notice(path: &Path) -> Result<(Self, Option<String>)> {
-        use image::AnimationDecoder;
+        use image::{AnimationDecoder, GenericImageView, ImageDecoder};
 
-        let mut reader = image::ImageReader::open(path)
-            .with_context(|| format!("open {}", path.display()))?
-            .with_guessed_format()
-            .with_context(|| format!("detect format {}", path.display()))?;
-        reader.limits(decode_limits());
-        let format = reader.format();
-        let (width, height) = reader
-            .into_dimensions()
-            .with_context(|| format!("read dimensions {}", path.display()))?;
-        validate_canvas_dimensions(width, height)?;
-
-        let mut reader = image::ImageReader::open(path)
-            .with_context(|| format!("open {}", path.display()))?
-            .with_guessed_format()
-            .with_context(|| format!("detect format {}", path.display()))?;
-        reader.limits(decode_limits());
-        let img = reader
-            .decode()
-            .with_context(|| format!("decode {}", path.display()))?
-            .into_rgba8();
+        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let format = {
+            let mut reader = image::ImageReader::new(std::io::BufReader::new(&mut file))
+                .with_guessed_format()
+                .with_context(|| format!("detect format {}", path.display()))?;
+            reader.limits(decode_limits());
+            let format = reader.format();
+            let (width, height) = reader
+                .into_dimensions()
+                .with_context(|| format!("read dimensions {}", path.display()))?;
+            validate_canvas_dimensions(width, height)?;
+            format
+        };
+        file.seek(SeekFrom::Start(0))
+            .context("rewind raster image")?;
+        let (img, notice) = if format == Some(ImageFormat::Gif) {
+            let mut dec = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(&mut file))
+                .context("decode GIF")?;
+            dec.set_limits(decode_limits())
+                .context("set GIF decode limits")?;
+            let (dw, dh) = dec.dimensions();
+            validate_canvas_dimensions(dw, dh)?;
+            let mut frames = dec.into_frames();
+            let first = frames
+                .next()
+                .context("decode GIF")?
+                .context("decode GIF frame")?;
+            let notice = frames
+                .next()
+                .is_some()
+                .then(|| "Animated GIF: loaded first frame only".to_string());
+            (image::DynamicImage::ImageRgba8(first.into_buffer()), notice)
+        } else {
+            let mut reader = image::ImageReader::new(std::io::BufReader::new(&mut file))
+                .with_guessed_format()
+                .with_context(|| format!("detect format {}", path.display()))?;
+            reader.limits(decode_limits());
+            let img = reader
+                .decode()
+                .with_context(|| format!("decode {}", path.display()))?;
+            (img, None)
+        };
         let (width, height) = img.dimensions();
         validate_canvas_dimensions(width, height)?;
-        let mut premul = img.into_raw();
-        composite::premultiply_in_place(&mut premul);
-        let layer = Layer::from_premul(width, height, "Background", premul);
-
-        let notice = if format == Some(ImageFormat::Gif) {
-            File::open(path)
-                .ok()
-                .and_then(|f| image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)).ok())
-                .and_then(|dec| {
-                    (dec.into_frames().take(2).count() > 1)
-                        .then(|| "Animated GIF: loaded first frame only".to_string())
-                })
-        } else {
-            None
-        };
+        let has_alpha = img.color().has_alpha();
+        let mut premul = img.into_rgba8().into_raw();
+        if has_alpha {
+            premultiply_rows_in_place(&mut premul, width as usize * 4);
+        }
+        let layer = Layer::from_premul(width, height, "Background", &premul);
 
         Ok((
             Self {
@@ -169,7 +212,7 @@ impl Document {
                 .encode_image(&buf)
                 .with_context(|| format!("encode JPEG {}", path.display()))?;
             } else {
-                composite::unpremultiply_in_place(&mut comp);
+                unpremultiply_rows_in_place(&mut comp, self.width as usize * 4);
                 let buf: RgbaImage = ImageBuffer::from_raw(self.width, self.height, comp)
                     .context("buffer size mismatch")?;
                 buf.write_to(&mut writer, format).with_context(|| {
@@ -219,9 +262,9 @@ impl Document {
                 return false;
             }
         }
-        let pixels = composite_layers(self.width, self.height, &self.layers);
-        let mut l = Layer::new(self.width, self.height, "Background");
-        l.pixels.copy_from_slice(&pixels);
+        let tiles = composite_doc_tiles(&self.layers, self.width, self.height);
+        let pixels = LayerPixels::from_tiles(self.width, self.height, tiles);
+        let mut l = Layer::from_pixels(self.width, self.height, "Background", pixels);
         if self.layers.len() == 1 {
             let src = &self.layers[0];
             l.locked = src.locked;
@@ -243,10 +286,11 @@ impl Document {
         if ids.len() < 2 {
             return false;
         }
-        let pix = composite_layers(self.width, self.height, &self.layers);
+        let tiles = composite_doc_tiles(&self.layers, self.width, self.height);
+        let pixels = LayerPixels::from_tiles(self.width, self.height, tiles);
         let low = ids[0];
-        let mut merged = Layer::new(self.width, self.height, "Merged");
-        merged.pixels.copy_from_slice(&pix);
+        let merged = Layer::from_pixels(self.width, self.height, "Merged", pixels);
+        let mut merged = Some(merged);
         let set: std::collections::HashSet<usize> = ids.into_iter().collect();
         let old_active = self.active_layer;
         let mut out = Vec::with_capacity(self.layers.len() - set.len() + 1);
@@ -255,7 +299,7 @@ impl Document {
         for (i, l) in self.layers.drain(..).enumerate() {
             if i == low {
                 merged_pos = out.len();
-                out.push(merged.clone());
+                out.push(merged.take().expect("merged layer pushed once"));
             }
             if !set.contains(&i) {
                 if i == old_active {
@@ -305,19 +349,8 @@ impl Document {
         if l.pixels.is_all_clear() {
             return;
         }
-        let mut old = vec![0u8; l.pixels.len()];
-        l.pixels.read_into(0, &mut old);
-        let mut next = vec![0u8; old.len()];
-        for y in 0..l.height {
-            for x in 0..l.width {
-                let sx = if fx { l.width - 1 - x } else { x };
-                let sy = if fy { l.height - 1 - y } else { y };
-                let a = ((sy * l.width + sx) * 4) as usize;
-                let b = ((y * l.width + x) * 4) as usize;
-                next[b..b + 4].copy_from_slice(&old[a..a + 4]);
-            }
-        }
-        l.pixels.copy_from_slice(&next);
+        let (w, h) = (l.width as usize, l.height as usize);
+        reflect_layer(l, w, h, fx, fy);
     }
     fn rotate_layer_quarter(&mut self, idx: usize, cw: bool) -> bool {
         if idx >= self.layers.len() {
@@ -334,6 +367,15 @@ impl Document {
         let ox2 = (h - w).div_euclid(2);
         for i in 0..out.tile_count() {
             let (tx, ty, tw, th) = out.tile_bounds(i);
+            let (src_x0, src_y0, src_w, src_h) = if cw {
+                (ty + ox, oy - tx - tw + 1, th, tw)
+            } else {
+                (oy - ty - th + 1, tx + ox2, th, tw)
+            };
+            if source_rect_all_clear(&src, src_x0, src_y0, src_w, src_h, w, h) {
+                continue;
+            }
+            let dst = out.tile_mut(i).as_chunks_mut::<4>().0;
             for col in 0..tw {
                 let x = tx + col;
                 let (sy, sx_start, sx_end) = if cw {
@@ -353,7 +395,6 @@ impl Document {
                     if span.iter().all(|&b| b == 0) {
                         return;
                     }
-                    let dst = out.tile_mut(i).as_chunks_mut::<4>().0;
                     for (k, px) in span.as_chunks::<4>().0.iter().enumerate() {
                         let sx = span_start as i32 + k as i32;
                         let y = if cw { sx - ox } else { oy - sx };
@@ -371,7 +412,10 @@ impl Document {
     }
 
     pub fn scale_image(&mut self, new_w: u32, new_h: u32, filter: ScaleFilter) {
-        let (nw, nh) = (new_w.clamp(1, 16384), new_h.clamp(1, 16384));
+        let (nw, nh) = (
+            new_w.clamp(1, MAX_CANVAS_DIMENSION),
+            new_h.clamp(1, MAX_CANVAS_DIMENSION),
+        );
         if (nw, nh) == (self.width, self.height) {
             return;
         }
@@ -384,25 +428,23 @@ impl Document {
         for l in &mut self.layers {
             if l.pixels.is_all_clear() {
                 l.pixels = LayerPixels::new(nw, nh);
+            } else if filter == ScaleFilter::Nearest {
+                l.pixels = nearest_scaled_pixels(
+                    &l.pixels,
+                    self.width as usize,
+                    self.height as usize,
+                    nw as usize,
+                    nh as usize,
+                );
             } else {
                 let mut raw = vec![0u8; l.pixels.len()];
                 l.pixels.read_into(0, &mut raw);
                 let img = RgbaImage::from_raw(self.width, self.height, raw).unwrap();
                 let resized = image::imageops::resize(&img, nw, nh, ft);
+                drop(img);
                 let mut raw = resized.into_raw();
-                for px in raw.chunks_exact_mut(4) {
-                    let a = px[3];
-                    px[0] = px[0].min(a);
-                    px[1] = px[1].min(a);
-                    px[2] = px[2].min(a);
-                }
-                l.pixels = LayerPixels::new(nw, nh);
-                l.pixels.copy_from_slice(&raw);
-                for t in 0..l.pixels.tile_count() {
-                    if !l.pixels.is_clear(t) {
-                        l.pixels.compact(t);
-                    }
-                }
+                clamp_premul_in_place(&mut raw);
+                l.pixels = LayerPixels::from_dense(nw, nh, &raw);
             }
             l.width = nw;
             l.height = nh;
@@ -412,7 +454,13 @@ impl Document {
     }
 
     pub fn save_ora(&self, path: &Path) -> Result<()> {
-        atomic_write_with(path, |tmp| write_ora_archive(self, tmp))
+        atomic_write_with(path, |tmp| write_ora_archive(self, tmp, true))
+    }
+
+    /// Save an ORA archive without the merged image and thumbnail (recovery autosave).
+    #[allow(dead_code)]
+    pub fn save_ora_recovery(&self, path: &Path) -> Result<()> {
+        atomic_write_with(path, |tmp| write_ora_archive(self, tmp, false))
     }
 
     pub fn load_ora(path: &Path) -> Result<Self> {
@@ -423,63 +471,44 @@ impl Document {
 
         let stack_bytes = {
             let entry = zip.by_name("stack.xml").context("missing stack.xml")?;
-            read_zip_entry_limited(entry, "stack.xml", MAX_ORA_STACK_XML_BYTES)?
+            let hint = entry.size();
+            read_zip_entry_limited(entry, "stack.xml", MAX_ORA_STACK_XML_BYTES, hint)?
         };
         let stack_xml = String::from_utf8(stack_bytes).context("stack.xml is not valid UTF-8")?;
 
         let (width, height) = parse_image_dims(&stack_xml)?;
         validate_canvas_dimensions(width, height)?;
-        let entries = parse_layer_entries(&stack_xml);
+        let entries = parse_layer_entries(&stack_xml, MAX_ORA_LAYERS);
+        drop(stack_xml);
         anyhow::ensure!(
             entries.len() <= MAX_ORA_LAYERS,
             "ORA file has too many layers ({})",
             entries.len()
         );
 
-        let mut layers = Vec::new();
-        for entry in entries.iter().rev() {
-            let png_data = {
-                let zip_entry = zip
-                    .by_name(&entry.src)
-                    .with_context(|| format!("missing {}", entry.src))?;
-                read_zip_entry_limited(zip_entry, &entry.src, MAX_ORA_LAYER_PNG_BYTES)?
-            };
-            let mut reader = image::ImageReader::new(Cursor::new(&png_data))
-                .with_guessed_format()
-                .context("detect layer png format")?;
-            reader.limits(decode_limits());
-            let (lw, lh) = reader
-                .into_dimensions()
-                .context("read layer png dimensions")?;
-            validate_canvas_dimensions(lw, lh).context("layer png dimensions")?;
-            let mut reader = image::ImageReader::new(Cursor::new(&png_data))
-                .with_guessed_format()
-                .context("detect layer png format")?;
-            reader.limits(decode_limits());
-            let img = reader.decode().context("decode layer png")?.into_rgba8();
-            let mut premul = img.into_raw();
-            composite::premultiply_in_place(&mut premul);
-
-            let mut layer = Layer::new(width, height, &entry.name);
-            layer.opacity = entry.opacity;
-            layer.visible = entry.visible;
-            layer.blend = entry.blend;
-            layer.alpha_lock = entry.alpha_lock;
-            layer.locked = entry.locked;
-            if lw == width && lh == height && entry.x == 0 && entry.y == 0 {
-                layer.pixels.copy_from_slice(&premul);
-            } else {
-                let (sx, dx, w) = translated_span(lw, width, entry.x);
-                let (sy, dy, h) = translated_span(lh, height, entry.y);
-                for row in 0..h {
-                    if w == 0 {
-                        break;
-                    }
-                    let start = ((sy + row) * lw as usize + sx) * 4;
-                    copy_sparse_row(&mut layer, dx, dy + row, &premul[start..start + w * 4]);
+        let layer_bytes = width as u64 * height as u64 * 4;
+        let max_parallel = ((MAX_ORA_PARALLEL_DECODE_BYTES / layer_bytes.max(1)) as usize)
+            .clamp(1, MAX_ORA_PARALLEL_DECODERS);
+        let mut layers = Vec::with_capacity(entries.len());
+        if entries.len() <= 1 || max_parallel <= 1 {
+            for entry in entries.iter().rev() {
+                layers.push(decode_ora_layer(&mut zip, entry, width, height)?);
+            }
+        } else {
+            for chunk in entries.rchunks(max_parallel) {
+                let results: Vec<Result<Layer>> = chunk
+                    .par_iter()
+                    .map(|entry| {
+                        let file = std::fs::File::open(path)
+                            .with_context(|| format!("open {}", path.display()))?;
+                        let mut zip = ZipArchive::new(file).context("invalid zip/ora file")?;
+                        decode_ora_layer(&mut zip, entry, width, height)
+                    })
+                    .collect();
+                for result in results.into_iter().rev() {
+                    layers.push(result?);
                 }
             }
-            layers.push(layer);
         }
 
         anyhow::ensure!(!layers.is_empty(), "no layers found in ORA file");
@@ -526,25 +555,61 @@ impl Document {
         }
         let top = self.layers.remove(index);
         let lower = &mut self.layers[index - 1];
-        let lower_pixels = lower.pixels.clone();
         let lower_visible = lower.visible && lower.opacity > 0.0;
         let top_visible = top.visible && top.opacity > 0.0;
-        let mut tile = [0u8; TILE_BYTES];
-        for i in 0..lower.pixels.tile_count() {
-            let lower_clear = lower_pixels.is_clear(i);
+        let lower_opacity = lower.opacity;
+        let lower_blend = lower.blend;
+        let top_opacity = top.opacity;
+        let top_blend = top.blend;
+        let count = lower.pixels.tile_count();
+        let map_tile = |i: usize| -> Tile {
+            let lower_clear = lower.pixels.is_clear(i);
             let top_clear = top.pixels.is_clear(i);
             if lower_clear && top_clear {
-                continue;
+                return CLEAR.clone();
             }
-            tile.fill(0);
+            if !lower_visible && !top_visible {
+                return CLEAR.clone();
+            }
+            if lower_visible
+                && top_clear
+                && lower_opacity >= 1.0
+                && lower_blend == BlendMode::Normal
+            {
+                let tile = lower.pixels.tile(i);
+                if lower.pixels.is_white(i) || !tile_has_hidden_rgb(tile) {
+                    return lower.pixels.tile_arc(i).clone();
+                }
+            }
+            if top_visible
+                && lower_clear
+                && top_opacity >= 1.0
+                && top_blend == BlendMode::Normal
+            {
+                let tile = top.pixels.tile(i);
+                if top.pixels.is_white(i) || !tile_has_hidden_rgb(tile) {
+                    return top.pixels.tile_arc(i).clone();
+                }
+            }
+            let mut tile = [0u8; TILE_BYTES];
             if lower_visible && !lower_clear {
-                blend_layer_premul(&mut tile, lower_pixels.tile(i), lower.opacity, lower.blend);
+                blend_layer_premul(&mut tile, lower.pixels.tile(i), lower_opacity, lower_blend);
             }
             if top_visible && !top_clear {
-                blend_layer_premul(&mut tile, top.pixels.tile(i), top.opacity, top.blend);
+                blend_layer_premul(&mut tile, top.pixels.tile(i), top_opacity, top_blend);
             }
-            lower.pixels.set_tile(i, &tile);
-        }
+            if lower.pixels.tile(i).as_ref() == &tile[..] {
+                return lower.pixels.tile_arc(i).clone();
+            }
+            let (_, _, w, h) = lower.pixels.tile_bounds(i);
+            classify_result_tile(tile, w as usize, h as usize)
+        };
+        let tiles: Vec<Tile> = if count >= 8 {
+            (0..count).into_par_iter().map(map_tile).collect()
+        } else {
+            (0..count).map(map_tile).collect()
+        };
+        lower.pixels.set_tiles(tiles);
         lower.opacity = 1.0;
         lower.blend = BlendMode::Normal;
         lower.visible = true;
@@ -577,41 +642,108 @@ impl Document {
         }
         let (sx, x, w) = translated_span(self.width, new_w, dx);
         let (sy, y, h) = translated_span(self.height, new_h, dy);
-        let width = new_w as usize;
+        let old_width = self.width as usize;
+        let new_width = new_w as usize;
+        let new_height = new_h as usize;
+        let aligned = dx % SIDE as i32 == 0 && dy % SIDE as i32 == 0;
         for (idx, layer) in self.layers.iter_mut().enumerate() {
-            let old = std::mem::replace(&mut layer.pixels, LayerPixels::new(new_w, new_h));
+            let mut new_pixels = LayerPixels::new(new_w, new_h);
+            if idx == 0 && fill != [0, 0, 0, 0] {
+                let new_w_i = new_w as i32;
+                let new_h_i = new_h as i32;
+                let xi = x as i32;
+                let yi = y as i32;
+                let wi = w as i32;
+                let hi = h as i32;
+                new_pixels.fill_rect(0, 0, new_w_i, yi, fill);
+                new_pixels.fill_rect(0, yi + hi, new_w_i, new_h_i - (yi + hi), fill);
+                new_pixels.fill_rect(0, yi, xi, hi, fill);
+                new_pixels.fill_rect(xi + wi, yi, new_w_i - (xi + wi), hi, fill);
+            }
+            let old = std::mem::replace(&mut layer.pixels, new_pixels);
             layer.width = new_w;
             layer.height = new_h;
-            for row in 0..new_h as usize {
-                let inside = (y..y + h).contains(&row);
-                if idx == 0 && fill != [0; 4] {
-                    let start = row * width * 4;
-                    let mut paint = |a, b| {
-                        layer.pixels.edit(start + a * 4..start + b * 4, |_, span| {
-                            span.as_chunks_mut::<4>().0.fill(fill);
-                        });
-                    };
-                    if inside {
-                        paint(0, x);
-                        paint(x + w, width);
-                    } else {
-                        paint(0, width);
-                    }
-                }
-                if inside && w != 0 {
-                    old.row(sy + (row - y), sx..sx + w, true, |col, span| {
-                        copy_sparse_row(layer, x + (col - sx), row, span);
-                    });
-                }
-                // Re-share solid white tiles before moving to the next band.
-                if (row + 1) % SIDE == 0 || row + 1 == new_h as usize {
-                    let cols = width.div_ceil(SIDE);
-                    let start = row / SIDE * cols;
-                    for i in start..start + cols {
-                        if !layer.pixels.is_clear(i) {
-                            layer.pixels.compact(i);
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let mut touched = vec![false; layer.pixels.tile_count()];
+            if aligned {
+                let old_cols = old_width.div_ceil(SIDE);
+                let new_cols = new_width.div_ceil(SIDE);
+                let tx0 = x / SIDE;
+                let tx1 = (x + w - 1) / SIDE;
+                let ty0 = y / SIDE;
+                let ty1 = (y + h - 1) / SIDE;
+                for ty in ty0..=ty1 {
+                    let dest_tile_y = ty * SIDE;
+                    let dty0 = dest_tile_y.max(y);
+                    let dty1 = (dest_tile_y + SIDE).min(y + h);
+                    let src_tile_y = dty0 - y + sy;
+                    for tx in tx0..=tx1 {
+                        let dest_tile_x = tx * SIDE;
+                        let dtx0 = dest_tile_x.max(x);
+                        let dtx1 = (dest_tile_x + SIDE).min(x + w);
+                        let src_tile_x = dtx0 - x + sx;
+                        let full_tile = dtx0 == dest_tile_x
+                            && dtx1 == dest_tile_x + SIDE
+                            && dty0 == dest_tile_y
+                            && dty1 == dest_tile_y + SIDE;
+                        if full_tile {
+                            let src_tx = src_tile_x / SIDE;
+                            let src_ty = src_tile_y / SIDE;
+                            let src_i = src_ty * old_cols + src_tx;
+                            let dst_i = ty * new_cols + tx;
+                            layer.pixels.share_tile_from(dst_i, &old, src_i);
+                            continue;
+                        }
+                        let src_x_start = src_tile_x;
+                        let width_px = dtx1 - dtx0;
+                        for r in 0..(dty1 - dty0) {
+                            let dest_row = dty0 + r;
+                            let src_row = src_tile_y + r;
+                            old.row(
+                                src_row,
+                                src_x_start..src_x_start + width_px,
+                                true,
+                                |col, span| {
+                                    let dest_x = dtx0 + (col - src_x_start);
+                                    write_fresh_row(
+                                        &mut layer.pixels,
+                                        new_width,
+                                        dest_x,
+                                        dest_row,
+                                        span,
+                                        &mut touched,
+                                    );
+                                },
+                            );
                         }
                     }
+                }
+            } else {
+                for row in y..y + h {
+                    let src_row = sy + (row - y);
+                    old.row(src_row, sx..sx + w, true, |col, span| {
+                        write_fresh_row(
+                            &mut layer.pixels,
+                            new_width,
+                            x + (col - sx),
+                            row,
+                            span,
+                            &mut touched,
+                        );
+                    });
+                }
+            }
+            let cols = new_width.div_ceil(SIDE);
+            let tiles = layer.pixels.tiles_mut_all();
+            for (i, &was_touched) in touched.iter().enumerate() {
+                if was_touched {
+                    let tx = i % cols;
+                    let ty = i / cols;
+                    let tw = (new_width - tx * SIDE).min(SIDE);
+                    let th = (new_height - ty * SIDE).min(SIDE);
+                    compact_tile(&mut tiles[i], tw, th);
                 }
             }
         }
@@ -641,7 +773,13 @@ impl Document {
 
     fn rotate_quarter<const CW: bool>(&mut self) {
         let (w, h) = (self.width as usize, self.height as usize);
+        let (wi, hi) = (w as i32, h as i32);
         for layer in &mut self.layers {
+            if layer.pixels.is_all_clear() {
+                layer.pixels = LayerPixels::new(self.height, self.width);
+                std::mem::swap(&mut layer.width, &mut layer.height);
+                continue;
+            }
             let mut out = LayerPixels::new(self.height, self.width);
             // Transpose one destination tile at a time. Its source rectangle
             // spans at most two tiles, even when the reversed axis is unaligned.
@@ -649,13 +787,21 @@ impl Document {
                 let (x, y, tw, th) = out.tile_bounds(i);
                 let (x, y, tw, th) = (x as usize, y as usize, tw as usize, th as usize);
                 let sx = if CW { y } else { w - y - th };
+                let (src_x0, src_y0, src_w, src_h) = if CW {
+                    (sx as i32, (h - x - tw) as i32, th as i32, tw as i32)
+                } else {
+                    (sx as i32, x as i32, th as i32, tw as i32)
+                };
+                if source_rect_all_clear(&layer.pixels, src_x0, src_y0, src_w, src_h, wi, hi) {
+                    continue;
+                }
+                let dst = out.tile_mut(i).as_chunks_mut::<4>().0;
                 for col in 0..tw {
                     let sy = if CW { h - 1 - (x + col) } else { x + col };
                     layer.pixels.row(sy, sx..sx + th, true, |start, span| {
-                        if out.is_clear(i) && span.iter().all(|&b| b == 0) {
+                        if span.iter().all(|&b| b == 0) {
                             return;
                         }
-                        let dst = out.tile_mut(i).as_chunks_mut::<4>().0;
                         for (k, px) in span.as_chunks::<4>().0.iter().enumerate() {
                             let row = start - sx + k;
                             let row = if CW { row } else { th - 1 - row };
@@ -680,59 +826,9 @@ impl Document {
 
     fn reflect(&mut self, flip_x: bool, flip_y: bool) {
         let (w, h) = (self.width as usize, self.height as usize);
-        let cols = w.div_ceil(SIDE);
-        let rows = if flip_y { h.div_ceil(2) } else { h };
-        let mut scratch = [[0; 4]; SIDE];
-        for layer in &mut self.layers {
-            let pixels = &mut layer.pixels;
-            for y in 0..rows {
-                let other_y = if flip_y { h - 1 - y } else { y };
-                // On the middle row only exchange the left and right halves.
-                let end = if y != other_y {
-                    w
-                } else if flip_x {
-                    w / 2
-                } else {
-                    0
-                };
-                let mut x = 0;
-                while x < end {
-                    // Neither span may cross a tile edge. The two tile grids
-                    // may be offset by the short tile at the right edge.
-                    let mut n = (SIDE - x % SIDE).min(end - x);
-                    if flip_x {
-                        n = n.min((w - 1 - x) % SIDE + 1);
-                    }
-                    let other_x = if flip_x { w - x - n } else { x };
-                    let a = y / SIDE * cols + x / SIDE;
-                    let b = other_y / SIDE * cols + other_x / SIDE;
-                    if !pixels.is_clear(a) || !pixels.is_clear(b) {
-                        let ai = (y % SIDE * SIDE + x % SIDE) * 4;
-                        let bi = (other_y % SIDE * SIDE + other_x % SIDE) * 4;
-                        let tmp = &mut scratch[..n];
-                        tmp.as_flattened_mut()
-                            .copy_from_slice(&pixels.tile(a)[ai..ai + n * 4]);
-                        if flip_x {
-                            tmp.reverse();
-                        }
-                        if tmp.as_flattened() != &pixels.tile(b)[bi..bi + n * 4] {
-                            tmp.as_flattened_mut()
-                                .swap_with_slice(&mut pixels.tile_mut(b)[bi..bi + n * 4]);
-                            if flip_x {
-                                tmp.reverse();
-                            }
-                            pixels.tile_mut(a)[ai..ai + n * 4].copy_from_slice(tmp.as_flattened());
-                        }
-                    }
-                    x += n;
-                }
-            }
-            for i in 0..pixels.tile_count() {
-                if !pixels.is_clear(i) {
-                    pixels.compact(i);
-                }
-            }
-        }
+        self.layers
+            .par_iter_mut()
+            .for_each(|layer| reflect_layer(layer, w, h, flip_x, flip_y));
     }
 
     pub fn move_layer(&mut self, from: usize, to: usize) {
@@ -765,19 +861,318 @@ fn translated_span(src: u32, dst: u32, offset: i32) -> (usize, usize, usize) {
 }
 
 /// Write a previously clear part of a row. A translated fragment may cross
-/// destination tile boundaries; check each part before detaching a tile.
+/// destination tile boundaries; skip all-zero spans since the destination is
+/// already zeroed.
 fn copy_sparse_row(layer: &mut Layer, mut x: usize, y: usize, mut src: &[u8]) {
     let cols = (layer.width as usize).div_ceil(SIDE);
     while !src.is_empty() {
         let n = src.len().min((SIDE - x % SIDE) * 4);
-        let i = y / SIDE * cols + x / SIDE;
-        if !layer.pixels.is_clear(i) || src[..n].iter().any(|&b| b != 0) {
+        if src[..n].iter().any(|&b| b != 0) {
+            let i = y / SIDE * cols + x / SIDE;
             let start = (y % SIDE * SIDE + x % SIDE) * 4;
             layer.pixels.tile_mut(i)[start..start + n].copy_from_slice(&src[..n]);
         }
         x += n / 4;
         src = &src[n..];
     }
+}
+
+fn write_fresh_row(
+    pixels: &mut LayerPixels,
+    width: usize,
+    mut x: usize,
+    y: usize,
+    mut src: &[u8],
+    touched: &mut [bool],
+) {
+    let cols = width.div_ceil(SIDE);
+    while !src.is_empty() {
+        let n = src.len().min((SIDE - x % SIDE) * 4);
+        if src[..n].iter().any(|&b| b != 0) {
+            let i = y / SIDE * cols + x / SIDE;
+            let start = (y % SIDE * SIDE + x % SIDE) * 4;
+            pixels.tile_mut(i)[start..start + n].copy_from_slice(&src[..n]);
+            touched[i] = true;
+        }
+        x += n / 4;
+        src = &src[n..];
+    }
+}
+
+fn composite_doc_tiles(layers: &[Layer], width: u32, height: u32) -> Vec<Tile> {
+    let cols = (width as usize).div_ceil(SIDE);
+    let rows = (height as usize).div_ceil(SIDE);
+    let count = cols * rows;
+    let make = |i: usize| -> Tile {
+        let tx = i % cols;
+        let ty = i / cols;
+        let tile_w = (width as usize - tx * SIDE).min(SIDE);
+        let tile_h = (height as usize - ty * SIDE).min(SIDE);
+        let mut single: Option<&Layer> = None;
+        let mut contributors = 0usize;
+        for layer in layers {
+            if !layer.visible || layer.opacity <= 0.0 || layer.pixels.is_clear(i) {
+                continue;
+            }
+            contributors += 1;
+            single = Some(layer);
+            if contributors > 1 {
+                break;
+            }
+        }
+        if contributors == 0 {
+            return CLEAR.clone();
+        }
+        if contributors == 1 {
+            let layer = single.expect("single contributor");
+            if layer.opacity >= 1.0 && layer.blend == BlendMode::Normal {
+                let tile = layer.pixels.tile(i);
+                if layer.pixels.is_white(i) || !tile_has_hidden_rgb(tile) {
+                    return layer.pixels.tile_arc(i).clone();
+                }
+            }
+        }
+        let mut tile = [0u8; TILE_BYTES];
+        for layer in layers {
+            if !layer.visible || layer.opacity <= 0.0 || layer.pixels.is_clear(i) {
+                continue;
+            }
+            blend_layer_premul(&mut tile, layer.pixels.tile(i), layer.opacity, layer.blend);
+        }
+        classify_result_tile(tile, tile_w, tile_h)
+    };
+    if count >= 8 {
+        (0..count).into_par_iter().map(make).collect()
+    } else {
+        (0..count).map(make).collect()
+    }
+}
+
+fn reflect_layer(layer: &mut Layer, w: usize, h: usize, flip_x: bool, flip_y: bool) {
+    let cols = w.div_ceil(SIDE);
+    let rows = if flip_y { h.div_ceil(2) } else { h };
+    let mut scratch = [[0u8; 4]; SIDE];
+    let pixels = &mut layer.pixels;
+    for y in 0..rows {
+        let other_y = if flip_y { h - 1 - y } else { y };
+        // On the middle row only exchange the left and right halves.
+        let end = if y != other_y {
+            w
+        } else if flip_x {
+            w / 2
+        } else {
+            0
+        };
+        let mut x = 0;
+        while x < end {
+            // Neither span may cross a tile edge. The two tile grids
+            // may be offset by the short tile at the right edge.
+            let mut n = (SIDE - x % SIDE).min(end - x);
+            if flip_x {
+                n = n.min((w - 1 - x) % SIDE + 1);
+            }
+            let other_x = if flip_x { w - x - n } else { x };
+            let a = y / SIDE * cols + x / SIDE;
+            let b = other_y / SIDE * cols + other_x / SIDE;
+            if !((pixels.is_clear(a) && pixels.is_clear(b))
+                || (pixels.is_white(a) && pixels.is_white(b)))
+            {
+                let ai = (y % SIDE * SIDE + x % SIDE) * 4;
+                let bi = (other_y % SIDE * SIDE + other_x % SIDE) * 4;
+                let tmp = &mut scratch[..n];
+                tmp.as_flattened_mut()
+                    .copy_from_slice(&pixels.tile(a)[ai..ai + n * 4]);
+                if flip_x {
+                    tmp.reverse();
+                }
+                if tmp.as_flattened() != &pixels.tile(b)[bi..bi + n * 4] {
+                    tmp.as_flattened_mut()
+                        .swap_with_slice(&mut pixels.tile_mut(b)[bi..bi + n * 4]);
+                    if flip_x {
+                        tmp.reverse();
+                    }
+                    pixels.tile_mut(a)[ai..ai + n * 4].copy_from_slice(tmp.as_flattened());
+                }
+            }
+            x += n;
+        }
+    }
+    for i in 0..pixels.tile_count() {
+        if !pixels.is_clear(i) && !pixels.is_white(i) {
+            pixels.compact(i);
+        }
+    }
+}
+
+fn source_rect_all_clear(
+    pixels: &LayerPixels,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    canvas_w: i32,
+    canvas_h: i32,
+) -> bool {
+    let x0 = rx.max(0).min(canvas_w);
+    let y0 = ry.max(0).min(canvas_h);
+    let x1 = rx.saturating_add(rw).max(0).min(canvas_w);
+    let y1 = ry.saturating_add(rh).max(0).min(canvas_h);
+    if x1 <= x0 || y1 <= y0 {
+        return true;
+    }
+    let cols = (canvas_w as usize).div_ceil(SIDE);
+    let tx0 = x0 as usize / SIDE;
+    let tx1 = (x1 as usize - 1) / SIDE;
+    let ty0 = y0 as usize / SIDE;
+    let ty1 = (y1 as usize - 1) / SIDE;
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            if !pixels.is_clear(ty * cols + tx) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn clamp_premul_in_place(raw: &mut [u8]) {
+    let clamp = |chunk: &mut [u8]| {
+        for px in chunk.as_chunks_mut::<4>().0 {
+            let a = px[3];
+            px[0] = px[0].min(a);
+            px[1] = px[1].min(a);
+            px[2] = px[2].min(a);
+        }
+    };
+    if raw.len() >= 64 * 1024 {
+        raw.par_chunks_mut(4096).for_each(clamp);
+    } else {
+        clamp(raw);
+    }
+}
+
+fn nearest_scaled_pixels(
+    src: &LayerPixels,
+    old_w: usize,
+    old_h: usize,
+    new_w: usize,
+    new_h: usize,
+) -> LayerPixels {
+    let ratio_x = old_w as f32 / new_w as f32;
+    let ratio_y = old_h as f32 / new_h as f32;
+    let src_cols: Vec<usize> = (0..new_w)
+        .map(|x| {
+            let inputx = (x as f32 + 0.5) * ratio_x;
+            (inputx.floor() as i64).clamp(0, old_w as i64 - 1) as usize
+        })
+        .collect();
+    let cols = new_w.div_ceil(SIDE);
+    let tile_rows = new_h.div_ceil(SIDE);
+    let mut tiles = Vec::with_capacity(cols * tile_rows);
+    for ty in 0..tile_rows {
+        let tile_y = ty * SIDE;
+        let th = (new_h - tile_y).min(SIDE);
+        let mut band = vec![0u8; th * old_w * 4];
+        for r in 0..th {
+            let outy = tile_y + r;
+            let inputy = (outy as f32 + 0.5) * ratio_y;
+            let sy = (inputy.floor() as i64).clamp(0, old_h as i64 - 1) as usize;
+            let dst = &mut band[r * old_w * 4..(r + 1) * old_w * 4];
+            src.row(sy, 0..old_w, false, |col, span| {
+                let start = col * 4;
+                dst[start..start + span.len()].copy_from_slice(span);
+            });
+        }
+        for tx in 0..cols {
+            let tile_x = tx * SIDE;
+            let tw = (new_w - tile_x).min(SIDE);
+            let mut tile = [0u8; TILE_BYTES];
+            for r in 0..th {
+                let row_src = &band[r * old_w * 4..(r + 1) * old_w * 4];
+                let dst_start = r * SIDE * 4;
+                for c in 0..tw {
+                    let sx = src_cols[tile_x + c];
+                    let px = &row_src[sx * 4..sx * 4 + 4];
+                    let a = px[3];
+                    let out = [px[0].min(a), px[1].min(a), px[2].min(a), a];
+                    tile[dst_start + c * 4..dst_start + c * 4 + 4].copy_from_slice(&out);
+                }
+            }
+            tiles.push(classify_result_tile(tile, tw, th));
+        }
+    }
+    LayerPixels::from_tiles(new_w as u32, new_h as u32, tiles)
+}
+
+fn decode_ora_layer<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    entry: &OraLayerEntry,
+    width: u32,
+    height: u32,
+) -> Result<Layer> {
+    let png_data = {
+        let zip_entry = zip
+            .by_name(&entry.src)
+            .with_context(|| format!("missing {}", entry.src))?;
+        let hint = zip_entry.size();
+        read_zip_entry_limited(zip_entry, &entry.src, MAX_ORA_LAYER_PNG_BYTES, hint)?
+    };
+    let (lw, lh) = {
+        let mut reader = image::ImageReader::new(Cursor::new(&png_data))
+            .with_guessed_format()
+            .context("detect layer png format")?;
+        reader.limits(decode_limits());
+        let (lw, lh) = reader
+            .into_dimensions()
+            .context("read layer png dimensions")?;
+        validate_canvas_dimensions(lw, lh).context("layer png dimensions")?;
+        (lw, lh)
+    };
+    let decoded = {
+        let mut reader = image::ImageReader::new(Cursor::new(&png_data))
+            .with_guessed_format()
+            .context("detect layer png format")?;
+        reader.limits(decode_limits());
+        reader.decode().context("decode layer png")?
+    };
+    drop(png_data);
+    let (sx, dx, w) = translated_span(lw, width, entry.x);
+    let (sy, dy, h) = translated_span(lh, height, entry.y);
+    let mut layer = Layer::new(width, height, &entry.name);
+    layer.opacity = entry.opacity;
+    layer.visible = entry.visible;
+    layer.blend = entry.blend;
+    layer.alpha_lock = entry.alpha_lock;
+    layer.locked = entry.locked;
+    if w == 0 || h == 0 {
+        return Ok(layer);
+    }
+    let has_alpha = decoded.color().has_alpha();
+    let img = decoded.into_rgba8();
+    let mut premul = img.into_raw();
+    if has_alpha {
+        let lw_us = lw as usize;
+        if sx == 0 && w == lw_us {
+            premultiply_rows_in_place(&mut premul, lw_us * 4);
+        } else {
+            premul
+                .par_chunks_exact_mut(lw_us * 4)
+                .skip(sy)
+                .take(h)
+                .for_each(|row| {
+                    composite::premultiply_in_place(&mut row[sx * 4..(sx + w) * 4]);
+                });
+        }
+    }
+    if lw == width && lh == height && entry.x == 0 && entry.y == 0 {
+        layer.pixels.copy_from_slice(&premul);
+    } else {
+        for row in 0..h {
+            let start = ((sy + row) * lw as usize + sx) * 4;
+            copy_sparse_row(&mut layer, dx, dy + row, &premul[start..start + w * 4]);
+        }
+    }
+    Ok(layer)
 }
 
 fn raster_format_from_path(path: &Path) -> Result<ImageFormat> {
@@ -889,8 +1284,14 @@ where
     result
 }
 
-fn read_zip_entry_limited<R: Read>(reader: R, name: &str, limit: u64) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
+fn read_zip_entry_limited<R: Read>(
+    reader: R,
+    name: &str,
+    limit: u64,
+    size_hint: u64,
+) -> Result<Vec<u8>> {
+    let capacity = size_hint.min(limit).min(64 * 1024 * 1024) as usize;
+    let mut buf = Vec::with_capacity(capacity);
     reader.take(limit + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > limit {
         bail!("ORA entry {name} exceeds {limit} bytes");
@@ -898,7 +1299,7 @@ fn read_zip_entry_limited<R: Read>(reader: R, name: &str, limit: u64) -> Result<
     Ok(buf)
 }
 
-fn write_ora_archive(doc: &Document, path: &Path) -> Result<()> {
+fn write_ora_archive(doc: &Document, path: &Path, include_preview: bool) -> Result<()> {
     use zip::write::{SimpleFileOptions, ZipWriter};
     use zip::CompressionMethod;
 
@@ -911,17 +1312,23 @@ fn write_ora_archive(doc: &Document, path: &Path) -> Result<()> {
     zip.write_all(b"image/openraster")?;
 
     // Stream PNGs directly into the archive, reusing one RGBA buffer for
-    // every layer and then the merged image.
+    // every layer and then the merged image. PNG payloads are already
+    // compressed, so store them instead of deflating a second time.
+    let row_bytes = doc.width as usize * 4;
     let mut rgba = vec![0; doc.width as usize * doc.height as usize * 4];
     for (i, layer) in doc.layers.iter().enumerate() {
         anyhow::ensure!(layer.pixels.len() == rgba.len(), "layer buffer mismatch");
-        rgba.fill(0);
-        for (y, dst) in rgba.chunks_exact_mut(doc.width as usize * 4).enumerate() {
-            layer.pixels.row(y, 0..doc.width as usize, true, |x, src| {
-                composite::premul_to_straight_rgba_into(&mut dst[x * 4..x * 4 + src.len()], src);
-            });
+        if (0..layer.pixels.tile_count()).any(|t| layer.pixels.is_clear(t)) {
+            rgba.fill(0);
         }
-        zip.start_file(format!("data/layer{i}.png"), deflated)?;
+        rgba.par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(y, dst)| {
+                layer.pixels.row(y, 0..doc.width as usize, true, |x, src| {
+                    composite::premul_to_straight_rgba_into(&mut dst[x * 4..x * 4 + src.len()], src);
+                });
+            });
+        zip.start_file(format!("data/layer{i}.png"), stored)?;
         write_png(&mut zip, doc.width, doc.height, &rgba)?;
     }
 
@@ -957,16 +1364,18 @@ fn write_ora_archive(doc: &Document, path: &Path) -> Result<()> {
     zip.start_file("stack.xml", deflated)?;
     zip.write_all(xml.as_bytes())?;
 
-    composite::composite_layers_into(&mut rgba, doc.width, doc.height, &doc.layers);
-    composite::unpremultiply_in_place(&mut rgba);
-    zip.start_file("mergedimage.png", deflated)?;
-    write_png(&mut zip, doc.width, doc.height, &rgba)?;
+    if include_preview {
+        composite::composite_layers_into(&mut rgba, doc.width, doc.height, &doc.layers);
+        unpremultiply_rows_in_place(&mut rgba, row_bytes);
+        zip.start_file("mergedimage.png", stored)?;
+        write_png(&mut zip, doc.width, doc.height, &rgba)?;
 
-    let merged: RgbaImage =
-        ImageBuffer::from_raw(doc.width, doc.height, rgba).context("merged buffer mismatch")?;
-    let thumb = make_thumbnail(&merged, 256);
-    zip.start_file("Thumbnails/thumbnail.png", deflated)?;
-    write_png(&mut zip, thumb.width(), thumb.height(), thumb.as_raw())?;
+        let merged: RgbaImage =
+            ImageBuffer::from_raw(doc.width, doc.height, rgba).context("merged buffer mismatch")?;
+        let thumb = make_thumbnail(&merged, 256);
+        zip.start_file("Thumbnails/thumbnail.png", stored)?;
+        write_png(&mut zip, thumb.width(), thumb.height(), thumb.as_raw())?;
+    }
 
     let mut file = zip.finish().context("finish ORA zip")?;
     file.flush().context("flush ORA zip")?;
@@ -974,13 +1383,222 @@ fn write_ora_archive(doc: &Document, path: &Path) -> Result<()> {
     Ok(())
 }
 
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const IDAT_CHUNK_SIZE: usize = 64 * 1024;
+
+fn write_png_chunk<W: Write>(writer: &mut W, kind: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
+    writer.write_all(&(data.len() as u32).to_be_bytes())?;
+    writer.write_all(kind)?;
+    let mut crc = flate2::Crc::new();
+    crc.update(kind);
+    crc.update(data);
+    writer.write_all(data)?;
+    writer.write_all(&crc.sum().to_be_bytes())
+}
+
+struct IdatWriter<W: Write> {
+    writer: W,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> IdatWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            buf: Vec::with_capacity(IDAT_CHUNK_SIZE),
+        }
+    }
+
+    fn flush_chunk(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            write_png_chunk(&mut self.writer, b"IDAT", &self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::io::Result<W> {
+        self.flush_chunk()?;
+        Ok(self.writer)
+    }
+}
+
+impl<W: Write> Write for IdatWriter<W> {
+    fn write(&mut self, mut data: &[u8]) -> std::io::Result<usize> {
+        let total = data.len();
+        while !data.is_empty() {
+            let room = IDAT_CHUNK_SIZE - self.buf.len();
+            let take = room.min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buf.len() == IDAT_CHUNK_SIZE {
+                self.flush_chunk()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_chunk()?;
+        self.writer.flush()
+    }
+}
+
+#[inline]
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let pa = b.max(c) - c.min(b);
+    let pb = a.max(c) - c.min(a);
+    let pc = if (a < c) == (c < b) {
+        pa.max(pb) - pa.min(pb)
+    } else {
+        255
+    };
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+const PNG_FILTER_CHUNK: usize = 32;
+
+fn filter_png_row(kind: u8, cur: &[u8], prev: &[u8], out: &mut [u8]) {
+    let n = cur.len();
+    match kind {
+        0 => out.copy_from_slice(cur),
+        1 => {
+            out[..4].copy_from_slice(&cur[..4]);
+            let mut pos = 4usize;
+            while pos + PNG_FILTER_CHUNK <= n {
+                let o = &mut out[pos..pos + PNG_FILTER_CHUNK];
+                let c = &cur[pos..pos + PNG_FILTER_CHUNK];
+                let l = &cur[pos - 4..pos - 4 + PNG_FILTER_CHUNK];
+                for i in 0..PNG_FILTER_CHUNK {
+                    o[i] = c[i].wrapping_sub(l[i]);
+                }
+                pos += PNG_FILTER_CHUNK;
+            }
+            while pos < n {
+                out[pos] = cur[pos].wrapping_sub(cur[pos - 4]);
+                pos += 1;
+            }
+        }
+        2 => {
+            let mut pos = 0usize;
+            while pos + PNG_FILTER_CHUNK <= n {
+                let o = &mut out[pos..pos + PNG_FILTER_CHUNK];
+                let c = &cur[pos..pos + PNG_FILTER_CHUNK];
+                let p = &prev[pos..pos + PNG_FILTER_CHUNK];
+                for i in 0..PNG_FILTER_CHUNK {
+                    o[i] = c[i].wrapping_sub(p[i]);
+                }
+                pos += PNG_FILTER_CHUNK;
+            }
+            while pos < n {
+                out[pos] = cur[pos].wrapping_sub(prev[pos]);
+                pos += 1;
+            }
+        }
+        _ => {
+            for i in 0..4 {
+                out[i] = cur[i].wrapping_sub(prev[i]);
+            }
+            let mut pos = 4usize;
+            while pos + PNG_FILTER_CHUNK <= n {
+                let o = &mut out[pos..pos + PNG_FILTER_CHUNK];
+                let c = &cur[pos..pos + PNG_FILTER_CHUNK];
+                let a = &cur[pos - 4..pos - 4 + PNG_FILTER_CHUNK];
+                let b = &prev[pos..pos + PNG_FILTER_CHUNK];
+                let cc = &prev[pos - 4..pos - 4 + PNG_FILTER_CHUNK];
+                for i in 0..PNG_FILTER_CHUNK {
+                    o[i] = c[i].wrapping_sub(paeth(a[i], b[i], cc[i]));
+                }
+                pos += PNG_FILTER_CHUNK;
+            }
+            while pos < n {
+                out[pos] = cur[pos].wrapping_sub(paeth(cur[pos - 4], prev[pos], prev[pos - 4]));
+                pos += 1;
+            }
+        }
+    }
+}
+
+fn filter_score(bytes: &[u8]) -> u64 {
+    let mut total = 0u64;
+    let (chunks, remainder) = bytes.as_chunks::<PNG_FILTER_CHUNK>();
+    for chunk in chunks {
+        let mut acc = 0u64;
+        for &b in chunk {
+            acc += u64::from((b as i8).unsigned_abs());
+        }
+        total += acc;
+    }
+    for &b in remainder {
+        total += u64::from((b as i8).unsigned_abs());
+    }
+    total
+}
+
+const PNG_COMPRESSION_LEVEL: u32 = 4;
+
 fn write_png(writer: impl Write, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
-    image::codecs::png::PngEncoder::new(writer).write_image(
-        rgba,
-        w,
-        h,
-        image::ExtendedColorType::Rgba8,
-    )?;
+    let row_bytes = w as usize * 4;
+    anyhow::ensure!(
+        rgba.len() == row_bytes * h as usize,
+        "PNG buffer size mismatch"
+    );
+    let mut out = writer;
+    out.write_all(&PNG_SIGNATURE)?;
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    write_png_chunk(&mut out, b"IHDR", &ihdr)?;
+    let idat = IdatWriter::new(out);
+    let mut zlib =
+        flate2::write::ZlibEncoder::new(idat, flate2::Compression::new(PNG_COMPRESSION_LEVEL));
+    let mut prev = vec![0u8; row_bytes];
+    let mut best = vec![0u8; row_bytes];
+    let mut candidate = vec![0u8; row_bytes];
+    let zero_row = vec![0u8; row_bytes];
+    for y in 0..h as usize {
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        if row == prev.as_slice() {
+            zlib.write_all(&[2u8])?;
+            zlib.write_all(&zero_row)?;
+            continue;
+        }
+        let mut best_kind = 0u8;
+        let mut best_score = u64::MAX;
+        let mut candidate_kind = 0u8;
+        for kind in [2u8, 1, 4, 0] {
+            filter_png_row(kind, row, &prev, &mut candidate);
+            candidate_kind = kind;
+            let score = filter_score(&candidate);
+            if score < best_score {
+                best_score = score;
+                best_kind = kind;
+            }
+            if score == 0 {
+                break;
+            }
+        }
+        zlib.write_all(&[best_kind])?;
+        if best_score == 0 || best_kind == candidate_kind {
+            zlib.write_all(&candidate)?;
+        } else {
+            filter_png_row(best_kind, row, &prev, &mut best);
+            zlib.write_all(&best)?;
+        }
+        prev.copy_from_slice(row);
+    }
+    let idat = zlib.finish()?;
+    let mut out = idat.finish()?;
+    write_png_chunk(&mut out, b"IEND", &[])?;
+    out.flush()?;
     Ok(())
 }
 
@@ -992,11 +1610,6 @@ pub fn validate_canvas_dimensions(width: u32, height: u32) -> Result<()> {
         bail!(
             "image dimensions {width}x{height} exceed maximum {MAX_CANVAS_DIMENSION}x{MAX_CANVAS_DIMENSION}"
         );
-    }
-    let pixels = (width as u64).saturating_mul(height as u64);
-    let max_pixels = (MAX_CANVAS_DIMENSION as u64) * (MAX_CANVAS_DIMENSION as u64);
-    if pixels > max_pixels {
-        bail!("image pixel count {pixels} exceeds maximum {max_pixels}");
     }
     Ok(())
 }
@@ -1024,15 +1637,20 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn make_thumbnail(img: &RgbaImage, max_size: u32) -> RgbaImage {
+fn make_thumbnail(img: &RgbaImage, max_size: u32) -> std::borrow::Cow<'_, RgbaImage> {
     let (w, h) = img.dimensions();
     if w <= max_size && h <= max_size {
-        return img.clone();
+        return std::borrow::Cow::Borrowed(img);
     }
     let scale = (max_size as f64 / w as f64).min(max_size as f64 / h as f64);
     let tw = (w as f64 * scale).round().max(1.0) as u32;
     let th = (h as f64 * scale).round().max(1.0) as u32;
-    image::imageops::resize(img, tw, th, image::imageops::FilterType::Triangle)
+    std::borrow::Cow::Owned(image::imageops::resize(
+        img,
+        tw,
+        th,
+        image::imageops::FilterType::Triangle,
+    ))
 }
 
 struct OraLayerEntry {
@@ -1068,7 +1686,7 @@ fn find_tag_end(xml: &str, start: usize) -> Option<usize> {
 }
 
 fn tag_is_self_closing(tag: &str) -> bool {
-    tag.trim_end().ends_with("/>")
+    tag.ends_with("/>")
 }
 
 fn skip_xml_markup(xml: &str, start: usize) -> Option<usize> {
@@ -1111,7 +1729,7 @@ fn parse_image_dims(xml: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-fn extract_attr(tag_region: &str, attr: &str) -> Option<String> {
+fn extract_attr<'a>(tag_region: &'a str, attr: &str) -> Option<std::borrow::Cow<'a, str>> {
     let bytes = tag_region.as_bytes();
     let attr_bytes = attr.as_bytes();
     let mut i = 0usize;
@@ -1140,13 +1758,38 @@ fn extract_attr(tag_region: &str, attr: &str) -> Option<String> {
             if q == b'"' || q == b'\'' {
                 let start = i + attr_bytes.len() + 2;
                 if let Some(rel_end) = tag_region[start..].find(q as char) {
-                    return Some(xml_unescape(&tag_region[start..start + rel_end]));
+                    let value = &tag_region[start..start + rel_end];
+                    return Some(if value.contains('&') {
+                        std::borrow::Cow::Owned(xml_unescape(value))
+                    } else {
+                        std::borrow::Cow::Borrowed(value)
+                    });
                 }
             }
         }
         i += 1;
     }
     None
+}
+
+fn parse_common_attrs(tag: &str) -> (i32, i32, f32, bool, Option<BlendMode>) {
+    let x: i32 = extract_attr(tag, "x")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let y: i32 = extract_attr(tag, "y")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let opacity = extract_attr(tag, "opacity")
+        .and_then(|s| s.parse().ok())
+        .map(clamp_opacity)
+        .unwrap_or(1.0);
+    let visible = extract_attr(tag, "visibility")
+        .map(|s| s.as_ref() != "hidden")
+        .unwrap_or(true);
+    let blend = extract_attr(tag, "composite-op")
+        .map(|s| BlendMode::from_ora(s.as_ref()))
+        .filter(|b| *b != BlendMode::Normal);
+    (x, y, opacity, visible, blend)
 }
 
 #[derive(Clone, Copy)]
@@ -1170,29 +1813,13 @@ impl OraGroupCtx {
     }
 
     fn push_stack(self, tag: &str) -> Self {
-        let x: i32 = extract_attr(tag, "x")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let y: i32 = extract_attr(tag, "y")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let opacity = extract_attr(tag, "opacity")
-            .and_then(|s| s.parse().ok())
-            .map(clamp_opacity)
-            .unwrap_or(1.0);
-        let visible = extract_attr(tag, "visibility")
-            .map(|s| s != "hidden")
-            .unwrap_or(true);
-        let blend = extract_attr(tag, "composite-op")
-            .map(|s| BlendMode::from_ora(&s))
-            .filter(|b| *b != BlendMode::Normal)
-            .unwrap_or(self.blend);
+        let (x, y, opacity, visible, blend) = parse_common_attrs(tag);
         Self {
             x: self.x.saturating_add(x),
             y: self.y.saturating_add(y),
             opacity: clamp_opacity(self.opacity * opacity),
             visible: self.visible && visible,
-            blend,
+            blend: blend.unwrap_or(self.blend),
         }
     }
 }
@@ -1206,25 +1833,13 @@ fn tag_name_boundary(xml: &str, start: usize, name_len: usize) -> bool {
 }
 
 fn parse_layer_tag(tag: &str, group: OraGroupCtx) -> OraLayerEntry {
-    let src = extract_attr(tag, "src").unwrap_or_default();
-    let name = extract_attr(tag, "name").unwrap_or_else(|| "Layer".into());
-    let opacity = extract_attr(tag, "opacity")
-        .and_then(|s| s.parse().ok())
-        .map(clamp_opacity)
-        .unwrap_or(1.0);
-    let visible = extract_attr(tag, "visibility")
-        .map(|s| s != "hidden")
-        .unwrap_or(true);
-    let blend = extract_attr(tag, "composite-op")
-        .map(|s| BlendMode::from_ora(&s))
-        .filter(|b| *b != BlendMode::Normal)
-        .unwrap_or(group.blend);
-    let x: i32 = extract_attr(tag, "x")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let y: i32 = extract_attr(tag, "y")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let src = extract_attr(tag, "src")
+        .map(|s| s.into_owned())
+        .unwrap_or_default();
+    let name = extract_attr(tag, "name")
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|| "Layer".into());
+    let (x, y, opacity, visible, blend) = parse_common_attrs(tag);
     let alpha_lock = extract_attr(tag, "wooly-alpha-lock").as_deref() == Some("true");
     let locked = extract_attr(tag, "wooly-locked").as_deref() == Some("true");
     OraLayerEntry {
@@ -1232,7 +1847,7 @@ fn parse_layer_tag(tag: &str, group: OraGroupCtx) -> OraLayerEntry {
         src,
         opacity: clamp_opacity(opacity * group.opacity),
         visible: visible && group.visible,
-        blend,
+        blend: blend.unwrap_or(group.blend),
         x: group.x.saturating_add(x),
         y: group.y.saturating_add(y),
         alpha_lock,
@@ -1240,7 +1855,7 @@ fn parse_layer_tag(tag: &str, group: OraGroupCtx) -> OraLayerEntry {
     }
 }
 
-fn parse_layer_entries(xml: &str) -> Vec<OraLayerEntry> {
+fn parse_layer_entries(xml: &str, max_layers: usize) -> Vec<OraLayerEntry> {
     let mut entries = Vec::new();
     let mut groups = vec![OraGroupCtx::identity()];
     let mut pos = 0;
@@ -1266,7 +1881,7 @@ fn parse_layer_entries(xml: &str) -> Vec<OraLayerEntry> {
                 break;
             };
             let tag = &xml[start..=end];
-            let parent = *groups.last().unwrap_or(&OraGroupCtx::identity());
+            let parent = *groups.last().unwrap();
             let next = parent.push_stack(tag);
             if !tag_is_self_closing(tag) {
                 groups.push(next);
@@ -1279,8 +1894,11 @@ fn parse_layer_entries(xml: &str) -> Vec<OraLayerEntry> {
                 break;
             };
             let tag = &xml[start..=end];
-            let group = *groups.last().unwrap_or(&OraGroupCtx::identity());
+            let group = *groups.last().unwrap();
             entries.push(parse_layer_tag(tag, group));
+            if entries.len() > max_layers {
+                break;
+            }
             pos = end + 1;
             continue;
         }
@@ -1311,7 +1929,7 @@ mod tests {
     fn ora_attr_parsing_handles_entities_and_word_boundaries() {
         let xml = r#"<image version="0.0.3" max="999" w="320" h="240"><stack><layer name="A &amp; &quot;B&quot;" src="data/layer0.png" x="12" y="34" opacity="0.5" visibility="visible" composite-op="svg:multiply"/></stack></image>"#;
         assert_eq!(parse_image_dims(xml).unwrap(), (320, 240));
-        let entries = parse_layer_entries(xml);
+        let entries = parse_layer_entries(xml, MAX_ORA_LAYERS);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "A & \"B\"");
         assert_eq!(entries[0].x, 12);
@@ -1554,21 +2172,13 @@ mod tests {
 
     #[test]
     fn t16_ora_offset_clipping() {
-        use zip::write::{SimpleFileOptions, ZipWriter};
-        use zip::CompressionMethod;
-
         let temp_dir =
             std::env::temp_dir().join(format!("wooly_paint_t16_ora_off_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let path = temp_dir.join("offset.ora");
 
-        let img: RgbaImage =
-            ImageBuffer::from_raw(2, 2, [255, 0, 0, 255].repeat(4)).expect("2x2 img");
-        let mut png_buf = Cursor::new(Vec::new());
-        img.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
-        let png_bytes = png_buf.into_inner();
-
+        let png_bytes = solid_png(2, 2, [255, 0, 0, 255]);
         let xml = r#"<?xml version='1.0' encoding='UTF-8'?>
 <image version="0.0.3" w="4" h="4">
   <stack>
@@ -1576,15 +2186,7 @@ mod tests {
     <layer name="Neg" src="data/l.png" x="-1" y="-1" opacity="1.0" visibility="visible" composite-op="svg:src-over"/>
   </stack>
 </image>"#;
-
-        let file = std::fs::File::create(&path).unwrap();
-        let mut zip = ZipWriter::new(file);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        zip.start_file("stack.xml", opts).unwrap();
-        zip.write_all(xml.as_bytes()).unwrap();
-        zip.start_file("data/l.png", opts).unwrap();
-        zip.write_all(&png_bytes).unwrap();
-        zip.finish().unwrap();
+        write_minimal_ora(&path, xml, &png_bytes);
 
         let loaded = Document::load_ora(&path).expect("load offset ora");
         assert_eq!(loaded.layers.len(), 2);
@@ -1660,7 +2262,7 @@ mod tests {
     #[test]
     fn t17_parse_layer_entries_defaults_hidden_and_word_boundary() {
         let xml = r#"<layer src="img.png" /><layerfoo name="bad"/><layer src="h.png" visibility="hidden" composite-op="svg:plus"/>"#;
-        let entries = parse_layer_entries(xml);
+        let entries = parse_layer_entries(xml, MAX_ORA_LAYERS);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].name, "Layer");
         assert_eq!(entries[0].opacity, 1.0);
@@ -1692,6 +2294,26 @@ mod tests {
         png_buf.into_inner()
     }
 
+    fn write_ora_bomb(path: &Path, png_bytes: &[u8]) {
+        use zip::write::{SimpleFileOptions, ZipWriter};
+        use zip::CompressionMethod;
+
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("stack.xml", stored).unwrap();
+        let chunk = [b' '; 64 * 1024];
+        let mut remaining = MAX_ORA_STACK_XML_BYTES + 1;
+        while remaining > 0 {
+            let n = remaining.min(chunk.len() as u64) as usize;
+            zip.write_all(&chunk[..n]).unwrap();
+            remaining -= n as u64;
+        }
+        zip.start_file("data/l.png", stored).unwrap();
+        zip.write_all(png_bytes).unwrap();
+        zip.finish().unwrap();
+    }
+
     #[test]
     fn t18_atomic_save_does_not_truncate_destination_on_failure() {
         let temp_dir =
@@ -1710,13 +2332,11 @@ mod tests {
 
         let png_dest = temp_dir.join("keep.png");
         std::fs::write(&png_dest, b"ORIGINAL_PNG_BYTES").unwrap();
-        let nested = png_dest.join("not-a-file");
         // Saving onto an existing regular file succeeds and replaces contents.
         doc.save_raster_image(&png_dest).unwrap();
         let saved = std::fs::read(&png_dest).unwrap();
         assert_ne!(saved, b"ORIGINAL_PNG_BYTES");
         assert!(saved.starts_with(&[0x89, b'P', b'N', b'G']));
-        let _ = nested;
 
         let leftovers: Vec<_> = std::fs::read_dir(&temp_dir)
             .unwrap()
@@ -1822,7 +2442,7 @@ mod tests {
     fn t18_xml_tag_scan_allows_gt_inside_quotes() {
         let xml = r#"<image w="8" h="6" note="a>b"><stack><layer name="A>B" src="data/l.png" opacity="0.5"/></stack></image>"#;
         assert_eq!(parse_image_dims(xml).unwrap(), (8, 6));
-        let entries = parse_layer_entries(xml);
+        let entries = parse_layer_entries(xml, MAX_ORA_LAYERS);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "A>B");
         assert!((entries[0].opacity - 0.5).abs() < 1e-6);
@@ -2180,12 +2800,12 @@ mod tests {
 
         let xml = r#"<?xml version="1.0"?><!-- <image w="1" h="1"> --><image w="100" h="100"><stack><!-- <layer src="data/old.png"/> --><layer name="Real" src="data/real.png"/></stack></image>"#;
         assert_eq!(parse_image_dims(xml).unwrap(), (100, 100));
-        let entries = parse_layer_entries(xml);
+        let entries = parse_layer_entries(xml, MAX_ORA_LAYERS);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "Real");
 
         let xml = r#"<stack x="2"><layer name="A" src="a.png"/></stackfoo><layer name="B" src="b.png"/></stack>"#;
-        let entries = parse_layer_entries(xml);
+        let entries = parse_layer_entries(xml, MAX_ORA_LAYERS);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].x, 2);
         assert_eq!(entries[1].x, 2);
@@ -2194,7 +2814,7 @@ mod tests {
     #[test]
     fn ora_group_composite_op_propagates_to_children() {
         let xml = r#"<stack composite-op="svg:multiply"><layer name="Inherited" src="a.png"/><layer name="Override" src="b.png" composite-op="svg:screen"/><layer name="ExplicitNormal" src="c.png" composite-op="svg:src-over"/></stack>"#;
-        let entries = parse_layer_entries(xml);
+        let entries = parse_layer_entries(xml, MAX_ORA_LAYERS);
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].blend, BlendMode::Multiply);
         assert_eq!(entries[1].blend, BlendMode::Screen);
@@ -2212,8 +2832,7 @@ mod tests {
         let png = solid_png(1, 1, [255, 0, 0, 255]);
 
         let path = temp_dir.join("bomb.ora");
-        let huge = " ".repeat(MAX_ORA_STACK_XML_BYTES as usize + 1);
-        write_minimal_ora(&path, &huge, &png);
+        write_ora_bomb(&path, &png);
         let err = match Document::load_ora(&path) {
             Ok(_) => panic!("expected oversized stack.xml to fail"),
             Err(e) => format!("{e:#}"),
@@ -2244,10 +2863,10 @@ mod tests {
         assert!(err.contains("exceed"), "unexpected error: {err}");
 
         let mut data = Cursor::new(vec![0u8; 100]);
-        assert!(read_zip_entry_limited(&mut data, "data", 10).is_err());
+        assert!(read_zip_entry_limited(&mut data, "data", 10, 0).is_err());
         let mut data = Cursor::new(vec![7u8; 100]);
         assert_eq!(
-            read_zip_entry_limited(&mut data, "data", 100).unwrap(),
+            read_zip_entry_limited(&mut data, "data", 100, 0).unwrap(),
             vec![7u8; 100]
         );
 
@@ -2343,7 +2962,7 @@ mod tests {
 
     #[test]
     fn per_layer_rotation_matches_reference_on_non_square_canvas() {
-        for (w, h) in [(5, 3), (3, 5), (65, 33)] {
+        for (w, h) in [(5, 3), (3, 5), (65, 33), (65, 65)] {
             let mut doc = Document::new(w, h);
             let bytes: Vec<u8> = (0..w * h)
                 .flat_map(|i| [i as u8, (i >> 8) as u8, (i % 73) as u8, 255])
@@ -2406,5 +3025,895 @@ mod tests {
         blank.layers[0].pixels.fill(0);
         assert!(blank.rotate_layer_90_cw(0));
         assert!(blank.layers[0].pixels.is_all_clear());
+    }
+
+    #[test]
+    fn ora_save_stores_png_entries_and_recovery_skips_preview() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wooly_paint_b9_ora_stored_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let full_path = temp_dir.join("full.ora");
+        let recovery_path = temp_dir.join("recovery.ora");
+
+        let mut doc = Document::new(9, 7);
+        let raw0: Vec<u8> = (0..9 * 7)
+            .flat_map(|i| [((i * 7) & 0xff) as u8, ((i * 3) & 0xff) as u8, ((i * 5) & 0xff) as u8, 255])
+            .collect();
+        doc.layers[0].pixels.copy_from_slice(&raw0);
+        doc.layers[0].name = "Bg & <0>".into();
+        doc.add_layer();
+        let mut raw1 = vec![0u8; 9 * 7 * 4];
+        for i in 0..9 * 7 {
+            let straight = [
+                ((i * 17) & 0xff) as u8,
+                ((i * 9) & 0xff) as u8,
+                ((i * 5) & 0xff) as u8,
+                128,
+            ];
+            let p = crate::document::straight_to_premul(&straight);
+            raw1[i * 4..i * 4 + 4].copy_from_slice(&p);
+        }
+        doc.layers[1].pixels.copy_from_slice(&raw1);
+        doc.layers[1].name = "Top".into();
+        doc.layers[1].opacity = 0.6;
+        doc.layers[1].blend = BlendMode::Multiply;
+        doc.layers[1].alpha_lock = true;
+        doc.layers[1].locked = true;
+
+        doc.save_ora(&full_path).unwrap();
+        {
+            let file = File::open(&full_path).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            for name in [
+                "mimetype",
+                "data/layer0.png",
+                "data/layer1.png",
+                "mergedimage.png",
+                "Thumbnails/thumbnail.png",
+            ] {
+                let entry = zip.by_name(name).unwrap();
+                assert_eq!(
+                    entry.compression(),
+                    zip::CompressionMethod::Stored,
+                    "{name} should be stored"
+                );
+            }
+            {
+                let stack = zip.by_name("stack.xml").unwrap();
+                assert_eq!(stack.compression(), zip::CompressionMethod::Deflated);
+            }
+            let mut merged_bytes = Vec::new();
+            zip.by_name("mergedimage.png")
+                .unwrap()
+                .read_to_end(&mut merged_bytes)
+                .unwrap();
+            let merged_img = image::load_from_memory(&merged_bytes).unwrap().to_rgba8();
+            assert_eq!(merged_img.dimensions(), (9, 7));
+        }
+
+        doc.save_ora_recovery(&recovery_path).unwrap();
+        {
+            let file = File::open(&recovery_path).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            for name in ["mimetype", "data/layer0.png", "data/layer1.png", "stack.xml"] {
+                assert!(zip.by_name(name).is_ok(), "missing {name}");
+            }
+            assert!(zip.by_name("mergedimage.png").is_err());
+            assert!(zip.by_name("Thumbnails/thumbnail.png").is_err());
+        }
+        assert!(
+            std::fs::metadata(&recovery_path).unwrap().len()
+                < std::fs::metadata(&full_path).unwrap().len()
+        );
+
+        let loaded = Document::load_ora(&full_path).unwrap();
+        let recovered = Document::load_ora(&recovery_path).unwrap();
+        let expected1 = crate::document::straight_to_premul(
+            &crate::document::premul_to_straight_rgba(&raw1),
+        );
+        for other in [&loaded, &recovered] {
+            assert_eq!((other.width, other.height), (9, 7));
+            assert_eq!(other.layers.len(), 2);
+            assert_eq!(other.layers[0].name, "Bg & <0>");
+            assert_eq!(other.layers[1].name, "Top");
+            assert!((other.layers[1].opacity - 0.6).abs() < 1e-6);
+            assert_eq!(other.layers[1].blend, BlendMode::Multiply);
+            assert!(other.layers[1].alpha_lock && other.layers[1].locked);
+            assert_eq!(other.active_layer, 1);
+            let mut actual0 = vec![0u8; raw0.len()];
+            other.layers[0].pixels.read_into(0, &mut actual0);
+            assert_eq!(actual0, raw0);
+            let mut actual1 = vec![0u8; raw1.len()];
+            other.layers[1].pixels.read_into(0, &mut actual1);
+            assert_eq!(actual1, expected1);
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn write_png_roundtrips_rgba_and_streams_multiple_idat_chunks() {
+        let mut mismatch = Vec::new();
+        assert!(write_png(&mut mismatch, 2, 2, &[0u8; 8]).is_err());
+
+        let cases = [
+            (1u32, 1u32, vec![10, 20, 30, 40]),
+            (
+                65,
+                33,
+                (0..65 * 33 * 4)
+                    .map(|i| ((i * 29 + i / 7 * 13) & 0xff) as u8)
+                    .collect::<Vec<_>>(),
+            ),
+        ];
+        for (w, h, raw) in cases {
+            let mut png = Vec::new();
+            write_png(&mut png, w, h, &raw).unwrap();
+            assert!(png.starts_with(&PNG_SIGNATURE));
+            let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+            assert_eq!(decoded.dimensions(), (w, h));
+            assert_eq!(decoded.as_raw(), &raw);
+        }
+
+        let mut state = 0x1234_5678u32;
+        let mut raw = vec![0u8; 300 * 300 * 4];
+        for (i, b) in raw.iter_mut().enumerate() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *b = ((state >> (i % 24)) & 0xff) as u8;
+        }
+        let mut png = Vec::new();
+        write_png(&mut png, 300, 300, &raw).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded.as_raw(), &raw);
+        let mut idat_count = 0usize;
+        let mut pos = 8usize;
+        while pos + 12 <= png.len() {
+            let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+            if &png[pos + 4..pos + 8] == b"IDAT" {
+                idat_count += 1;
+            }
+            pos += 12 + len;
+        }
+        assert!(idat_count > 1, "expected IDAT streaming chunks, got {idat_count}");
+    }
+
+    #[test]
+    fn read_zip_entry_limited_accepts_hints_and_enforces_limit() {
+        let data: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+        for hint in [0u64, 10, 1000, u64::MAX] {
+            let out = read_zip_entry_limited(Cursor::new(data.as_slice()), "x", 1000, hint).unwrap();
+            assert_eq!(out, data);
+        }
+        let mut too_big = data.clone();
+        too_big.push(9);
+        let err = read_zip_entry_limited(Cursor::new(too_big.as_slice()), "big", 1000, u64::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parse_layer_entries_stops_early_at_layer_cap() {
+        let mut xml = String::from("<image w=\"1\" h=\"1\"><stack>");
+        for i in 0..6 {
+            xml.push_str(&format!("<layer name=\"L{i}\" src=\"data/l{i}.png\"/>"));
+        }
+        xml.push_str("</stack></image>");
+        let all = parse_layer_entries(&xml, MAX_ORA_LAYERS);
+        assert_eq!(all.len(), 6);
+        let capped = parse_layer_entries(&xml, 2);
+        assert_eq!(capped.len(), 3);
+        assert_eq!(capped[2].name, "L2");
+        let zero = parse_layer_entries(&xml, 0);
+        assert_eq!(zero.len(), 1);
+        assert_eq!(zero[0].name, "L0");
+    }
+
+    #[test]
+    fn single_frame_gif_load_has_no_truncation_notice() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wooly_paint_b9_static_gif_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let gif_path = temp_dir.join("static.gif");
+        {
+            let file = File::create(&gif_path).unwrap();
+            let mut enc = image::codecs::gif::GifEncoder::new(file);
+            let frame = image::Frame::new(RgbaImage::from_pixel(3, 2, image::Rgba([255, 0, 0, 255])));
+            enc.encode_frames([frame]).unwrap();
+        }
+        let (doc, notice) = Document::load_raster_image_with_notice(&gif_path).unwrap();
+        assert_eq!((doc.width, doc.height), (3, 2));
+        assert_eq!(notice, None);
+        let px = doc.layers[0].pixel_premul(1, 1);
+        assert!(px[0] > 200 && px[1] < 40 && px[2] < 40 && px[3] == 255, "{px:?}");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn resize_canvas_offset_matches_dense_reference_and_shares_aligned_tiles() {
+        let dense = |layer: &Layer| {
+            let mut raw = vec![0u8; layer.pixels.len()];
+            layer.pixels.read_into(0, &mut raw);
+            raw
+        };
+        let reference = |doc: &Document,
+                         new_w: u32,
+                         new_h: u32,
+                         dx: i32,
+                         dy: i32,
+                         fill: [u8; 4]|
+         -> Vec<Vec<u8>> {
+            let old_w = doc.width as i32;
+            let old_h = doc.height as i32;
+            let new_w_i = new_w as i32;
+            let new_h_i = new_h as i32;
+            let from_x = (-dx).max(0).min(old_w);
+            let to_x = dx.max(0).min(new_w_i);
+            let w = (old_w - from_x).min(new_w_i - to_x);
+            let from_y = (-dy).max(0).min(old_h);
+            let to_y = dy.max(0).min(new_h_i);
+            let h = (old_h - from_y).min(new_h_i - to_y);
+            doc.layers
+                .iter()
+                .enumerate()
+                .map(|(idx, layer)| {
+                    let old = dense(layer);
+                    let mut out = vec![0u8; (new_w as usize) * (new_h as usize) * 4];
+                    if idx == 0 && fill != [0, 0, 0, 0] {
+                        for row in 0..new_h_i {
+                            for col in 0..new_w_i {
+                                let inside = row >= to_y
+                                    && row < to_y + h
+                                    && col >= to_x
+                                    && col < to_x + w;
+                                if !inside {
+                                    let i = ((row * new_w_i + col) * 4) as usize;
+                                    out[i..i + 4].copy_from_slice(&fill);
+                                }
+                            }
+                        }
+                    }
+                    for row in 0..h {
+                        for col in 0..w {
+                            let src = (((from_y + row) * old_w + (from_x + col)) * 4) as usize;
+                            let dst = (((to_y + row) * new_w_i + (to_x + col)) * 4) as usize;
+                            out[dst..dst + 4].copy_from_slice(&old[src..src + 4]);
+                        }
+                    }
+                    out
+                })
+                .collect()
+        };
+        let pattern = |w: u32, h: u32, seed: usize| -> Vec<u8> {
+            let mut raw = vec![0u8; (w as usize) * (h as usize) * 4];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let i = (y * w as usize + x) * 4;
+                    let a = if (x + y + seed).is_multiple_of(5) {
+                        0
+                    } else if (x * 3 + y + seed).is_multiple_of(4) {
+                        128
+                    } else {
+                        255
+                    };
+                    let a_us = a as usize;
+                    raw[i] = ((x * 7 + y * 3 + seed) % (a_us + 1).max(1)) as u8;
+                    raw[i + 1] = ((x * 3 + y * 11 + seed) % (a_us + 1).max(1)) as u8;
+                    raw[i + 2] = (((x ^ y) + seed) % (a_us + 1).max(1)) as u8;
+                    raw[i + 3] = a;
+                }
+            }
+            raw
+        };
+        let mut base = Document::new(130, 70);
+        base.layers[0].pixels.copy_from_slice(&pattern(130, 70, 1));
+        base.add_layer();
+        base.layers[1].pixels.copy_from_slice(&pattern(130, 70, 2));
+        let cases = [
+            (150u32, 80u32, 10i32, 5i32, [255, 255, 255, 255]),
+            (100, 60, -20, -7, [10, 20, 30, 255]),
+            (150, 90, -30, 12, [255, 255, 255, 255]),
+            (130, 70, 0, 0, [255, 255, 255, 255]),
+        ];
+        for (nw, nh, dx, dy, fill) in cases {
+            let mut doc = base.clone();
+            let expected = reference(&base, nw, nh, dx, dy, fill);
+            doc.resize_canvas_offset(nw, nh, dx, dy, fill);
+            assert_eq!((doc.width, doc.height), (nw, nh));
+            for (i, layer) in doc.layers.iter().enumerate() {
+                assert_eq!((layer.width, layer.height), (nw, nh));
+                assert_eq!(
+                    dense(layer),
+                    expected[i],
+                    "case {nw}x{nh} offset {dx},{dy} layer {i}"
+                );
+                for t in 0..layer.pixels.tile_count() {
+                    let (_, _, tw, th) = layer.pixels.tile_bounds(t);
+                    let (tw, th) = (tw as usize, th as usize);
+                    let tile = layer.pixels.tile(t);
+                    for y in 0..SIDE {
+                        for x in 0..SIDE {
+                            if x >= tw || y >= th {
+                                assert_eq!(tile[(y * SIDE + x) * 4], 0, "padding tile {t}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut aligned = base.clone();
+        let old_pixels = aligned.layers[0].pixels.clone();
+        assert!(!old_pixels.is_clear(0) && !old_pixels.is_white(0));
+        let expected = reference(&aligned, 200, 140, 64, 64, [255, 255, 255, 255]);
+        aligned.resize_canvas_offset(200, 140, 64, 64, [255, 255, 255, 255]);
+        for (i, layer) in aligned.layers.iter().enumerate() {
+            assert_eq!(dense(layer), expected[i]);
+        }
+        let new_cols = 200usize.div_ceil(SIDE);
+        assert!(std::sync::Arc::ptr_eq(
+            old_pixels.tile_arc(0),
+            aligned.layers[0].pixels.tile_arc(new_cols + 1)
+        ));
+
+        let mut tall = Document::new(130, 140);
+        tall.layers[0].pixels.copy_from_slice(&pattern(130, 140, 3));
+        let old_tall = tall.layers[0].pixels.clone();
+        let expected = reference(&tall, 200, 200, -64, -64, [255, 255, 255, 255]);
+        tall.resize_canvas_offset(200, 200, -64, -64, [255, 255, 255, 255]);
+        assert_eq!(dense(&tall.layers[0]), expected[0]);
+        assert!(std::sync::Arc::ptr_eq(
+            old_tall.tile_arc(3 + 1),
+            tall.layers[0].pixels.tile_arc(0)
+        ));
+    }
+
+    #[test]
+    fn nearest_scale_matches_image_reference() {
+        let (w, h) = (17u32, 11u32);
+        let mut raw = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                raw[i] = ((x * 17 + y * 5) % 256) as u8;
+                raw[i + 1] = ((x * 3 + y * 19) % 256) as u8;
+                raw[i + 2] = (((x ^ y) * 11) % 256) as u8;
+                raw[i + 3] = ((x * 13 + y * 7) % 256) as u8;
+            }
+        }
+        let mut base = Document::new(w, h);
+        base.layers[0].pixels.copy_from_slice(&raw);
+        base.add_layer();
+        for (nw, nh) in [(34u32, 22u32), (9, 5), (40, 7), (1, 1)] {
+            let mut doc = base.clone();
+            doc.scale_image(nw, nh, ScaleFilter::Nearest);
+            let img = RgbaImage::from_raw(w, h, raw.clone()).unwrap();
+            let resized =
+                image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Nearest);
+            let mut expected = resized.into_raw();
+            for px in expected.as_chunks_mut::<4>().0 {
+                let a = px[3];
+                px[0] = px[0].min(a);
+                px[1] = px[1].min(a);
+                px[2] = px[2].min(a);
+            }
+            let mut actual = vec![0u8; doc.layers[0].pixels.len()];
+            doc.layers[0].pixels.read_into(0, &mut actual);
+            assert_eq!(actual, expected, "size {nw}x{nh}");
+            assert_eq!(
+                (doc.width, doc.height, doc.layers[0].width, doc.layers[0].height),
+                (nw, nh, nw, nh)
+            );
+            assert!(doc.layers[1].pixels.is_all_clear());
+        }
+    }
+
+    #[test]
+    fn multi_layer_ora_parallel_decode_preserves_order_offsets_and_premultiply() {
+        use zip::write::{SimpleFileOptions, ZipWriter};
+        use zip::CompressionMethod;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wooly_paint_b9_ora_parallel_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("parallel.ora");
+        let (cw, ch) = (12u32, 10u32);
+        let (lw, lh) = (5u32, 4u32);
+        let file = File::create(&path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("mimetype", stored).unwrap();
+        zip.write_all(b"image/openraster").unwrap();
+        let mut xml = String::from(
+            "<?xml version='1.0' encoding='UTF-8'?>\n<image version=\"0.0.3\" w=\"12\" h=\"10\">\n  <stack>\n",
+        );
+        let mut expected = Vec::new();
+        for i in 0..6usize {
+            let name = format!("L{i}");
+            let x = (i as i32 - 2) * 2;
+            let y = (i as i32 % 3) - 1;
+            let opacity = 0.4 + 0.1 * i as f32;
+            let visible = i != 1;
+            let blend = match i % 3 {
+                0 => BlendMode::Normal,
+                1 => BlendMode::Multiply,
+                _ => BlendMode::Add,
+            };
+            let alpha_lock = i % 2 == 0;
+            let locked = i % 3 == 0;
+            let png = if i == 5 {
+                let img: image::RgbImage = ImageBuffer::from_pixel(lw, lh, image::Rgb([30, 120, 210]));
+                let mut buf = Cursor::new(Vec::new());
+                img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+                buf.into_inner()
+            } else {
+                let mut img = RgbaImage::new(lw, lh);
+                for yy in 0..lh {
+                    for xx in 0..lw {
+                        let straight = [
+                            ((i * 30 + xx as usize * 17) % 256) as u8,
+                            ((i * 20 + yy as usize * 23) % 256) as u8,
+                            ((i * 10 + xx as usize * 7 + yy as usize * 5) % 256) as u8,
+                            160u8,
+                        ];
+                        img.put_pixel(xx, yy, image::Rgba(straight));
+                    }
+                }
+                let mut buf = Cursor::new(Vec::new());
+                img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+                buf.into_inner()
+            };
+            zip.start_file(format!("data/l{i}.png"), stored).unwrap();
+            zip.write_all(&png).unwrap();
+            xml.push_str(&format!(
+                "    <layer name=\"{name}\" src=\"data/l{i}.png\" x=\"{x}\" y=\"{y}\" opacity=\"{opacity}\" visibility=\"{}\" composite-op=\"{}\"{}{}/>\n",
+                if visible { "visible" } else { "hidden" },
+                blend.ora_composite_op(),
+                if alpha_lock { " wooly-alpha-lock=\"true\"" } else { "" },
+                if locked { " wooly-locked=\"true\"" } else { "" },
+            ));
+            expected.push((name, x, y, opacity, visible, blend, alpha_lock, locked, i));
+        }
+        xml.push_str("  </stack>\n</image>\n");
+        zip.start_file("stack.xml", stored).unwrap();
+        zip.write_all(xml.as_bytes()).unwrap();
+        zip.finish().unwrap();
+
+        let loaded = Document::load_ora(&path).unwrap();
+        assert_eq!((loaded.width, loaded.height), (cw, ch));
+        assert_eq!(loaded.layers.len(), 6);
+        for (j, layer) in loaded.layers.iter().enumerate() {
+            let (name, x, y, opacity, visible, blend, alpha_lock, locked, i) = &expected[5 - j];
+            let i = *i;
+            assert_eq!(&layer.name, name);
+            assert!((layer.opacity - opacity).abs() < 1e-6);
+            assert_eq!(layer.visible, *visible);
+            assert_eq!(layer.blend, *blend);
+            assert_eq!(layer.alpha_lock, *alpha_lock);
+            assert_eq!(layer.locked, *locked);
+            let mut raw = vec![0u8; (cw * ch * 4) as usize];
+            layer.pixels.read_into(0, &mut raw);
+            for yy in 0..ch {
+                for xx in 0..cw {
+                    let sx = xx as i32 - x;
+                    let sy = yy as i32 - y;
+                    let expected_px = if sx >= 0 && sy >= 0 && sx < lw as i32 && sy < lh as i32 {
+                        if i == 5 {
+                            [30, 120, 210, 255]
+                        } else {
+                            let straight = [
+                                ((i * 30 + sx as usize * 17) % 256) as u8,
+                                ((i * 20 + sy as usize * 23) % 256) as u8,
+                                ((i * 10 + sx as usize * 7 + sy as usize * 5) % 256) as u8,
+                                160u8,
+                            ];
+                            let p = crate::document::straight_to_premul(&straight);
+                            [p[0], p[1], p[2], p[3]]
+                        }
+                    } else {
+                        [0, 0, 0, 0]
+                    };
+                    let off = ((yy * cw + xx) * 4) as usize;
+                    assert_eq!(&raw[off..off + 4], &expected_px, "layer {name} at {xx},{yy}");
+                }
+            }
+        }
+        assert_eq!(loaded.active_layer, 5);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn reflect_preserves_hidden_rgb_and_shares_static_white_tiles() {
+        let white = Document::new(130, 130);
+        let full_tiles: Vec<usize> = (0..white.layers[0].pixels.tile_count())
+            .filter(|&i| {
+                let (_, _, w, h) = white.layers[0].pixels.tile_bounds(i);
+                w as usize == SIDE && h as usize == SIDE
+            })
+            .collect();
+        assert!(!full_tiles.is_empty());
+        for op in 0..3 {
+            let mut doc = white.clone();
+            match op {
+                0 => doc.flip_x(),
+                1 => doc.flip_y(),
+                _ => doc.rotate_180(),
+            }
+            for &i in &full_tiles {
+                assert!(doc.layers[0].pixels.is_white(i));
+            }
+            for y in 0..130 {
+                for x in 0..130 {
+                    assert_eq!(doc.layers[0].pixel_premul(x, y), [255, 255, 255, 255]);
+                }
+            }
+        }
+
+        let mut doc = Document::new(70, 130);
+        doc.layers[0].pixels.fill_color([0, 0, 0, 0]);
+        let i = doc.layers[0].idx(3, 4);
+        doc.layers[0].pixels[i..i + 4].copy_from_slice(&[90, 80, 70, 0]);
+        let j = doc.layers[0].idx(5, 6);
+        doc.layers[0].pixels[j..j + 4].copy_from_slice(&[10, 20, 30, 255]);
+        let mut fx = doc.clone();
+        assert!(fx.flip_layer_x(0));
+        assert_eq!(fx.layers[0].pixel_premul(70 - 1 - 3, 4), [90, 80, 70, 0]);
+        assert_eq!(fx.layers[0].pixel_premul(70 - 1 - 5, 6), [10, 20, 30, 255]);
+        let mut fy = doc.clone();
+        assert!(fy.flip_layer_y(0));
+        assert_eq!(fy.layers[0].pixel_premul(3, 130 - 1 - 4), [90, 80, 70, 0]);
+        assert_eq!(fy.layers[0].pixel_premul(5, 130 - 1 - 6), [10, 20, 30, 255]);
+        let mut r180 = doc.clone();
+        assert!(r180.rotate_layer_180(0));
+        assert_eq!(r180.layers[0].pixel_premul(70 - 1 - 3, 130 - 1 - 4), [90, 80, 70, 0]);
+        assert_eq!(r180.layers[0].pixel_premul(70 - 1 - 5, 130 - 1 - 6), [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn merge_flatten_fast_paths_match_composite_and_drop_hidden_rgb() {
+        let make_pattern = |w: u32, h: u32, seed: usize| -> Layer {
+            let mut l = Layer::new(w, h, "P");
+            let mut raw = vec![0u8; (w as usize) * (h as usize) * 4];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let i = (y * w as usize + x) * 4;
+                    let a = if (x + y + seed).is_multiple_of(7) {
+                        0
+                    } else if (x * 3 + y + seed).is_multiple_of(5) {
+                        160
+                    } else {
+                        255
+                    };
+                    let a_us = a as usize;
+                    raw[i] = ((x * 7 + y * 3 + seed) % (a_us + 1).max(1)) as u8;
+                    raw[i + 1] = ((x * 3 + y * 11 + seed) % (a_us + 1).max(1)) as u8;
+                    raw[i + 2] = (((x ^ y) + seed) % (a_us + 1).max(1)) as u8;
+                    raw[i + 3] = a;
+                }
+            }
+            l.pixels.copy_from_slice(&raw);
+            l
+        };
+
+        let mut doc = Document::new(130, 130);
+        doc.layers[0].pixels.fill_color([0, 0, 0, 0]);
+        doc.layers.push(make_pattern(130, 130, 1));
+        let top_pixels = doc.layers[1].pixels.clone();
+        let before = doc.composite();
+        assert!(doc.merge_down(1));
+        assert_eq!(doc.composite(), before);
+        for i in 0..doc.layers[0].pixels.tile_count() {
+            assert!(doc.layers[0].pixels.same_tile(&top_pixels, i));
+        }
+
+        let mut doc = Document::new(130, 130);
+        doc.layers[0].pixels = make_pattern(130, 130, 2).pixels;
+        doc.add_layer();
+        let lower_pixels = doc.layers[0].pixels.clone();
+        let before = doc.composite();
+        assert!(doc.merge_down(1));
+        assert_eq!(doc.composite(), before);
+        for i in 0..doc.layers[0].pixels.tile_count() {
+            assert!(doc.layers[0].pixels.same_tile(&lower_pixels, i));
+        }
+
+        let mut doc = Document::new(4, 4);
+        doc.layers[0].pixels.fill_color([0, 0, 0, 0]);
+        doc.add_layer();
+        let i = doc.layers[1].idx(0, 0);
+        doc.layers[1].pixels[i..i + 4].copy_from_slice(&[90, 80, 70, 0]);
+        let j = doc.layers[1].idx(1, 1);
+        doc.layers[1].pixels[j..j + 4].copy_from_slice(&[10, 20, 30, 255]);
+        let before = doc.composite();
+        assert!(doc.merge_down(1));
+        assert_eq!(doc.layers[0].pixel_premul(0, 0), [0, 0, 0, 0]);
+        assert_eq!(doc.layers[0].pixel_premul(1, 1), [10, 20, 30, 255]);
+        assert_eq!(doc.composite(), before);
+
+        let mut doc = Document::new(4, 4);
+        doc.layers[0].pixels.fill_color([0, 0, 0, 0]);
+        let i = doc.layers[0].idx(0, 0);
+        doc.layers[0].pixels[i..i + 4].copy_from_slice(&[90, 80, 70, 0]);
+        let j = doc.layers[0].idx(1, 1);
+        doc.layers[0].pixels[j..j + 4].copy_from_slice(&[10, 20, 30, 255]);
+        doc.add_layer();
+        assert!(doc.merge_down(1));
+        assert_eq!(doc.layers[0].pixel_premul(0, 0), [0, 0, 0, 0]);
+        assert_eq!(doc.layers[0].pixel_premul(1, 1), [10, 20, 30, 255]);
+
+        let mut doc = Document::new(4, 4);
+        doc.layers[0].name = "Painted".into();
+        doc.layers[0].pixels.fill_color([0, 0, 0, 0]);
+        let i = doc.layers[0].idx(0, 0);
+        doc.layers[0].pixels[i..i + 4].copy_from_slice(&[90, 80, 70, 0]);
+        let j = doc.layers[0].idx(1, 1);
+        doc.layers[0].pixels[j..j + 4].copy_from_slice(&[10, 20, 30, 255]);
+        let before = doc.composite();
+        assert!(doc.flatten_visible());
+        assert_eq!(doc.layers[0].pixel_premul(0, 0), [0, 0, 0, 0]);
+        assert_eq!(doc.layers[0].pixel_premul(1, 1), [10, 20, 30, 255]);
+        assert_eq!(doc.composite(), before);
+
+        let mut doc = Document::new(130, 130);
+        doc.layers[0].pixels.fill_color([0, 0, 0, 0]);
+        doc.add_layer();
+        doc.layers[1].pixels.fill_color([0, 0, 0, 0]);
+        doc.add_layer();
+        doc.layers[2].name = "Hidden".into();
+        doc.layers[2].visible = false;
+        doc.layers[2].pixels.fill_color([0, 255, 0, 255]);
+        doc.add_layer();
+        doc.layers[3].pixels.fill_color([0, 0, 0, 0]);
+        let i = doc.layers[3].idx(5, 5);
+        doc.layers[3].pixels[i..i + 4].copy_from_slice(&[90, 80, 70, 0]);
+        let j = doc.layers[3].idx(6, 6);
+        doc.layers[3].pixels[j..j + 4].copy_from_slice(&[10, 20, 30, 255]);
+        let before = doc.composite();
+        assert!(doc.merge_visible());
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(doc.layers[0].name, "Merged");
+        assert_eq!(doc.layers[1].name, "Hidden");
+        assert_eq!(doc.layers[0].pixel_premul(5, 5), [0, 0, 0, 0]);
+        assert_eq!(doc.layers[0].pixel_premul(6, 6), [10, 20, 30, 255]);
+        assert_eq!(doc.composite(), before);
+
+        let mut doc = Document::new(130, 130);
+        doc.layers[0].pixels = make_pattern(130, 130, 3).pixels;
+        doc.layers[0].opacity = 0.7;
+        doc.layers[0].blend = BlendMode::Multiply;
+        doc.add_layer();
+        doc.layers[1].pixels = make_pattern(130, 130, 4).pixels;
+        doc.layers[1].opacity = 0.6;
+        doc.layers[1].blend = BlendMode::Screen;
+        let before = doc.composite();
+        assert!(doc.flatten_visible());
+        let mut raw = vec![0u8; doc.layers[0].pixels.len()];
+        doc.layers[0].pixels.read_into(0, &mut raw);
+        assert_eq!(raw, before);
+        assert_eq!(doc.composite(), before);
+    }
+
+    #[test]
+    fn large_semi_transparent_png_save_roundtrips_parallel_unpremultiply() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wooly_paint_b9_large_png_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let png_path = temp_dir.join("large.png");
+        let (w, h) = (300u32, 220u32);
+        let mut raw = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                let a = ((x * 13 + y * 7) % 256) as u8;
+                let straight = [
+                    ((x * 5 + y * 3) % 256) as u8,
+                    ((x * 3 + y * 11) % 256) as u8,
+                    ((x ^ y) % 256) as u8,
+                    a,
+                ];
+                let p = crate::document::straight_to_premul(&straight);
+                raw[i..i + 4].copy_from_slice(&p);
+            }
+        }
+        let mut doc = Document::new(w, h);
+        doc.layers[0].pixels.copy_from_slice(&raw);
+        doc.save_raster_image(&png_path).unwrap();
+        let loaded = Document::load_raster_image(&png_path).unwrap();
+        let mut actual = vec![0u8; raw.len()];
+        loaded.layers[0].pixels.read_into(0, &mut actual);
+        let expected = crate::document::straight_to_premul(
+            &crate::document::premul_to_straight_rgba(&raw),
+        );
+        assert_eq!(actual, expected);
+        assert_eq!((loaded.width, loaded.height), (w, h));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    fn bench_pattern_rgba(w: u32, h: u32) -> Vec<u8> {
+        let mut raw = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                let a = if (x / 37 + y / 41) % 5 == 0 { 0 } else { 255 };
+                raw[i] = ((x * 7 + y * 3) & 0xff) as u8;
+                raw[i + 1] = ((x * 3 + y * 11) & 0xff) as u8;
+                raw[i + 2] = ((x ^ y) & 0xff) as u8;
+                raw[i + 3] = a;
+            }
+        }
+        raw
+    }
+
+    fn bench_doc_with_pattern(w: u32, h: u32) -> Document {
+        let mut doc = Document::new(w, h);
+        let raw = bench_pattern_rgba(w, h);
+        doc.layers[0].pixels.copy_from_slice(&raw);
+        doc
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_doc_core_blur_4096() {
+        for radius in [10.0f32, 32.0] {
+            let mut doc = bench_doc_with_pattern(4096, 4096);
+            let t = std::time::Instant::now();
+            let dirty = crate::document::filters::gaussian_blur(&mut doc.layers[0], radius, None);
+            println!("bench blur 4096 radius {radius}: {:?} dirty={dirty:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_doc_core_filters_4096() {
+        let mut doc = bench_doc_with_pattern(4096, 4096);
+        let layer = &mut doc.layers[0];
+        let t = std::time::Instant::now();
+        let d = crate::document::filters::invert_colors(layer, None);
+        println!("bench invert 4096: {:?} dirty={d:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let d = crate::document::filters::adjust_brightness_contrast(layer, 20.0, 15.0, None);
+        println!("bench brightness_contrast 4096: {:?} dirty={d:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let d = crate::document::filters::desaturate(layer, None);
+        println!("bench desaturate 4096: {:?} dirty={d:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let d = crate::document::filters::adjust_hsl(layer, 30.0, 10.0, -5.0, None);
+        println!("bench hsl 4096: {:?} dirty={d:?}", t.elapsed());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_doc_core_ora_save_4096() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_bench_ora_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("bench.ora");
+        let mut doc = bench_doc_with_pattern(4096, 4096);
+        doc.add_layer();
+        doc.layers[1].pixels.fill_color([10, 120, 200, 255]);
+        let t = std::time::Instant::now();
+        doc.save_ora(&path).unwrap();
+        let elapsed = t.elapsed();
+        let size = std::fs::metadata(&path).unwrap().len();
+        println!("bench ora save 4096 2 layers: {elapsed:?} size={size}");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_doc_core_transform_4096() {
+        let mut doc = bench_doc_with_pattern(4096, 4096);
+        let t = std::time::Instant::now();
+        assert!(doc.flip_layer_x(0));
+        println!("bench flip_layer_x 4096 pattern: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        assert!(doc.rotate_layer_180(0));
+        println!("bench rotate_layer_180 4096 pattern: {:?}", t.elapsed());
+        let mut white = Document::new(4096, 4096);
+        let t = std::time::Instant::now();
+        white.flip_x();
+        println!("bench flip_x 4096 white: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        white.rotate_180();
+        println!("bench rotate_180 4096 white: {:?}", t.elapsed());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_doc_core_resize_scale() {
+        let mut doc = Document::new(4096, 4096);
+        let t = std::time::Instant::now();
+        doc.resize_canvas_offset(4096, 4096, 64, 64, [255, 255, 255, 255]);
+        println!(
+            "bench resize_canvas_offset 4096 shift64 white fill: {:?}",
+            t.elapsed()
+        );
+        let mut doc = bench_doc_with_pattern(4096, 4096);
+        let t = std::time::Instant::now();
+        doc.crop(500, 500, 2048, 2048);
+        println!("bench crop 4096->2048: {:?}", t.elapsed());
+        let mut doc = bench_doc_with_pattern(2048, 2048);
+        let t = std::time::Instant::now();
+        doc.scale_image(4096, 4096, ScaleFilter::Bilinear);
+        println!("bench scale 2048->4096 bilinear: {:?}", t.elapsed());
+        let mut doc = bench_doc_with_pattern(4096, 4096);
+        let t = std::time::Instant::now();
+        doc.scale_image(2048, 2048, ScaleFilter::Nearest);
+        println!("bench scale 4096->2048 nearest: {:?}", t.elapsed());
+        let mut doc = bench_doc_with_pattern(4096, 4096);
+        let t = std::time::Instant::now();
+        doc.scale_image(2048, 2048, ScaleFilter::Lanczos3);
+        println!("bench scale 4096->2048 lanczos3: {:?}", t.elapsed());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_doc_core_merge_flatten_4096() {
+        let raw = bench_pattern_rgba(4096, 4096);
+        let mut doc = Document::new(4096, 4096);
+        doc.add_layer();
+        doc.layers[1].pixels.copy_from_slice(&raw);
+        let t = std::time::Instant::now();
+        assert!(doc.merge_down(1));
+        println!("bench merge_down 4096 white+pattern: {:?}", t.elapsed());
+        let mut doc = Document::new(4096, 4096);
+        doc.add_layer();
+        doc.layers[1].pixels.copy_from_slice(&raw);
+        let t = std::time::Instant::now();
+        assert!(doc.flatten_visible());
+        println!("bench flatten_visible 4096 white+pattern: {:?}", t.elapsed());
+        let mut doc = Document::new(4096, 4096);
+        doc.add_layer();
+        doc.layers[1].pixels.copy_from_slice(&raw);
+        let t = std::time::Instant::now();
+        assert!(doc.merge_visible());
+        println!("bench merge_visible 4096 white+pattern: {:?}", t.elapsed());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_doc_core_heap_bytes() {
+        let mut pixels = LayerPixels::new(8192, 8192);
+        println!("heap clear 8192: {}", pixels.heap_bytes());
+        pixels.fill_color([10, 20, 30, 255]);
+        println!("heap filled 8192: {}", pixels.heap_bytes());
+        let doc = Document::new(8192, 8192);
+        println!("heap doc bg white 8192: {}", doc.layers[0].pixels.heap_bytes());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_doc_core_ora_recovery_4096() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "wooly_paint_bench_ora_recovery_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("bench_recovery.ora");
+        let mut doc = bench_doc_with_pattern(4096, 4096);
+        doc.add_layer();
+        doc.layers[1].pixels.fill_color([10, 120, 200, 255]);
+        let t = std::time::Instant::now();
+        doc.save_ora_recovery(&path).unwrap();
+        let elapsed = t.elapsed();
+        let size = std::fs::metadata(&path).unwrap().len();
+        println!("bench ora recovery save 4096 2 layers: {elapsed:?} size={size}");
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
