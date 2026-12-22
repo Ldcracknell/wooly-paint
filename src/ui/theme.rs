@@ -82,7 +82,6 @@ pub fn apply_theme(ctx: &egui::Context, theme: &ThemeColors) {
     } else {
         egui::Visuals::light()
     };
-    visuals.dark_mode = theme.dark;
     visuals.override_text_color = Some(theme.text_primary);
     visuals.weak_text_color = Some(theme.text_secondary);
     visuals.hyperlink_color = theme.accent;

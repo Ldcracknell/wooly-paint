@@ -9,6 +9,9 @@ const ICON_BTN: f32 = 28.0;
 const ICON_PX: f32 = 16.0;
 const ICON_BTN_COMPACT: f32 = 24.0;
 const ICON_PX_COMPACT: f32 = 14.0;
+pub const WINDOW_CONTROL_W: f32 = 34.0;
+pub const WINDOW_CONTROL_H: f32 = 26.0;
+pub const WINDOW_CONTROL_SPACING: f32 = 2.0;
 
 pub fn icon_button(
     ui: &mut Ui,
@@ -185,42 +188,15 @@ pub fn hover_tooltip_lazy(response: Response, text: impl FnOnce() -> String) -> 
     })
 }
 
-pub fn segmented_control(
+fn paint_segmented_pills<'a>(
     ui: &mut Ui,
     theme: &ThemeColors,
-    labels: &[&str],
+    response: &mut Response,
+    pills: impl Iterator<Item = (egui::Rect, &'a std::sync::Arc<egui::Galley>)>,
     selected: &mut usize,
-) -> Response {
-    let height = 26.0;
-    let mut total_w = 4.0;
-    let font_id = egui::FontId::proportional(12.0);
-    let mut laid_out = Vec::with_capacity(labels.len());
-    for label in labels {
-        let g = ui.painter().layout_no_wrap(
-            (*label).to_owned(),
-            font_id.clone(),
-            theme.text_primary,
-        );
-        let w = (g.size().x + 16.0).max(36.0);
-        laid_out.push((g, w));
-        total_w += w;
-    }
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(6), theme.bg_elevated);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0, theme.border_subtle),
-        egui::StrokeKind::Inside,
-    );
-    let mut x = rect.left() + 2.0;
-    for (i, _label) in labels.iter().enumerate() {
-        let (galley, width) = &laid_out[i];
-        let pill = egui::Rect::from_min_size(
-            egui::pos2(x, rect.top() + 2.0),
-            Vec2::new(*width, height - 4.0),
-        );
+    selected_border: bool,
+) {
+    for (i, (pill, galley)) in pills.enumerate() {
         let id = response.id.with(i);
         let pill_resp = ui.interact(pill, id, Sense::click());
         if pill_resp.clicked() {
@@ -230,6 +206,14 @@ pub fn segmented_control(
         if *selected == i {
             ui.painter()
                 .rect_filled(pill, CornerRadius::same(5), theme.bg_active);
+            if selected_border {
+                ui.painter().rect_stroke(
+                    pill,
+                    CornerRadius::same(5),
+                    Stroke::new(1.0, theme.border_strong),
+                    egui::StrokeKind::Inside,
+                );
+            }
         } else if pill_resp.hovered() {
             ui.painter()
                 .rect_filled(pill, CornerRadius::same(5), theme.bg_hover);
@@ -244,8 +228,50 @@ pub fn segmented_control(
             galley.clone(),
             color,
         );
-        x += *width;
     }
+}
+
+pub fn segmented_control(
+    ui: &mut Ui,
+    theme: &ThemeColors,
+    labels: &[&str],
+    selected: &mut usize,
+) -> Response {
+    let height = 26.0;
+    let mut total_w = 4.0;
+    let font_id = egui::FontId::proportional(12.0);
+    let mut galleys = Vec::with_capacity(labels.len());
+    let mut widths = Vec::with_capacity(labels.len());
+    for label in labels {
+        let g = ui.painter().layout_no_wrap(
+            (*label).to_owned(),
+            font_id.clone(),
+            theme.text_primary,
+        );
+        let w = (g.size().x + 16.0).max(36.0);
+        galleys.push(g);
+        widths.push(w);
+        total_w += w;
+    }
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(6), theme.bg_elevated);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, theme.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+    let mut x = rect.left() + 2.0;
+    let pills = widths.iter().zip(galleys.iter()).map(|(width, galley)| {
+        let pill = egui::Rect::from_min_size(
+            egui::pos2(x, rect.top() + 2.0),
+            Vec2::new(*width, height - 4.0),
+        );
+        x += *width;
+        (pill, galley)
+    });
+    paint_segmented_pills(ui, theme, &mut response, pills, selected, false);
     response
 }
 
@@ -280,7 +306,7 @@ pub fn segmented_control_full_width(
         .collect();
     let inner_w = (rect.width() - 4.0).max(0.0);
     let seg_w = inner_w / count as f32;
-    for (i, galley) in galleys.iter().enumerate() {
+    let pills = (0..count).map(|i| {
         let x0 = rect.left() + 2.0 + seg_w * i as f32;
         let x1 = if i + 1 == count {
             rect.right() - 2.0
@@ -291,36 +317,9 @@ pub fn segmented_control_full_width(
             egui::pos2(x0, rect.top() + 2.0),
             egui::pos2(x1, rect.bottom() - 2.0),
         );
-        let id = response.id.with(i);
-        let pill_resp = ui.interact(pill, id, Sense::click());
-        if pill_resp.clicked() {
-            *selected = i;
-            response.mark_changed();
-        }
-        if *selected == i {
-            ui.painter()
-                .rect_filled(pill, CornerRadius::same(5), theme.bg_active);
-            ui.painter().rect_stroke(
-                pill,
-                CornerRadius::same(5),
-                Stroke::new(1.0, theme.border_strong),
-                egui::StrokeKind::Inside,
-            );
-        } else if pill_resp.hovered() {
-            ui.painter()
-                .rect_filled(pill, CornerRadius::same(5), theme.bg_hover);
-        }
-        let color = if *selected == i {
-            theme.text_primary
-        } else {
-            theme.text_secondary
-        };
-        ui.painter().galley_with_override_text_color(
-            pill.center() - galley.size() * 0.5,
-            galley.clone(),
-            color,
-        );
-    }
+        (pill, &galleys[i])
+    });
+    paint_segmented_pills(ui, theme, &mut response, pills, selected, true);
     response
 }
 
@@ -404,7 +403,10 @@ pub fn window_control_button(
     kind: WindowControlKind,
     is_maximized: bool,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 26.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(WINDOW_CONTROL_W, WINDOW_CONTROL_H),
+        Sense::click(),
+    );
     let hovered = response.hovered();
     if hovered {
         let fill = if kind == WindowControlKind::Close {
@@ -619,6 +621,68 @@ mod tests {
             }
         }
         shapes.iter().find_map(|clipped| visit(&clipped.shape, text))
+    }
+
+    #[test]
+    fn segmented_control_full_width_click_updates_selection() {
+        let ctx = egui::Context::default();
+        let theme = ThemeColors::dark();
+        let mut selected = 0usize;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 80.0));
+        let mut control_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let resp = segmented_control_full_width(
+                    ui,
+                    &theme,
+                    &["One", "Two", "Three"],
+                    &mut selected,
+                );
+                control_rect = resp.rect;
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(selected, 0);
+        let click_pos = control_rect.center();
+        let mut changed = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let resp = segmented_control_full_width(
+                    ui,
+                    &theme,
+                    &["One", "Two", "Three"],
+                    &mut selected,
+                );
+                changed = resp.changed();
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(selected, 1);
+        assert!(changed);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 const USAGE: &str = "Usage: wooly-paint [OPTIONS] [FILE]...\n\nOptions:\n  -h, --help     Show this help\n  -V, --version  Show version";
+const APP_TITLE: &str = "Wooly Paint";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
@@ -74,7 +75,7 @@ fn main() -> eframe::Result {
     };
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Wooly Paint")
+        .with_title(APP_TITLE)
         .with_decorations(false)
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([860.0, 560.0])
@@ -90,7 +91,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "Wooly Paint",
+        APP_TITLE,
         native_options,
         Box::new(move |cc| Ok(Box::new(ui::WoolyApp::new(cc, open_paths)))),
     )
