@@ -107,63 +107,7 @@ impl UiIcon {
             Self::Lock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/lock.png")),
             Self::Unlock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/unlock.png")),
             Self::AlphaLock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/alpha_lock.png")),
-            Self::Tool(ToolKind::Brush) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_brush.png"))
-            }
-            Self::Tool(ToolKind::Pixel) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_pixel.png"))
-            }
-            Self::Tool(ToolKind::Eraser) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_eraser.png"))
-            }
-            Self::Tool(ToolKind::Eyedropper) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_eyedropper.png"))
-            }
-            Self::Tool(ToolKind::Fill) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_fill.png"))
-            }
-            Self::Tool(ToolKind::Gradient) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_gradient.png"))
-            }
-            Self::Tool(ToolKind::Line) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_line.png"))
-            }
-            Self::Tool(ToolKind::Curve) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_curve.png"))
-            }
-            Self::Tool(ToolKind::Rect) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_rect.png"))
-            }
-            Self::Tool(ToolKind::Ellipse) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_ellipse.png"))
-            }
-            Self::Tool(ToolKind::Polygon) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_polygon.png"))
-            }
-            Self::Tool(ToolKind::Text) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_text.png"))
-            }
-            Self::Tool(ToolKind::SelectRect) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_select.png"))
-            }
-            Self::Tool(ToolKind::SelectEllipse) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_select_ellipse.png"))
-            }
-            Self::Tool(ToolKind::SelectLasso) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_lasso.png"))
-            }
-            Self::Tool(ToolKind::MagicSelect) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_wand.png"))
-            }
-            Self::Tool(ToolKind::Crop) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_crop.png"))
-            }
-            Self::Tool(ToolKind::Move) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_move.png"))
-            }
-            Self::Tool(ToolKind::Hand) => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_hand.png"))
-            }
+            Self::Tool(tool) => tool_assets(tool).icon,
         }
     }
 
@@ -193,48 +137,42 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<ColorImage> {
 }
 
 /// Lazily uploads white PNG icons as egui textures.
-#[derive(Default)]
 pub struct IconAtlas {
     textures: HashMap<UiIcon, TextureHandle>,
-    cursor_textures: HashMap<u32, TextureHandle>,
+    cursor_textures: [Option<TextureHandle>; TOOL_ASSETS.len()],
 }
 
 impl IconAtlas {
     pub fn new() -> Self {
         Self {
             textures: HashMap::new(),
-            cursor_textures: HashMap::new(),
+            cursor_textures: std::array::from_fn(|_| None),
         }
     }
 
-    pub fn texture(&mut self, ctx: &Context, icon: UiIcon) -> TextureHandle {
-        if let Some(handle) = self.textures.get(&icon) {
-            return handle.clone();
-        }
-        let image = decode_png_rgba(icon.png_bytes()).unwrap_or_else(|| {
-            ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0])
-        });
-        let handle = ctx.load_texture(icon.texture_name(), image, TextureOptions::LINEAR);
-        self.textures.insert(icon, handle.clone());
-        handle
+    fn texture_ref(&mut self, ctx: &Context, icon: UiIcon) -> &TextureHandle {
+        self.textures.entry(icon).or_insert_with(|| {
+            let image = decode_png_rgba(icon.png_bytes())
+                .unwrap_or_else(|| ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]));
+            ctx.load_texture(icon.texture_name(), image, TextureOptions::LINEAR)
+        })
+    }
+
+    pub(crate) fn texture(&mut self, ctx: &Context, icon: UiIcon) -> TextureHandle {
+        self.texture_ref(ctx, icon).clone()
     }
 
     pub fn cursor_texture(&mut self, ctx: &Context, tool: ToolKind) -> (TextureHandle, (i32, i32)) {
-        let idx = tool.dropdown_index();
-        let (bytes, hotspot) = tool_cursor_image(tool);
-        if let Some(handle) = self.cursor_textures.get(&idx) {
-            return (handle.clone(), hotspot);
+        let idx = tool.dropdown_index() as usize;
+        let assets = tool_assets(tool);
+        if let Some(handle) = &self.cursor_textures[idx] {
+            return (handle.clone(), assets.hotspot);
         }
-        let image = decode_png_rgba(bytes).unwrap_or_else(|| {
-            ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0])
-        });
-        let handle = ctx.load_texture(
-            format!("tool-cursor-{idx}"),
-            image,
-            TextureOptions::NEAREST,
-        );
-        self.cursor_textures.insert(idx, handle.clone());
-        (handle, hotspot)
+        let image = decode_png_rgba(assets.cursor)
+            .unwrap_or_else(|| ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]));
+        let handle = ctx.load_texture(format!("tool-cursor-{idx}"), image, TextureOptions::NEAREST);
+        self.cursor_textures[idx] = Some(handle.clone());
+        (handle, assets.hotspot)
     }
 
     pub fn image(
@@ -244,93 +182,120 @@ impl IconAtlas {
         size: f32,
         tint: Color32,
     ) -> egui::Image<'static> {
-        let handle = self.texture(ctx, icon);
-        egui::Image::from_texture(&handle)
+        let handle = self.texture_ref(ctx, icon);
+        egui::Image::from_texture(handle)
             .fit_to_exact_size(egui::vec2(size, size))
             .tint(tint)
     }
 }
 
-/// Canvas cursor PNG (white-halo 24×24) and hotspot for `tool`.
-pub fn tool_cursor_image(tool: ToolKind) -> (&'static [u8], (i32, i32)) {
-    match tool {
-        ToolKind::Brush => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/brush.png")),
-            HOTSPOT_BRUSH,
-        ),
-        ToolKind::Pixel => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/pixel.png")),
-            HOTSPOT_PIXEL,
-        ),
-        ToolKind::Eraser => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/eraser.png")),
-            HOTSPOT_ERASER,
-        ),
-        ToolKind::Eyedropper => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/eyedropper.png")),
-            HOTSPOT_EYEDROPPER,
-        ),
-        ToolKind::Fill => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/fill.png")),
-            HOTSPOT_FILL,
-        ),
-        ToolKind::Gradient => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/gradient.png")),
-            HOTSPOT_GRADIENT,
-        ),
-        ToolKind::Line => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/line.png")),
-            HOTSPOT_LINE,
-        ),
-        ToolKind::Curve => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/curve.png")),
-            HOTSPOT_CURVE,
-        ),
-        ToolKind::Rect => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/rect.png")),
-            HOTSPOT_RECT,
-        ),
-        ToolKind::Ellipse => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/ellipse.png")),
-            HOTSPOT_ELLIPSE,
-        ),
-        ToolKind::Polygon => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/polygon.png")),
-            HOTSPOT_POLYGON,
-        ),
-        ToolKind::Text => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/text.png")),
-            HOTSPOT_TEXT,
-        ),
-        ToolKind::SelectRect => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/select.png")),
-            HOTSPOT_SELECT,
-        ),
-        ToolKind::SelectEllipse => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/select_ellipse.png")),
-            HOTSPOT_SELECT_ELLIPSE,
-        ),
-        ToolKind::SelectLasso => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/lasso.png")),
-            HOTSPOT_LASSO,
-        ),
-        ToolKind::MagicSelect => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/wand.png")),
-            HOTSPOT_WAND,
-        ),
-        ToolKind::Crop => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/crop.png")),
-            HOTSPOT_CROP,
-        ),
-        ToolKind::Move => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/move.png")),
-            HOTSPOT_MOVE,
-        ),
-        ToolKind::Hand => (
-            include_bytes!(concat!(env!("OUT_DIR"), "/hand.png")),
-            HOTSPOT_HAND,
-        ),
-    }
+struct ToolAsset {
+    cursor: &'static [u8],
+    hotspot: (i32, i32),
+    icon: &'static [u8],
+}
+
+/// Indexed by `ToolKind::dropdown_index()` (enum order).
+const TOOL_ASSETS: [ToolAsset; 19] = [
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/brush.png")),
+        hotspot: HOTSPOT_BRUSH,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_brush.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/pixel.png")),
+        hotspot: HOTSPOT_PIXEL,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_pixel.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/eraser.png")),
+        hotspot: HOTSPOT_ERASER,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_eraser.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/eyedropper.png")),
+        hotspot: HOTSPOT_EYEDROPPER,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_eyedropper.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/fill.png")),
+        hotspot: HOTSPOT_FILL,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_fill.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/gradient.png")),
+        hotspot: HOTSPOT_GRADIENT,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_gradient.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/line.png")),
+        hotspot: HOTSPOT_LINE,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_line.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/curve.png")),
+        hotspot: HOTSPOT_CURVE,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_curve.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/rect.png")),
+        hotspot: HOTSPOT_RECT,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_rect.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/ellipse.png")),
+        hotspot: HOTSPOT_ELLIPSE,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_ellipse.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/polygon.png")),
+        hotspot: HOTSPOT_POLYGON,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_polygon.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/text.png")),
+        hotspot: HOTSPOT_TEXT,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_text.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/select.png")),
+        hotspot: HOTSPOT_SELECT,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_select.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/select_ellipse.png")),
+        hotspot: HOTSPOT_SELECT_ELLIPSE,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_select_ellipse.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/lasso.png")),
+        hotspot: HOTSPOT_LASSO,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_lasso.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/wand.png")),
+        hotspot: HOTSPOT_WAND,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_wand.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/crop.png")),
+        hotspot: HOTSPOT_CROP,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_crop.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/move.png")),
+        hotspot: HOTSPOT_MOVE,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_move.png")),
+    },
+    ToolAsset {
+        cursor: include_bytes!(concat!(env!("OUT_DIR"), "/hand.png")),
+        hotspot: HOTSPOT_HAND,
+        icon: include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_hand.png")),
+    },
+];
+
+fn tool_assets(tool: ToolKind) -> &'static ToolAsset {
+    &TOOL_ASSETS[tool.dropdown_index() as usize]
 }
 
 #[cfg(test)]
@@ -383,6 +348,20 @@ mod tests {
     }
 
     #[test]
+    fn tool_asset_table_matches_tool_kind_order_and_is_distinct() {
+        assert_eq!(TOOL_ASSETS.len(), ToolKind::ALL.len());
+        for (i, tool) in ToolKind::ALL.into_iter().enumerate() {
+            assert_eq!(tool.dropdown_index() as usize, i, "{tool:?}");
+        }
+        for (i, a) in TOOL_ASSETS.iter().enumerate() {
+            for (j, b) in TOOL_ASSETS.iter().enumerate().skip(i + 1) {
+                assert_ne!(a.cursor, b.cursor, "cursor {i} duplicates {j}");
+                assert_ne!(a.icon, b.icon, "icon {i} duplicates {j}");
+            }
+        }
+    }
+
+    #[test]
     fn embedded_icon_pngs_decode_at_expected_sizes() {
         let icon = load_app_icon().expect("app icon decodes");
         assert_eq!((icon.width, icon.height), (128, 128));
@@ -395,9 +374,11 @@ mod tests {
             assert_eq!(image.resolution(), [48, 48], "{icon:?} size");
         }
         for tool in ToolKind::ALL {
-            let (bytes, (hx, hy)) = tool_cursor_image(tool);
-            let image = decode_png_rgba(bytes).unwrap_or_else(|| panic!("{tool:?} cursor decodes"));
+            let assets = tool_assets(tool);
+            let image =
+                decode_png_rgba(assets.cursor).unwrap_or_else(|| panic!("{tool:?} cursor decodes"));
             assert_eq!(image.resolution(), [24, 24], "{tool:?} cursor size");
+            let (hx, hy) = assets.hotspot;
             assert!(
                 (0..24).contains(&hx) && (0..24).contains(&hy),
                 "{tool:?} hotspot ({hx}, {hy}) out of bounds"

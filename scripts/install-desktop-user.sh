@@ -18,10 +18,6 @@ if [[ -z "$BIN" ]]; then
     BIN="$SCRIPT_DIR/wooly-paint"
   fi
 fi
-if [[ -z "$BIN" ]]; then
-  echo "No executable binary found. Build first, or pass the path: $0 /path/to/wooly-paint" >&2
-  exit 1
-fi
 chmod +x "$BIN" 2>/dev/null || true
 if [[ ! -x "$BIN" ]]; then
   echo "No executable binary found. Build first, or pass the path: $0 /path/to/wooly-paint" >&2

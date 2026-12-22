@@ -8,9 +8,12 @@ export CARGO_HOME="${CARGO_HOME:-/cargo-home}"
 export RUSTUP_HOME="${RUSTUP_HOME:-/rustup-home}"
 export PATH="$CARGO_HOME/bin:$PATH"
 
-# Only the C toolchain (ring's cc build) and pkgconf are needed; X11/Wayland/Vulkan are dlopen'd at runtime.
+# Only the C toolchain (ring's cc build), pkgconf and pigz (packaging) are needed;
+# X11/Wayland/Vulkan are dlopen'd at runtime.
 # The base image is digest-pinned, so sync the package DB without a full system upgrade.
-pacman -Sy --noconfirm --needed gcc pkgconf pigz
+if [[ "$(id -u)" == "0" ]]; then
+  pacman -Sy --noconfirm --needed gcc pkgconf pigz
+fi
 
 if [[ "$(id -u)" == "0" && -n "${HOST_UID:-}" && -n "${HOST_GID:-}" ]]; then
   # Build as the host user so files in the bind-mounted workspace stay host-owned.
