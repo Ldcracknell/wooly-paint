@@ -299,6 +299,21 @@ fn sync_change(
     Some(VisualChange::Full)
 }
 
+/// Pack the bounds and per-layer opacity words uploaded to the params uniform.
+/// Each row is one little-endian u32, so the returned length is in words.
+fn pack_params(
+    words: &mut [[u8; 4]; 4 + MAX_LAYERS],
+    bounds: [u32; 4],
+    opacity: impl Iterator<Item = u32>,
+) -> usize {
+    let mut len = 0;
+    for (dst, value) in words.iter_mut().zip(bounds.into_iter().chain(opacity)) {
+        *dst = value.to_le_bytes();
+        len += 1;
+    }
+    len
+}
+
 impl Drop for Compositor {
     fn drop(&mut self) {
         self.release();
@@ -427,14 +442,8 @@ impl Canvas {
             }
         });
         let bounds = [x as u32, y as u32, w as u32, h as u32];
-        for (dst, value) in words.iter_mut().zip(bounds.into_iter().chain(opacity)) {
-            *dst = value.to_le_bytes();
-        }
-        rs.queue.write_buffer(
-            &self.params,
-            0,
-            words[..4 + doc.layers.len()].as_flattened(),
-        );
+        let len = pack_params(&mut words, bounds, opacity);
+        rs.queue.write_buffer(&self.params, 0, words[..len].as_flattened());
         let mut encoder = rs.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -520,6 +529,26 @@ fn shader_params_layout_matches_wgsl() {
 }
 
 #[test]
+fn param_upload_writes_only_used_words() {
+    let mut words = [[0u8; 4]; 4 + MAX_LAYERS];
+    for n in 2..=MAX_LAYERS {
+        let opacity = (0..n as u32).map(|i| i % 256);
+        let len = pack_params(&mut words, [1, 2, 3, 4], opacity);
+        let written = words[..len].as_flattened();
+        assert_eq!(written.len(), 16 + 4 * n);
+        assert!(written.len() <= PARAM_BYTES);
+        assert_eq!(&written[..4], &1u32.to_le_bytes()[..]);
+        assert_eq!(&written[4..8], &2u32.to_le_bytes()[..]);
+        assert_eq!(&written[8..12], &3u32.to_le_bytes()[..]);
+        assert_eq!(&written[12..16], &4u32.to_le_bytes()[..]);
+        for i in 0..n {
+            let at = 16 + 4 * i;
+            assert_eq!(&written[at..at + 4], &((i % 256) as u32).to_le_bytes()[..]);
+        }
+    }
+}
+
+#[test]
 fn sync_change_requires_contiguous_synced_revision() {
     let pixels = VisualChange::Pixels {
         layer: 1,
@@ -591,4 +620,37 @@ fn upload_rect_unions_pixel_bounds_and_dirty_rect() {
         upload_rect_for_change(pixels((10, 10, 5, 5)), Some((12, 12, 2, 2)), 64, 64, false),
         Some((12, 12, 2, 2))
     );
+}
+
+#[test]
+#[ignore = "requires a compute-capable wgpu adapter"]
+fn gpu_compositor_handles_many_layers_without_latching_failure() {
+    use eframe::egui_wgpu::{RendererOptions, WgpuSetup};
+
+    let rs = egui_kittest::wgpu::create_render_state(
+        WgpuSetup::without_display_handle(),
+        RendererOptions::default(),
+    );
+    eprintln!("GPU test adapter: {:?}", rs.adapter.get_info());
+    let mut compositor = Compositor::new(&rs).expect("compute-capable adapter");
+    for layers in [62, MAX_LAYERS] {
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        for _ in 1..layers {
+            state.doc.add_layer();
+        }
+        for (i, layer) in state.doc.layers.iter_mut().enumerate() {
+            let mut pixels = Vec::with_capacity(8 * 8 * 4);
+            for p in 0..8 * 8 {
+                let a = (p * 31 + i * 17) as u8;
+                pixels.extend_from_slice(&[a / 5, a / 3, a, a]);
+            }
+            crate::tools::clear_rect(layer, 0, 0, 8, 8);
+            crate::tools::paste_rect(layer, 0, 0, 8, 8, &pixels);
+            layer.opacity = 1.0 - (i % 5) as f32 * 0.2;
+        }
+        assert!(compositor.sync(&state, None, None, TextureFilter::Nearest));
+        assert!(compositor.failed.is_none());
+        compositor.assert_matches(&state.doc);
+    }
 }
