@@ -203,11 +203,39 @@ impl ColorPanelState {
         self.hex_shown = active;
     }
 
-    fn active_hsv(&self, state: &AppState) -> (f64, f64, f64) {
-        match state.picker_target {
+    fn slot_hsv(&self, slot: ColorSlot) -> (f64, f64, f64) {
+        match slot {
             ColorSlot::Left => self.fg_hsv,
             ColorSlot::Right => self.bg_hsv,
         }
+    }
+
+    fn active_hsv(&self, state: &AppState) -> (f64, f64, f64) {
+        self.slot_hsv(state.picker_target)
+    }
+
+    fn edit_hsv_channel(
+        &mut self,
+        state: &mut AppState,
+        slot: ColorSlot,
+        edit: impl FnOnce(&mut (f64, f64, f64)),
+    ) {
+        let mut next = self.slot_hsv(slot);
+        edit(&mut next);
+        state.picker_target = slot;
+        self.apply_hsv_to_slot(state, slot, next);
+    }
+
+    fn edit_rgba_channel(
+        &mut self,
+        state: &mut AppState,
+        slot: ColorSlot,
+        edit: impl FnOnce(&mut [u8; 4]),
+    ) {
+        let mut next = slot_rgba(state, slot);
+        edit(&mut next);
+        state.picker_target = slot;
+        self.apply_rgba_to_slot(state, slot, next);
     }
 
     fn set_slot_rgba(
@@ -246,24 +274,15 @@ impl ColorPanelState {
     }
 
     fn apply_rgba_to_slot(&mut self, state: &mut AppState, slot: ColorSlot, rgba: [u8; 4]) {
-        let prev = match slot {
-            ColorSlot::Left => self.fg_hsv,
-            ColorSlot::Right => self.bg_hsv,
-        };
+        let prev = self.slot_hsv(slot);
         let hsv = hsv_from_external_rgb(rgba, prev);
         self.set_slot_rgba(state, slot, rgba, hsv);
     }
 
     fn apply_alpha_to_slot(&mut self, state: &mut AppState, slot: ColorSlot, alpha: u8) {
-        let mut rgba = match slot {
-            ColorSlot::Left => state.fg,
-            ColorSlot::Right => state.bg,
-        };
+        let mut rgba = slot_rgba(state, slot);
         rgba[3] = alpha;
-        let hsv = match slot {
-            ColorSlot::Left => self.fg_hsv,
-            ColorSlot::Right => self.bg_hsv,
-        };
+        let hsv = self.slot_hsv(slot);
         self.set_slot_rgba(state, slot, rgba, hsv);
     }
 
@@ -793,15 +812,10 @@ impl ColorPanelState {
                     rgba,
                     state.picker_target,
                 ) {
-                    let mut next = match slot {
-                        ColorSlot::Left => self.fg_hsv,
-                        ColorSlot::Right => self.bg_hsv,
-                    };
-                    next.0 = h.clamp(0.0, 360.0);
-                    state.picker_target = slot;
-                    self.apply_hsv_to_slot(state, slot, next);
+                    self.edit_hsv_channel(state, slot, |next| next.0 = h.clamp(0.0, 360.0));
                 }
-                let mut s = self.active_hsv(state).1 * 100.0;
+                let active = self.active_hsv(state);
+                let mut s = active.1 * 100.0;
                 if let Some(slot) = self.slider_row(
                     ui,
                     theme,
@@ -811,19 +825,16 @@ impl ColorPanelState {
                     0.0,
                     100.0,
                     SliderKind::Sat,
-                    self.active_hsv(state),
+                    active,
                     active_rgba(state),
                     state.picker_target,
                 ) {
-                    let mut next = match slot {
-                        ColorSlot::Left => self.fg_hsv,
-                        ColorSlot::Right => self.bg_hsv,
-                    };
-                    next.1 = (s / 100.0).clamp(0.0, 1.0);
-                    state.picker_target = slot;
-                    self.apply_hsv_to_slot(state, slot, next);
+                    self.edit_hsv_channel(state, slot, |next| {
+                        next.1 = (s / 100.0).clamp(0.0, 1.0)
+                    });
                 }
-                let mut v = self.active_hsv(state).2 * 100.0;
+                let active = self.active_hsv(state);
+                let mut v = active.2 * 100.0;
                 if let Some(slot) = self.slider_row(
                     ui,
                     theme,
@@ -833,17 +844,13 @@ impl ColorPanelState {
                     0.0,
                     100.0,
                     SliderKind::Val,
-                    self.active_hsv(state),
+                    active,
                     active_rgba(state),
                     state.picker_target,
                 ) {
-                    let mut next = match slot {
-                        ColorSlot::Left => self.fg_hsv,
-                        ColorSlot::Right => self.bg_hsv,
-                    };
-                    next.2 = (v / 100.0).clamp(0.0, 1.0);
-                    state.picker_target = slot;
-                    self.apply_hsv_to_slot(state, slot, next);
+                    self.edit_hsv_channel(state, slot, |next| {
+                        next.2 = (v / 100.0).clamp(0.0, 1.0)
+                    });
                 }
             }
             ColorMode::Rgb => {
@@ -861,12 +868,12 @@ impl ColorPanelState {
                     rgba,
                     state.picker_target,
                 ) {
-                    let mut next = slot_rgba(state, slot);
-                    next[0] = r.round().clamp(0.0, 255.0) as u8;
-                    state.picker_target = slot;
-                    self.apply_rgba_to_slot(state, slot, next);
+                    self.edit_rgba_channel(state, slot, |next| {
+                        next[0] = r.round().clamp(0.0, 255.0) as u8
+                    });
                 }
-                let mut g = slot_rgba(state, state.picker_target)[1] as f64;
+                let active = active_rgba(state);
+                let mut g = active[1] as f64;
                 if let Some(slot) = self.slider_row(
                     ui,
                     theme,
@@ -877,15 +884,15 @@ impl ColorPanelState {
                     255.0,
                     SliderKind::Green,
                     self.active_hsv(state),
-                    active_rgba(state),
+                    active,
                     state.picker_target,
                 ) {
-                    let mut next = slot_rgba(state, slot);
-                    next[1] = g.round().clamp(0.0, 255.0) as u8;
-                    state.picker_target = slot;
-                    self.apply_rgba_to_slot(state, slot, next);
+                    self.edit_rgba_channel(state, slot, |next| {
+                        next[1] = g.round().clamp(0.0, 255.0) as u8
+                    });
                 }
-                let mut b = slot_rgba(state, state.picker_target)[2] as f64;
+                let active = active_rgba(state);
+                let mut b = active[2] as f64;
                 if let Some(slot) = self.slider_row(
                     ui,
                     theme,
@@ -896,18 +903,18 @@ impl ColorPanelState {
                     255.0,
                     SliderKind::Blue,
                     self.active_hsv(state),
-                    active_rgba(state),
+                    active,
                     state.picker_target,
                 ) {
-                    let mut next = slot_rgba(state, slot);
-                    next[2] = b.round().clamp(0.0, 255.0) as u8;
-                    state.picker_target = slot;
-                    self.apply_rgba_to_slot(state, slot, next);
+                    self.edit_rgba_channel(state, slot, |next| {
+                        next[2] = b.round().clamp(0.0, 255.0) as u8
+                    });
                 }
             }
         }
 
-        let mut a = active_rgba(state)[3] as f64;
+        let active = active_rgba(state);
+        let mut a = active[3] as f64;
         if let Some(slot) = self.slider_row(
             ui,
             theme,
@@ -918,7 +925,7 @@ impl ColorPanelState {
             255.0,
             SliderKind::Alpha,
             self.active_hsv(state),
-            active_rgba(state),
+            active,
             state.picker_target,
         ) {
             let alpha = a.round().clamp(0.0, 255.0) as u8;
@@ -927,6 +934,7 @@ impl ColorPanelState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn slider_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -1062,10 +1070,7 @@ impl ColorPanelState {
                     ColorSlot::Left
                 };
                 state.picker_target = slot;
-                let mut next = match slot {
-                    ColorSlot::Left => self.fg_hsv,
-                    ColorSlot::Right => self.bg_hsv,
-                };
+                let mut next = self.slot_hsv(slot);
                 next.1 = s;
                 next.2 = v;
                 self.apply_hsv_to_slot(state, slot, next);
@@ -2535,12 +2540,11 @@ mod tests {
             egui::pos2(idx as f32 * (swatch + PALETTE_GAP) + swatch * 0.5, swatch * 0.5)
         };
         let mut time = 0.0;
-        let mut action = ColorPanelAction::None;
         let mut step = |panel: &mut ColorPanelState,
                         state: &mut AppState,
                         events: Vec<egui::Event>|
          -> ColorPanelAction {
-            action = ColorPanelAction::None;
+            let mut action = ColorPanelAction::None;
             run_ui_step(
                 &ctx,
                 &mut time,

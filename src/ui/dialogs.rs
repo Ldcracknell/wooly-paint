@@ -733,6 +733,29 @@ fn enter_pressed(ctx: &egui::Context, just_opened: bool) -> bool {
     ctx.input(|i| i.key_pressed(Key::Enter))
 }
 
+fn confirm_cancel_row(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    theme: &ThemeColors,
+    just_opened: bool,
+    confirm_label: &str,
+    kind: ButtonKind,
+    make_outcome: impl FnOnce() -> DialogOutcome,
+) -> DialogOutcome {
+    let mut outcome = DialogOutcome::KeepOpen;
+    ui.horizontal(|ui| {
+        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
+            outcome = DialogOutcome::Closed;
+        }
+        if matches!(outcome, DialogOutcome::KeepOpen)
+            && (darkline_button(ui, theme, confirm_label, kind) || enter_pressed(ctx, just_opened))
+        {
+            outcome = make_outcome();
+        }
+    });
+    outcome
+}
+
 fn clamp_dim(value: i32) -> u32 {
     value.clamp(CANVAS_DIM_MIN, CANVAS_DIM_MAX) as u32
 }
@@ -803,23 +826,19 @@ fn show_new_document(
     ui.add_space(8.0);
     show_fill_mode(ui, theme, fill);
     ui.add_space(12.0);
-    let mut outcome = DialogOutcome::KeepOpen;
-    ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            outcome = DialogOutcome::Closed;
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && (darkline_button(ui, theme, "Create", ButtonKind::Primary)
-                || enter_pressed(ctx, just_opened))
-        {
-            outcome = DialogOutcome::CreateNewDocument {
-                width: clamp_dim(*width),
-                height: clamp_dim(*height),
-                fill: *fill,
-            };
-        }
-    });
-    outcome
+    confirm_cancel_row(
+        ui,
+        ctx,
+        theme,
+        just_opened,
+        "Create",
+        ButtonKind::Primary,
+        || DialogOutcome::CreateNewDocument {
+            width: clamp_dim(*width),
+            height: clamp_dim(*height),
+            fill: *fill,
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -843,24 +862,20 @@ fn show_resize_canvas(
     ui.add_space(8.0);
     show_fill_mode(ui, theme, fill);
     ui.add_space(12.0);
-    let mut outcome = DialogOutcome::KeepOpen;
-    ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            outcome = DialogOutcome::Closed;
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && (darkline_button(ui, theme, "Resize", ButtonKind::Primary)
-                || enter_pressed(ctx, just_opened))
-        {
-            outcome = DialogOutcome::ResizeCanvas {
-                width: clamp_dim(*width),
-                height: clamp_dim(*height),
-                anchor: *anchor,
-                fill: *fill,
-            };
-        }
-    });
-    outcome
+    confirm_cancel_row(
+        ui,
+        ctx,
+        theme,
+        just_opened,
+        "Resize",
+        ButtonKind::Primary,
+        || DialogOutcome::ResizeCanvas {
+            width: clamp_dim(*width),
+            height: clamp_dim(*height),
+            anchor: *anchor,
+            fill: *fill,
+        },
+    )
 }
 
 fn show_anchor_grid(ui: &mut Ui, theme: &ThemeColors, anchor: &mut ResizeAnchor) {
@@ -1064,9 +1079,7 @@ fn show_manage_palettes(
     error: &mut Option<String>,
 ) -> DialogOutcome {
     heading(ui, theme, "Manage palettes");
-    if state.palette_book.entries.is_empty() {
-        state.palette_book = crate::palette::PaletteBook::new_builtin_only();
-    }
+    debug_assert!(!state.palette_book.entries.is_empty());
     *selected = (*selected).min(state.palette_book.entries.len() - 1);
 
     let mut outcome = DialogOutcome::KeepOpen;
@@ -1718,23 +1731,19 @@ fn show_scale_image(
     );
     *filter = scale_filter_from_index(filter_idx);
     ui.add_space(12.0);
-    let mut outcome = DialogOutcome::KeepOpen;
-    ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            outcome = DialogOutcome::Closed;
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && (darkline_button(ui, theme, "Scale", ButtonKind::Primary)
-                || enter_pressed(ctx, just_opened))
-        {
-            outcome = DialogOutcome::ScaleImage {
-                width: *width as u32,
-                height: *height as u32,
-                filter: *filter,
-            };
-        }
-    });
-    outcome
+    confirm_cancel_row(
+        ui,
+        ctx,
+        theme,
+        just_opened,
+        "Scale",
+        ButtonKind::Primary,
+        || DialogOutcome::ScaleImage {
+            width: *width as u32,
+            height: *height as u32,
+            filter: *filter,
+        },
+    )
 }
 
 fn show_export_image(
@@ -1774,22 +1783,18 @@ fn show_export_image(
         muted_label(ui, theme, "256-color palette");
     }
     ui.add_space(12.0);
-    let mut outcome = DialogOutcome::KeepOpen;
-    ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            outcome = DialogOutcome::Closed;
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && (darkline_button(ui, theme, "Choose File…", ButtonKind::Primary)
-                || enter_pressed(ctx, just_opened))
-        {
-            outcome = DialogOutcome::ExportImage {
-                format: *format,
-                jpeg_quality: (*jpeg_quality).clamp(1, 100),
-            };
-        }
-    });
-    outcome
+    confirm_cancel_row(
+        ui,
+        ctx,
+        theme,
+        just_opened,
+        "Choose File…",
+        ButtonKind::Primary,
+        || DialogOutcome::ExportImage {
+            format: *format,
+            jpeg_quality: (*jpeg_quality).clamp(1, 100),
+        },
+    )
 }
 
 fn show_flatten_save_warning(
@@ -1874,6 +1879,30 @@ fn live_filter_slider_row(
     });
 }
 
+fn scaled_slider_row(
+    ui: &mut Ui,
+    theme: &ThemeColors,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<i32>,
+    scale: f32,
+    format_value: impl FnOnce(f32) -> String,
+) {
+    live_filter_slider_row(ui, theme, label, |ui| {
+        let mut steps = (*value / scale).round() as i32;
+        let response = widgets::darkline_slider(
+            ui,
+            theme,
+            &mut steps,
+            *range.start(),
+            *range.end(),
+            LIVE_FILTER_SLIDER_WIDTH,
+        );
+        *value = steps.clamp(*range.start(), *range.end()) as f32 * scale;
+        (response, *value as f64, format_value(*value))
+    });
+}
+
 fn filter_int_slider_row(
     ui: &mut Ui,
     theme: &ThemeColors,
@@ -1883,16 +1912,8 @@ fn filter_int_slider_row(
     max: i32,
     suffix: &str,
 ) {
-    live_filter_slider_row(ui, theme, label, |ui| {
-        let mut stepped = value.round() as i32;
-        let response =
-            widgets::darkline_slider(ui, theme, &mut stepped, min, max, LIVE_FILTER_SLIDER_WIDTH);
-        *value = stepped.clamp(min, max) as f32;
-        (
-            response,
-            *value as f64,
-            format!("{}{suffix}", *value as i32),
-        )
+    scaled_slider_row(ui, theme, label, value, min..=max, 1.0, |v| {
+        format!("{}{suffix}", v as i32)
     });
 }
 
@@ -1930,6 +1951,17 @@ enum LiveFilterAction {
     Apply,
 }
 
+fn live_filter_action_outcome(
+    action: Option<LiveFilterAction>,
+    apply: impl FnOnce() -> DialogOutcome,
+) -> Option<DialogOutcome> {
+    match action {
+        Some(LiveFilterAction::Cancel) => Some(DialogOutcome::CancelLiveFilter),
+        Some(LiveFilterAction::Apply) => Some(apply()),
+        None => None,
+    }
+}
+
 fn show_brightness_contrast(
     ui: &mut Ui,
     ctx: &egui::Context,
@@ -1942,7 +1974,7 @@ fn show_brightness_contrast(
     heading(ui, theme, "Brightness / Contrast");
     filter_int_slider_row(ui, theme, "Brightness", brightness, -100, 100, "");
     filter_int_slider_row(ui, theme, "Contrast", contrast, -100, 100, "");
-    match live_filter_actions(
+    let action = live_filter_actions(
         ui,
         ctx,
         theme,
@@ -1951,15 +1983,14 @@ fn show_brightness_contrast(
             *contrast = 0.0;
         },
         just_opened,
-    ) {
-        Some(LiveFilterAction::Cancel) => return DialogOutcome::CancelLiveFilter,
-        Some(LiveFilterAction::Apply) => {
-            return DialogOutcome::ApplyBrightnessContrast {
-                brightness: *brightness,
-                contrast: *contrast,
-            };
+    );
+    if let Some(outcome) = live_filter_action_outcome(action, || {
+        DialogOutcome::ApplyBrightnessContrast {
+            brightness: *brightness,
+            contrast: *contrast,
         }
-        None => {}
+    }) {
+        return outcome;
     }
     if (*brightness, *contrast) != *last_applied {
         *last_applied = (*brightness, *contrast);
@@ -1987,7 +2018,7 @@ fn show_hue_saturation(
     filter_int_slider_row(ui, theme, "Hue", hue, -180, 180, "°");
     filter_int_slider_row(ui, theme, "Saturation", saturation, -100, 100, "");
     filter_int_slider_row(ui, theme, "Lightness", lightness, -100, 100, "");
-    match live_filter_actions(
+    let action = live_filter_actions(
         ui,
         ctx,
         theme,
@@ -1997,16 +2028,15 @@ fn show_hue_saturation(
             *lightness = 0.0;
         },
         just_opened,
-    ) {
-        Some(LiveFilterAction::Cancel) => return DialogOutcome::CancelLiveFilter,
-        Some(LiveFilterAction::Apply) => {
-            return DialogOutcome::ApplyHueSaturation {
-                hue: *hue,
-                saturation: *saturation,
-                lightness: *lightness,
-            };
+    );
+    if let Some(outcome) = live_filter_action_outcome(action, || {
+        DialogOutcome::ApplyHueSaturation {
+            hue: *hue,
+            saturation: *saturation,
+            lightness: *lightness,
         }
-        None => {}
+    }) {
+        return outcome;
     }
     if (*hue, *saturation, *lightness) != *last_applied {
         *last_applied = (*hue, *saturation, *lightness);
@@ -2029,14 +2059,10 @@ fn show_gaussian_blur(
     just_opened: bool,
 ) -> DialogOutcome {
     heading(ui, theme, "Gaussian Blur");
-    live_filter_slider_row(ui, theme, "Radius", |ui| {
-        let mut steps = (*radius * 2.0).round() as i32;
-        let response =
-            widgets::darkline_slider(ui, theme, &mut steps, 0, 64, LIVE_FILTER_SLIDER_WIDTH);
-        *radius = (steps.clamp(0, 64) as f32) * 0.5;
-        (response, *radius as f64, format!("{:.1} px", *radius))
+    scaled_slider_row(ui, theme, "Radius", radius, 0..=64, 0.5, |r| {
+        format!("{r:.1} px")
     });
-    match live_filter_actions(
+    let action = live_filter_actions(
         ui,
         ctx,
         theme,
@@ -2044,12 +2070,11 @@ fn show_gaussian_blur(
             *radius = 0.0;
         },
         just_opened,
-    ) {
-        Some(LiveFilterAction::Cancel) => return DialogOutcome::CancelLiveFilter,
-        Some(LiveFilterAction::Apply) => {
-            return DialogOutcome::ApplyGaussianBlur { radius: *radius };
-        }
-        None => {}
+    );
+    if let Some(outcome) = live_filter_action_outcome(action, || {
+        DialogOutcome::ApplyGaussianBlur { radius: *radius }
+    }) {
+        return outcome;
     }
     if (*radius - *last_applied).abs() > 0.01 {
         *last_applied = *radius;
@@ -2131,6 +2156,7 @@ fn fill_premul(fill: CanvasFillMode, bg_straight: [u8; 4]) -> [u8; 4] {
 mod tests {
     use super::*;
     use crate::document::Document;
+    use egui_kittest::kittest::Queryable;
 
     fn paint_marker(doc: &mut Document, x: u32, y: u32, px: [u8; 4]) {
         let i = doc.layers[0].idx(x, y);
@@ -2385,11 +2411,30 @@ mod tests {
         harness.step();
     }
 
+    fn click_modal(
+        harness: &mut egui_kittest::Harness<'static, DialogHarnessState>,
+        label: &str,
+    ) {
+        harness.step();
+        harness.get_by_label(label).click();
+        harness.step();
+    }
+
+    fn enter_input() -> egui::RawInput {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw
+    }
+
     fn live_filter_slider_rects(
         harness: &mut egui_kittest::Harness<'static, DialogHarnessState>,
     ) -> Vec<egui::Rect> {
-        use egui_kittest::kittest::Queryable;
-
         let mut rects: Vec<egui::Rect> = harness
             .get_all_by_role(egui::Role::Slider)
             .map(|node| node.rect())
@@ -2532,7 +2577,7 @@ mod tests {
             } => {
                 assert_eq!((brightness, contrast), (12.0, -4.0));
             }
-            ref other => panic!("expected brightness preview, got {:?}", outcome_name(other)),
+            ref other => panic!("expected brightness preview, got {other:?}"),
         }
 
         switch_dialog(
@@ -2552,7 +2597,7 @@ mod tests {
             } => {
                 assert_eq!((hue, saturation, lightness), (30.0, 10.0, -5.0));
             }
-            ref other => panic!("expected hue preview, got {:?}", outcome_name(other)),
+            ref other => panic!("expected hue preview, got {other:?}"),
         }
 
         switch_dialog(
@@ -2564,22 +2609,18 @@ mod tests {
         );
         match harness.state().last_action {
             DialogOutcome::PreviewGaussianBlur { radius } => assert_eq!(radius, 4.0),
-            ref other => panic!("expected blur preview, got {:?}", outcome_name(other)),
+            ref other => panic!("expected blur preview, got {other:?}"),
         }
     }
 
     #[test]
     fn live_filter_cancel_and_escape_return_cancel_live_filter() {
-        use egui_kittest::kittest::Queryable;
-
         let mut harness = dialog_harness(ModalDialog::BrightnessContrast {
             brightness: 8.0,
             contrast: 2.0,
             last_applied: (8.0, 2.0),
         });
-        harness.step();
-        harness.get_by_label("Cancel").click();
-        harness.step();
+        click_modal(&mut harness, "Cancel");
         assert!(matches!(
             harness.state().last_action,
             DialogOutcome::CancelLiveFilter
@@ -2608,16 +2649,12 @@ mod tests {
 
     #[test]
     fn live_filter_reset_restores_identity_values() {
-        use egui_kittest::kittest::Queryable;
-
         let mut harness = dialog_harness(ModalDialog::BrightnessContrast {
             brightness: 40.0,
             contrast: -15.0,
             last_applied: (40.0, -15.0),
         });
-        harness.step();
-        harness.get_by_label("Reset").click();
-        harness.step();
+        click_modal(&mut harness, "Reset");
         match &harness.state().modal {
             ModalDialog::BrightnessContrast {
                 brightness,
@@ -2633,7 +2670,7 @@ mod tests {
                 brightness,
                 contrast,
             } => assert_eq!((brightness, contrast), (0.0, 0.0)),
-            ref other => panic!("expected reset preview, got {:?}", outcome_name(other)),
+            ref other => panic!("expected reset preview, got {other:?}"),
         }
 
         switch_dialog(
@@ -2645,9 +2682,7 @@ mod tests {
                 last_applied: (45.0, 20.0, -8.0),
             },
         );
-        harness.step();
-        harness.get_by_label("Reset").click();
-        harness.step();
+        click_modal(&mut harness, "Reset");
         match &harness.state().modal {
             ModalDialog::HueSaturation {
                 hue,
@@ -2665,9 +2700,7 @@ mod tests {
                 last_applied: 6.5,
             },
         );
-        harness.step();
-        harness.get_by_label("Reset").click();
-        harness.step();
+        click_modal(&mut harness, "Reset");
         match &harness.state().modal {
             ModalDialog::GaussianBlur { radius, .. } => assert_eq!(*radius, 0.0),
             _ => panic!("modal changed"),
@@ -2676,8 +2709,6 @@ mod tests {
 
     #[test]
     fn new_modals_emit_scale_export_flatten_apply_and_recovery_outcomes() {
-        use egui_kittest::kittest::Queryable;
-
         let mut harness = dialog_harness(ModalDialog::ScaleImage {
             width: 320,
             height: 240,
@@ -2685,9 +2716,7 @@ mod tests {
             aspect: 320.0 / 240.0,
             filter: ScaleFilter::Bicubic,
         });
-        harness.step();
-        harness.get_by_label("Scale").click();
-        harness.step();
+        click_modal(&mut harness, "Scale");
         match harness.state().last_action {
             DialogOutcome::ScaleImage {
                 width,
@@ -2696,7 +2725,7 @@ mod tests {
             } => {
                 assert_eq!((width, height, filter), (320, 240, ScaleFilter::Bicubic));
             }
-            ref other => panic!("expected ScaleImage, got {:?}", outcome_name(other)),
+            ref other => panic!("expected ScaleImage, got {other:?}"),
         }
 
         switch_dialog(
@@ -2706,9 +2735,7 @@ mod tests {
                 jpeg_quality: 82,
             },
         );
-        harness.step();
-        harness.get_by_label("Choose File…").click();
-        harness.step();
+        click_modal(&mut harness, "Choose File…");
         match harness.state().last_action {
             DialogOutcome::ExportImage {
                 format,
@@ -2717,7 +2744,7 @@ mod tests {
                 assert_eq!(format, ExportFormat::Jpeg);
                 assert_eq!(jpeg_quality, 82);
             }
-            ref other => panic!("expected ExportImage, got {:?}", outcome_name(other)),
+            ref other => panic!("expected ExportImage, got {other:?}"),
         }
 
         let path = PathBuf::from("/tmp/art.png");
@@ -2730,9 +2757,7 @@ mod tests {
                 quit_after: false,
             },
         );
-        harness.step();
-        harness.get_by_label("Save as .ora").click();
-        harness.step();
+        click_modal(&mut harness, "Save as .ora");
         match harness.state().last_action {
             DialogOutcome::FlattenWarningSaveOra {
                 tab_id,
@@ -2745,7 +2770,7 @@ mod tests {
                 assert!(close_after);
                 assert!(!quit_after);
             }
-            ref other => panic!("expected FlattenWarningSaveOra, got {:?}", outcome_name(other)),
+            ref other => panic!("expected FlattenWarningSaveOra, got {other:?}"),
         }
 
         switch_dialog(
@@ -2757,9 +2782,7 @@ mod tests {
                 quit_after: true,
             },
         );
-        harness.step();
-        harness.get_by_label("Export Copy").click();
-        harness.step();
+        click_modal(&mut harness, "Export Copy");
         match harness.state().last_action {
             DialogOutcome::FlattenWarningExportCopy {
                 tab_id,
@@ -2768,10 +2791,7 @@ mod tests {
                 assert_eq!(tab_id, 9);
                 assert_eq!(saved, &path);
             }
-            ref other => panic!(
-                "expected FlattenWarningExportCopy, got {:?}",
-                outcome_name(other)
-            ),
+            ref other => panic!("expected FlattenWarningExportCopy, got {other:?}"),
         }
 
         switch_dialog(
@@ -2783,9 +2803,7 @@ mod tests {
                 quit_after: false,
             },
         );
-        harness.step();
-        harness.get_by_label("Flatten & Save").click();
-        harness.step();
+        click_modal(&mut harness, "Flatten & Save");
         match harness.state().last_action {
             DialogOutcome::FlattenWarningFlattenAndSave {
                 tab_id,
@@ -2798,10 +2816,7 @@ mod tests {
                 assert!(!close_after);
                 assert!(!quit_after);
             }
-            ref other => panic!(
-                "expected FlattenWarningFlattenAndSave, got {:?}",
-                outcome_name(other)
-            ),
+            ref other => panic!("expected FlattenWarningFlattenAndSave, got {other:?}"),
         }
 
         switch_dialog(
@@ -2812,15 +2827,13 @@ mod tests {
                 last_applied: (5.0, -3.0),
             },
         );
-        harness.step();
-        harness.get_by_label("Apply").click();
-        harness.step();
+        click_modal(&mut harness, "Apply");
         match harness.state().last_action {
             DialogOutcome::ApplyBrightnessContrast {
                 brightness,
                 contrast,
             } => assert_eq!((brightness, contrast), (5.0, -3.0)),
-            ref other => panic!("expected ApplyBrightnessContrast, got {:?}", outcome_name(other)),
+            ref other => panic!("expected ApplyBrightnessContrast, got {other:?}"),
         }
 
         switch_dialog(
@@ -2832,16 +2845,14 @@ mod tests {
                 last_applied: (12.0, 4.0, -2.0),
             },
         );
-        harness.step();
-        harness.get_by_label("Apply").click();
-        harness.step();
+        click_modal(&mut harness, "Apply");
         match harness.state().last_action {
             DialogOutcome::ApplyHueSaturation {
                 hue,
                 saturation,
                 lightness,
             } => assert_eq!((hue, saturation, lightness), (12.0, 4.0, -2.0)),
-            ref other => panic!("expected ApplyHueSaturation, got {:?}", outcome_name(other)),
+            ref other => panic!("expected ApplyHueSaturation, got {other:?}"),
         }
 
         switch_dialog(
@@ -2851,12 +2862,10 @@ mod tests {
                 last_applied: 3.5,
             },
         );
-        harness.step();
-        harness.get_by_label("Apply").click();
-        harness.step();
+        click_modal(&mut harness, "Apply");
         match harness.state().last_action {
             DialogOutcome::ApplyGaussianBlur { radius } => assert_eq!(radius, 3.5),
-            ref other => panic!("expected ApplyGaussianBlur, got {:?}", outcome_name(other)),
+            ref other => panic!("expected ApplyGaussianBlur, got {other:?}"),
         }
 
         switch_dialog(
@@ -2868,9 +2877,7 @@ mod tests {
                 ],
             },
         );
-        harness.step();
-        harness.get_by_label("Recover Tabs").click();
-        harness.step();
+        click_modal(&mut harness, "Recover Tabs");
         assert!(matches!(
             harness.state().last_action,
             DialogOutcome::RecoverTabs
@@ -2882,41 +2889,15 @@ mod tests {
                 entries: vec![(1, "Sketch".into(), None)],
             },
         );
-        harness.step();
-        harness.get_by_label("Discard All").click();
-        harness.step();
+        click_modal(&mut harness, "Discard All");
         assert!(matches!(
             harness.state().last_action,
             DialogOutcome::DiscardRecovery
         ));
     }
 
-    fn outcome_name(outcome: &DialogOutcome) -> &'static str {
-        match outcome {
-            DialogOutcome::KeepOpen => "KeepOpen",
-            DialogOutcome::Closed => "Closed",
-            DialogOutcome::ScaleImage { .. } => "ScaleImage",
-            DialogOutcome::ExportImage { .. } => "ExportImage",
-            DialogOutcome::FlattenWarningSaveOra { .. } => "FlattenWarningSaveOra",
-            DialogOutcome::FlattenWarningExportCopy { .. } => "FlattenWarningExportCopy",
-            DialogOutcome::FlattenWarningFlattenAndSave { .. } => "FlattenWarningFlattenAndSave",
-            DialogOutcome::PreviewBrightnessContrast { .. } => "PreviewBrightnessContrast",
-            DialogOutcome::PreviewHueSaturation { .. } => "PreviewHueSaturation",
-            DialogOutcome::PreviewGaussianBlur { .. } => "PreviewGaussianBlur",
-            DialogOutcome::CancelLiveFilter => "CancelLiveFilter",
-            DialogOutcome::ApplyBrightnessContrast { .. } => "ApplyBrightnessContrast",
-            DialogOutcome::ApplyHueSaturation { .. } => "ApplyHueSaturation",
-            DialogOutcome::ApplyGaussianBlur { .. } => "ApplyGaussianBlur",
-            DialogOutcome::RecoverTabs => "RecoverTabs",
-            DialogOutcome::DiscardRecovery => "DiscardRecovery",
-            DialogOutcome::ConfirmOverwrite { .. } => "ConfirmOverwrite",
-            _ => "other",
-        }
-    }
-
     #[test]
     fn overwrite_confirm_and_keybind_capture() {
-        use egui_kittest::kittest::Queryable;
         let mut harness = dialog_harness(ModalDialog::OverwriteConfirm {
             path: PathBuf::from("/tmp/existing.png"),
             pending: PendingOverwrite::Save {
@@ -2925,9 +2906,7 @@ mod tests {
                 quit_after: false,
             },
         });
-        harness.step();
-        harness.get_by_label("Replace").click();
-        harness.step();
+        click_modal(&mut harness, "Replace");
         match harness.state().last_action {
             DialogOutcome::ConfirmOverwrite {
                 ref path,
@@ -2936,7 +2915,7 @@ mod tests {
                 assert_eq!(path, &PathBuf::from("/tmp/existing.png"));
                 assert_eq!(tab_id, 5);
             }
-            ref other => panic!("expected ConfirmOverwrite, got {}", outcome_name(other)),
+            ref other => panic!("expected ConfirmOverwrite, got {other:?}"),
         }
 
         // Physical key fallback binds on non-Latin Text events.
@@ -2963,8 +2942,6 @@ mod tests {
 
     #[test]
     fn enter_requires_no_focus_and_not_just_opened() {
-        use egui_kittest::kittest::Queryable;
-
         // Opening frame ignores Enter even with no focused widget.
         let ctx = egui::Context::default();
         let mut modal = ModalDialog::OverwriteConfirm {
@@ -2979,15 +2956,7 @@ mod tests {
         let mut atlas = IconAtlas::new();
         let theme = ThemeColors::dark();
         let mut outcome = DialogOutcome::KeepOpen;
-        let mut raw = egui::RawInput::default();
-        raw.events.push(egui::Event::Key {
-            key: Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let mut out = ctx.run_ui(raw, |_ui| {
+        let mut out = ctx.run_ui(enter_input(), |_ui| {
             outcome = show_modal_dialog(&ctx, &mut modal, &mut state, &mut atlas, &theme);
         });
         out.textures_delta.clear();
@@ -2996,15 +2965,7 @@ mod tests {
             "Enter on the opening frame must not confirm"
         );
 
-        let mut raw = egui::RawInput::default();
-        raw.events.push(egui::Event::Key {
-            key: Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        let mut out = ctx.run_ui(raw, |_ui| {
+        let mut out = ctx.run_ui(enter_input(), |_ui| {
             outcome = show_modal_dialog(&ctx, &mut modal, &mut state, &mut atlas, &theme);
         });
         out.textures_delta.clear();
@@ -3091,17 +3052,13 @@ mod tests {
 
     #[test]
     fn manage_palettes_exports_selected_and_creates_with_fg() {
-        use egui_kittest::kittest::Queryable;
-
         let mut harness = dialog_harness(ModalDialog::ManagePalettes {
             selected: 1,
             rename_buf: "Pico-8".into(),
             new_name_buf: String::new(),
             error: None,
         });
-        harness.step();
-        harness.get_by_label("Export").click();
-        harness.step();
+        click_modal(&mut harness, "Export");
         assert!(matches!(
             harness.state().last_action,
             DialogOutcome::ExportPalette(1)
@@ -3124,9 +3081,7 @@ mod tests {
         assert!(inputs.len() >= 2);
         inputs[0].focus();
         inputs[0].type_text("Warm");
-        harness.step();
-        harness.get_by_label("Create").click();
-        harness.step();
+        click_modal(&mut harness, "Create");
         let last = harness
             .state()
             .state
@@ -3148,19 +3103,19 @@ mod tests {
         harness.step();
         assert!(harness.ctx.memory(|m| m.top_modal_layer()).is_some());
 
-        let mut harness = dialog_harness(ModalDialog::BrightnessContrast {
-            brightness: 0.0,
-            contrast: 0.0,
-            last_applied: (0.0, 0.0),
-        });
-        harness.step();
+        switch_dialog(
+            &mut harness,
+            ModalDialog::BrightnessContrast {
+                brightness: 0.0,
+                contrast: 0.0,
+                last_applied: (0.0, 0.0),
+            },
+        );
         assert!(harness.ctx.memory(|m| m.top_modal_layer()).is_none());
     }
 
     #[test]
     fn empty_unsaved_queue_keeps_modal_open_and_update_shows_checksum_note() {
-        use egui_kittest::kittest::Queryable;
-
         let mut harness = dialog_harness(ModalDialog::UnsavedChanges {
             tab_queue: Vec::new(),
             quit_after: false,
@@ -3356,8 +3311,6 @@ mod tests {
 
     #[test]
     fn unsaved_changes_reports_remaining_queue_and_quit_message() {
-        use egui_kittest::kittest::Queryable;
-
         let mut state = AppState::new();
         let t1 = state.active_tab_id;
         let t2 = state.add_tab(Document::new(4, 4), true, false, false);
@@ -3386,15 +3339,16 @@ mod tests {
 
         let state = AppState::new();
         let t1 = state.active_tab_id;
-        let mut harness = dialog_harness(ModalDialog::UnsavedChanges {
-            tab_queue: vec![t1],
-            quit_after: true,
-        });
         harness.state_mut().state = state;
-        harness.step();
+        switch_dialog(
+            &mut harness,
+            ModalDialog::UnsavedChanges {
+                tab_queue: vec![t1],
+                quit_after: true,
+            },
+        );
         harness.get_by_label_contains("before quitting?");
-        harness.get_by_label("Save").click();
-        harness.step();
+        click_modal(&mut harness, "Save");
         match &harness.state().last_action {
             DialogOutcome::UnsavedSave {
                 tab_id,
@@ -3411,18 +3365,18 @@ mod tests {
 
     #[test]
     fn update_up_to_date_uses_provided_and_packaged_versions() {
-        use egui_kittest::kittest::Queryable;
-
         let mut harness = dialog_harness(ModalDialog::Update(UpdateDialogState::UpToDate {
             current_version: "9.9.9".into(),
         }));
         harness.step();
         harness.get_by_label("You are on the latest version (v9.9.9)");
 
-        let mut harness = dialog_harness(ModalDialog::Update(UpdateDialogState::UpToDate {
-            current_version: String::new(),
-        }));
-        harness.step();
+        switch_dialog(
+            &mut harness,
+            ModalDialog::Update(UpdateDialogState::UpToDate {
+                current_version: String::new(),
+            }),
+        );
         let expected = format!(
             "You are on the latest version (v{})",
             updater::packaged_version()
@@ -3432,8 +3386,6 @@ mod tests {
 
     #[test]
     fn scale_image_outcome_uses_clamped_dimensions() {
-        use egui_kittest::kittest::Queryable;
-
         let mut harness = dialog_harness(ModalDialog::ScaleImage {
             width: 0,
             height: CANVAS_DIM_MAX + 100,
@@ -3441,9 +3393,7 @@ mod tests {
             aspect: 1.0,
             filter: ScaleFilter::Nearest,
         });
-        harness.step();
-        harness.get_by_label("Scale").click();
-        harness.step();
+        click_modal(&mut harness, "Scale");
         match &harness.state().last_action {
             DialogOutcome::ScaleImage {
                 width,
@@ -3518,8 +3468,6 @@ mod tests {
 
     #[test]
     fn overwrite_confirm_moves_palette_pending_without_cloning() {
-        use egui_kittest::kittest::Queryable;
-
         let expected_colors = vec![[1, 2, 3, 255], [4, 5, 6, 255]];
         let mut harness = dialog_harness(ModalDialog::OverwriteConfirm {
             path: PathBuf::from("/tmp/palette.gpl"),
@@ -3528,9 +3476,7 @@ mod tests {
                 colors: expected_colors.clone(),
             },
         });
-        harness.step();
-        harness.get_by_label("Replace").click();
-        harness.step();
+        click_modal(&mut harness, "Replace");
         match &harness.state().last_action {
             DialogOutcome::ConfirmOverwrite {
                 path,

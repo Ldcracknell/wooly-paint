@@ -396,8 +396,8 @@ fn parse_gpl_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<[u8; 
     }
 }
 
-#[allow(dead_code)]
-pub fn parse_gpl_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
+#[cfg(test)]
+fn parse_gpl_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
     let mut lines = strip_bom(text)
         .lines()
         .map(str::trim)
@@ -595,11 +595,8 @@ mod exchange_tests {
     fn gpl_and_detection() {
         let p = parse_gpl_text(" gimp palette\nName: x\nColumns: 2\n# hi\n1 2 3 azure\n").unwrap();
         assert_eq!(p, vec![[1, 2, 3, 255]]);
-        assert_eq!(parse_gpl_text("nope\n").is_err(), true);
-        assert_eq!(
-            parse_gpl_text(&format!("GIMP Palette\n{}", "1 2 3\n".repeat(513))).is_err(),
-            true
-        );
+        assert!(parse_gpl_text("nope\n").is_err());
+        assert!(parse_gpl_text(&format!("GIMP Palette\n{}", "1 2 3\n".repeat(513))).is_err());
         assert_eq!(parse_gpl_text(&format_gpl_palette("x", &p)).unwrap(), p);
         assert_eq!(
             parse_palette_bytes(format_gpl_palette("x", &p).as_bytes()).unwrap(),
@@ -802,8 +799,8 @@ fn parse_jasc_lines<'a>(mut lines: impl Iterator<Item = &'a str>) -> Result<Vec<
 }
 
 /// Parse a JASC-PAL (`*.pal`) file: `JASC-PAL` header, version, count, then `R G B` decimal triples.
-#[allow(dead_code)]
-pub fn parse_jasc_pal_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
+#[cfg(test)]
+fn parse_jasc_pal_text(text: &str) -> Result<Vec<[u8; 4]>, String> {
     let mut lines = strip_bom(text)
         .lines()
         .map(str::trim)
