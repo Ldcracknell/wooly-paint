@@ -1149,6 +1149,23 @@ impl AppState {
         true
     }
 
+    /// Commit a document transformed off-thread with the same history semantics
+    /// as [`Self::push_document_snapshot_and_apply`].
+    pub fn apply_document_snapshot(
+        &mut self,
+        before: Document,
+        after: Document,
+        clear_selection: bool,
+    ) {
+        self.history.push_document_snapshot_owned(before, &after);
+        self.doc = after;
+        if clear_selection {
+            self.selection = None;
+        }
+        self.finish_history_mutation();
+        self.bump_stack_revision();
+    }
+
     fn transform_layer_undoable(
         &mut self,
         index: usize,
@@ -1296,6 +1313,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub fn tab_modified(&self, id: u64) -> Option<bool> {
         if id == self.active_tab_id {
             Some(self.modified)

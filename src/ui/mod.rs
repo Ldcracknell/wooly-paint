@@ -24,8 +24,8 @@ use crate::tools::{copy_rect, copy_region_selection, DirtyRect, ToolKind};
 use crate::updater::{self, UpdateApplyResult, UpdateCheckResult};
 use color_panel::{ColorPanelAction, ColorPanelState};
 use dialogs::{
-    resize_document_with_anchor, CanvasFillMode, DialogOutcome, ExportFormat, ModalDialog,
-    PendingOverwrite, ResizeAnchor, UpdateDialogState,
+    CanvasFillMode, DialogOutcome, ExportFormat, ModalDialog, PendingOverwrite, ResizeAnchor,
+    UpdateDialogState,
 };
 use io::{
     clone_tab_doc_with_floating_committed, copy_premul_to_clipboard, initial_dialog_dir,
@@ -59,6 +59,116 @@ enum LiveFilterSpec {
     BrightnessContrast { brightness: f32, contrast: f32 },
     HueSaturation { hue: f32, saturation: f32, lightness: f32 },
     GaussianBlur { radius: f32 },
+}
+
+const LIVE_FILTER_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(16);
+
+type LiveFilterFn = Box<
+    dyn FnOnce(&LayerPixels, &mut LayerPixels, bool, Option<&Selection>) -> Option<DirtyRect>
+        + Send,
+>;
+
+struct PendingLiveFilter {
+    generation: u64,
+    spec: LiveFilterSpec,
+    f: LiveFilterFn,
+    due: Instant,
+}
+
+struct LiveFilterJob {
+    ctx: egui::Context,
+    session: u64,
+    generation: u64,
+    spec: LiveFilterSpec,
+    src: LayerPixels,
+    dst: LayerPixels,
+    alpha_lock: bool,
+    clip: Option<Selection>,
+    f: LiveFilterFn,
+}
+
+struct LiveFilterResult {
+    session: u64,
+    generation: u64,
+    spec: LiveFilterSpec,
+    dst: LayerPixels,
+    bounds: Option<DirtyRect>,
+}
+
+struct LiveFilterWorker {
+    jobs: std::sync::mpsc::Sender<LiveFilterJob>,
+    results: std::sync::mpsc::Receiver<LiveFilterResult>,
+}
+
+impl LiveFilterWorker {
+    fn spawn() -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<LiveFilterJob>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<LiveFilterResult>();
+        std::thread::Builder::new()
+            .name("wooly-live-filter".into())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let LiveFilterJob {
+                        ctx,
+                        session,
+                        generation,
+                        spec,
+                        src,
+                        mut dst,
+                        alpha_lock,
+                        clip,
+                        f,
+                    } = job;
+                    let bounds = f(&src, &mut dst, alpha_lock, clip.as_ref());
+                    let _ = result_tx.send(LiveFilterResult {
+                        session,
+                        generation,
+                        spec,
+                        dst,
+                        bounds,
+                    });
+                    ctx.request_repaint();
+                }
+            })
+            .expect("failed to spawn live filter worker");
+        Self {
+            jobs: job_tx,
+            results: result_rx,
+        }
+    }
+
+    fn submit(&self, job: LiveFilterJob) -> bool {
+        self.jobs.send(job).is_ok()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingTransformKind {
+    ScaleImage,
+    ResizeCanvas {
+        clear_selection: bool,
+        needs_fit: bool,
+    },
+    OversizePasteExpand,
+}
+
+impl PendingTransformKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ScaleImage => "Scaling image…",
+            Self::ResizeCanvas { .. } => "Resizing canvas…",
+            Self::OversizePasteExpand => "Expanding canvas…",
+        }
+    }
+}
+
+struct PendingTransform {
+    id: u64,
+    tab_id: u64,
+    start_revision: u64,
+    before: Document,
+    kind: PendingTransformKind,
+    paste: Option<(i32, i32, Vec<u8>)>,
 }
 
 static CSD_BORDER_LAYER_ID: std::sync::LazyLock<egui::LayerId> = std::sync::LazyLock::new(|| {
@@ -113,6 +223,14 @@ pub struct WoolyApp {
     live_filter_preview_spec: Option<LiveFilterSpec>,
     live_filter_preview_bounds: Option<DirtyRect>,
     live_filter_preview_applied: bool,
+    live_filter_worker: Option<LiveFilterWorker>,
+    live_filter_generation: u64,
+    live_filter_session: u64,
+    live_filter_in_flight: Option<u64>,
+    pending_live_filter: Option<PendingLiveFilter>,
+    live_filter_debounce: Duration,
+    pending_transform: Option<PendingTransform>,
+    transform_seq: u64,
     toast: Option<(Cow<'static, str>, Instant)>,
     allow_close: bool,
     pending_update: Option<crate::updater::UpdateInfo>,
@@ -158,7 +276,9 @@ impl WoolyApp {
     /// Construct without an eframe window, for `egui_kittest`.
     #[cfg(test)]
     pub fn new_for_test(state: AppState) -> Self {
-        Self::from_parts(state, ThemeColors::dark(), Vec::new(), false)
+        let mut app = Self::from_parts(state, ThemeColors::dark(), Vec::new(), false);
+        app.live_filter_debounce = Duration::ZERO;
+        app
     }
 
     fn from_parts(
@@ -193,6 +313,14 @@ impl WoolyApp {
             live_filter_preview_spec: None,
             live_filter_preview_bounds: None,
             live_filter_preview_applied: false,
+            live_filter_worker: None,
+            live_filter_generation: 0,
+            live_filter_session: 0,
+            live_filter_in_flight: None,
+            pending_live_filter: None,
+            live_filter_debounce: LIVE_FILTER_PREVIEW_DEBOUNCE,
+            pending_transform: None,
+            transform_seq: 0,
             toast: None,
             allow_close: false,
             pending_update: None,
@@ -366,10 +494,12 @@ impl WoolyApp {
         self.handle_window_close(&ctx);
         self.poll_io(&ctx);
         self.poll_pending_paste();
+        self.poll_live_filter_preview(&ctx);
         #[cfg(not(test))]
         self.tick_autosave(&ctx);
+        let transform_busy = self.pending_transform.is_some();
 
-        if self.modal.is_none() {
+        if self.modal.is_none() && !transform_busy {
             let tab_shortcut_pressed = ctx.input(|i| {
                 i.events.iter().any(|e| {
                     matches!(
@@ -405,7 +535,7 @@ impl WoolyApp {
         }
 
         let shortcuts_blocked =
-            self.modal.is_some() || ctx.egui_wants_keyboard_input();
+            self.modal.is_some() || transform_busy || ctx.egui_wants_keyboard_input();
         if !shortcuts_blocked {
             self.handle_shortcuts(&ctx);
         }
@@ -419,7 +549,7 @@ impl WoolyApp {
         let content_rect = ctx.content_rect();
         self.handle_csd_resize(
             &ctx,
-            self.modal.is_some(),
+            self.modal.is_some() || transform_busy,
             maximized,
             content_rect,
             hover_pos,
@@ -473,7 +603,7 @@ impl WoolyApp {
                         ColorPanelAction::PersistSettings => settings::persist(&self.state),
                     }
                 });
-            if self.modal.is_none() {
+            if self.modal.is_none() && !transform_busy {
                 if let Some((delta_x, stopped)) = show_sidebar_resize_handle(
                     &ctx,
                     "sidebar_resize_handle",
@@ -507,7 +637,7 @@ impl WoolyApp {
                         &theme,
                     );
                 });
-            if self.modal.is_none() {
+            if self.modal.is_none() && !transform_busy {
                 if let Some((delta_x, stopped)) = show_sidebar_resize_handle(
                     &ctx,
                     "layers_resize_handle",
@@ -605,7 +735,7 @@ impl WoolyApp {
                             &mut self.state,
                             &mut self.atlas,
                             &theme,
-                            self.modal.is_some(),
+                            self.modal.is_some() || transform_busy,
                             space_held,
                         );
                         self.cursor_doc_pos = outcome.cursor_doc_pos;
@@ -662,15 +792,32 @@ impl WoolyApp {
             self.handle_top_bar_action(&ctx, action);
         }
 
-        if let Some(modal) = self.modal.as_mut() {
-            let outcome = dialogs::show_modal_dialog(
-                &ctx,
-                modal,
-                &mut self.state,
-                &mut self.atlas,
-                &theme,
-            );
-            self.handle_dialog_outcome(&ctx, outcome);
+        if !transform_busy {
+            if let Some(modal) = self.modal.as_mut() {
+                let outcome = dialogs::show_modal_dialog(
+                    &ctx,
+                    modal,
+                    &mut self.state,
+                    &mut self.atlas,
+                    &theme,
+                );
+                self.handle_dialog_outcome(&ctx, outcome);
+            }
+        }
+        if let Some(pending) = self.pending_transform.as_ref() {
+            let label = pending.kind.label();
+            egui::Area::new(egui::Id::unique("transform_busy_overlay"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(&ctx.global_style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(label);
+                        });
+                    });
+                });
         }
 
         if let Some((_, at)) = self.toast.as_ref() {
@@ -748,7 +895,7 @@ impl WoolyApp {
     }
 
     fn open_pending_paths(&mut self, ctx: &egui::Context) {
-        if self.pending_open_paths.is_empty() {
+        if self.pending_open_paths.is_empty() || self.pending_transform.is_some() {
             return;
         }
         let paths = std::mem::take(&mut self.pending_open_paths);
@@ -786,6 +933,9 @@ impl WoolyApp {
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+        if self.pending_transform.is_some() {
+            return;
+        }
         for file in dropped {
             let path = egui::DroppedFile::path(file.as_ref()).to_path_buf();
             if path.as_os_str().is_empty() {
@@ -800,6 +950,11 @@ impl WoolyApp {
             return;
         }
         if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.pending_transform.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.show_toast("Transform in progress…");
             return;
         }
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
@@ -862,12 +1017,19 @@ impl WoolyApp {
             if self.state.autosaved_revisions.get(&tab_id) == Some(&rev) {
                 continue;
             }
-            let Some(doc) = clone_tab_doc_with_floating_committed(&self.state, tab_id) else {
+            let Some((doc, floating)) = io::tab_doc_snapshot_for_io(&self.state, tab_id) else {
                 continue;
             };
             let title = self.state.tab_display_base_name(tab_id);
-            self.io
-                .spawn_recovery_write(ctx.clone(), dir.clone(), tab_id, rev, doc, title);
+            self.io.spawn_recovery_write(
+                ctx.clone(),
+                dir.clone(),
+                tab_id,
+                rev,
+                doc,
+                floating,
+                title,
+            );
         }
         if still_dirty {
             ctx.request_repaint_after(Duration::from_secs(AUTOSAVE_SECS));
@@ -876,6 +1038,9 @@ impl WoolyApp {
     }
 
     fn cancel_live_filter(&mut self) {
+        self.live_filter_generation = self.live_filter_generation.wrapping_add(1);
+        self.live_filter_session = self.live_filter_session.wrapping_add(1);
+        self.pending_live_filter = None;
         self.live_filter_preview_spec = None;
         self.live_filter_preview_bounds = None;
         self.live_filter_preview_applied = false;
@@ -898,7 +1063,7 @@ impl WoolyApp {
     }
 
     fn handle_layers_action(&mut self, action: LayersAction) {
-        if matches!(action, LayersAction::None) {
+        if matches!(action, LayersAction::None) || self.pending_transform.is_some() {
             return;
         }
         self.cancel_live_filter();
@@ -1279,6 +1444,9 @@ impl WoolyApp {
                         self.replace_modal(ModalDialog::Update(next));
                     }
                 }
+                IoEvent::TransformDone { id, doc } => {
+                    self.finish_transform(id, doc);
+                }
                 IoEvent::UpdateApplyDone(result) => match result {
                     Ok(UpdateApplyResult::ReadyToRelaunch { exe, args }) => {
                         if let Err(err) = updater::spawn_relaunch_helper(&exe, &args) {
@@ -1489,9 +1657,9 @@ impl WoolyApp {
         path: PathBuf,
         jpeg_quality: u8,
     ) {
-        if let Some(doc) = clone_tab_doc_with_floating_committed(&self.state, tab_id) {
+        if let Some((doc, floating)) = io::tab_doc_snapshot_for_io(&self.state, tab_id) {
             self.io
-                .spawn_export_document(ctx.clone(), doc, path, jpeg_quality);
+                .spawn_export_document(ctx.clone(), doc, floating, path, jpeg_quality);
         }
     }
 
@@ -1820,6 +1988,9 @@ impl WoolyApp {
     }
 
     fn handle_top_bar_action(&mut self, ctx: &egui::Context, action: TopBarAction) {
+        if self.pending_transform.is_some() {
+            return;
+        }
         if self.state.live_filter_backup.is_some()
             && self
                 .modal
@@ -2228,35 +2399,171 @@ impl WoolyApp {
 
     fn preview_live_filter(
         &mut self,
+        ctx: &egui::Context,
         spec: LiveFilterSpec,
-        f: impl FnOnce(&LayerPixels, &mut LayerPixels, bool, Option<&Selection>) -> Option<DirtyRect>,
+        f: impl FnOnce(&LayerPixels, &mut LayerPixels, bool, Option<&Selection>) -> Option<DirtyRect>
+            + Send
+            + 'static,
     ) {
+        if self.state.live_filter_backup.is_none() {
+            return;
+        }
+        self.live_filter_generation = self.live_filter_generation.wrapping_add(1);
+        let generation = self.live_filter_generation;
+        let due = Instant::now() + self.live_filter_debounce;
+        self.pending_live_filter = Some(PendingLiveFilter {
+            generation,
+            spec,
+            f: Box::new(f),
+            due,
+        });
+        if self.live_filter_debounce.is_zero() {
+            self.submit_pending_live_filter(ctx);
+        } else {
+            ctx.request_repaint_after(self.live_filter_debounce);
+        }
+    }
+
+    fn submit_pending_live_filter(&mut self, ctx: &egui::Context) {
+        if self.live_filter_in_flight.is_some() {
+            return;
+        }
+        let Some(pending) = self.pending_live_filter.take() else {
+            return;
+        };
+        if pending.generation != self.live_filter_generation {
+            return;
+        }
+        let Some(backup) = self.state.live_filter_backup.as_mut() else {
+            return;
+        };
+        let idx = backup.layer_index;
+        let Some(layer) = self.state.doc.layers.get(idx) else {
+            return;
+        };
+        let alpha_lock = layer.alpha_lock;
+        let clip = self.state.selection.clone();
+        let dst = match backup.preview.take() {
+            Some(preview) => preview,
+            None => {
+                let mut preview = backup.before.clone();
+                preview.detach_directory();
+                preview
+            }
+        };
+        let src = backup.before.clone();
+        if let Some(layer) = self.state.doc.layers.get_mut(idx) {
+            // Drop the layer's reference to the previous preview directory so the
+            // worker owns the preview tiles uniquely while it writes into them.
+            layer.pixels = backup.before.clone();
+        }
+        let job = LiveFilterJob {
+            ctx: ctx.clone(),
+            session: self.live_filter_session,
+            generation: pending.generation,
+            spec: pending.spec,
+            src,
+            dst,
+            alpha_lock,
+            clip,
+            f: pending.f,
+        };
+        if self.live_filter_worker.is_none() {
+            self.live_filter_worker = Some(LiveFilterWorker::spawn());
+        }
+        let submitted = self
+            .live_filter_worker
+            .as_ref()
+            .is_some_and(|worker| worker.submit(job));
+        if submitted {
+            self.live_filter_in_flight = Some(pending.generation);
+        } else {
+            self.live_filter_worker = None;
+        }
+    }
+
+    fn poll_live_filter_preview(&mut self, ctx: &egui::Context) {
+        if self.state.live_filter_backup.is_none() {
+            self.pending_live_filter = None;
+            self.live_filter_preview_spec = None;
+            self.live_filter_preview_bounds = None;
+            self.live_filter_preview_applied = false;
+        }
+        let mut results = Vec::new();
+        let mut disconnected = false;
+        if let Some(worker) = self.live_filter_worker.as_ref() {
+            loop {
+                match worker.results.try_recv() {
+                    Ok(result) => results.push(result),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.live_filter_worker = None;
+            self.live_filter_in_flight = None;
+        }
+        for result in results {
+            if self.live_filter_in_flight == Some(result.generation) {
+                self.live_filter_in_flight = None;
+            }
+            self.handle_live_filter_result(result);
+        }
+        let pending = self
+            .pending_live_filter
+            .as_ref()
+            .map(|pending| (pending.generation, pending.due));
+        if let Some((generation, due)) = pending {
+            if generation != self.live_filter_generation {
+                self.pending_live_filter = None;
+            } else if self.live_filter_in_flight.is_none() {
+                let now = Instant::now();
+                if now >= due {
+                    self.submit_pending_live_filter(ctx);
+                } else {
+                    ctx.request_repaint_after(due - now);
+                }
+            }
+        }
+    }
+
+    fn handle_live_filter_result(&mut self, result: LiveFilterResult) {
+        let current = result.session == self.live_filter_session
+            && result.generation == self.live_filter_generation
+            && self.state.live_filter_backup.is_some();
+        if !current {
+            if result.session == self.live_filter_session {
+                if let Some(backup) = self.state.live_filter_backup.as_mut() {
+                    if backup.preview.is_none()
+                        && result.dst.width() == backup.before.width()
+                        && result.dst.height() == backup.before.height()
+                    {
+                        backup.preview = Some(result.dst);
+                    }
+                }
+            }
+            return;
+        }
         let prev_bounds = self.live_filter_preview_bounds;
         let (idx, bounds) = {
             let Some(backup) = self.state.live_filter_backup.as_mut() else {
                 return;
             };
             let idx = backup.layer_index;
-            let clip = self.state.selection.as_ref();
             let Some(layer) = self.state.doc.layers.get_mut(idx) else {
                 return;
             };
-            let alpha_lock = layer.alpha_lock;
-            if backup.preview.is_none() {
-                let mut preview = backup.before.clone();
-                preview.detach_directory();
-                backup.preview = Some(preview);
-            }
-            let preview = backup.preview.as_mut().expect("preview initialized");
-            // Drop the layer's reference to the previous preview directory so the
-            // preview buffer is uniquely owned while the filter writes into it.
-            layer.pixels = backup.before.clone();
-            let bounds = f(&backup.before, preview, alpha_lock, clip);
+            backup.preview = Some(result.dst);
+            let preview = backup.preview.as_ref().expect("preview stored");
             layer.pixels = preview.clone();
-            (idx, bounds)
+            (idx, result.bounds)
         };
         self.state.modified = true;
-        self.live_filter_preview_spec = Some(spec);
+        self.live_filter_preview_spec = Some(result.spec);
         self.live_filter_preview_applied = true;
         self.live_filter_preview_bounds = bounds;
         let union = crate::tools::union_dirty(prev_bounds, bounds);
@@ -2272,6 +2579,9 @@ impl WoolyApp {
         f: impl FnOnce(&LayerPixels, &mut LayerPixels, bool, Option<&Selection>) -> Option<DirtyRect>,
     ) {
         self.modal = None;
+        self.live_filter_generation = self.live_filter_generation.wrapping_add(1);
+        self.live_filter_session = self.live_filter_session.wrapping_add(1);
+        self.pending_live_filter = None;
         let reuse = self.live_filter_preview_applied
             && self.live_filter_preview_spec == Some(spec);
         self.live_filter_preview_spec = None;
@@ -2714,6 +3024,9 @@ impl WoolyApp {
     }
 
     fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.pending_transform.is_some() {
+            return;
+        }
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
         self.cancel_live_filter();
         if self.quit_blocked_checks() {
@@ -2723,6 +3036,9 @@ impl WoolyApp {
     }
 
     fn try_quit(&mut self, ctx: &egui::Context) {
+        if self.pending_transform.is_some() {
+            return;
+        }
         self.pending_quit = false;
         self.cancel_live_filter();
         if self.quit_blocked_checks() {
@@ -2770,6 +3086,9 @@ impl WoolyApp {
     }
 
     fn handle_dialog_outcome(&mut self, ctx: &egui::Context, outcome: DialogOutcome) {
+        if self.pending_transform.is_some() {
+            return;
+        }
         match outcome {
             DialogOutcome::KeepOpen => {}
             DialogOutcome::Closed => {
@@ -2804,16 +3123,29 @@ impl WoolyApp {
                 self.modal = None;
                 canvas::CanvasViewState::commit_floating(&mut self.state);
                 canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
-                let bg = self.state.bg;
-                let applied = self.state.push_document_snapshot_and_apply(true, |doc| {
-                    let prev = (doc.width, doc.height);
-                    resize_document_with_anchor(doc, width, height, anchor, fill, bg);
-                    (doc.width, doc.height) != prev
-                });
-                if applied {
-                    self.state.active_tab_needs_fit = true;
-                    self.canvas.invalidate_textures();
+                let nw = width.max(1);
+                let nh = height.max(1);
+                if (nw, nh) == (self.state.doc.width, self.state.doc.height) {
+                    return;
                 }
+                let bg = self.state.bg;
+                let before = self.state.doc.clone();
+                self.start_transform(
+                    ctx,
+                    before,
+                    io::TransformOp::ResizeCanvas {
+                        width: nw,
+                        height: nh,
+                        anchor,
+                        fill,
+                        bg,
+                    },
+                    PendingTransformKind::ResizeCanvas {
+                        clear_selection: true,
+                        needs_fit: true,
+                    },
+                    None,
+                );
             }
             DialogOutcome::UnsavedSave {
                 tab_id,
@@ -2852,20 +3184,23 @@ impl WoolyApp {
                     if raw_w > max_dim || raw_h > max_dim {
                         self.show_toast(format!("Canvas expand capped at {max_dim}×{max_dim}"));
                     }
-                    let bg = self.state.bg;
-                    if self.state.push_document_snapshot_and_apply(false, |doc| {
-                        let prev = (doc.width, doc.height);
-                        resize_document_with_anchor(
-                            doc,
-                            new_w,
-                            new_h,
-                            ResizeAnchor::TopLeft,
-                            CanvasFillMode::Transparent,
-                            bg,
+                    if (new_w, new_h) != (self.state.doc.width, self.state.doc.height) {
+                        let bg = self.state.bg;
+                        let before = self.state.doc.clone();
+                        self.start_transform(
+                            ctx,
+                            before,
+                            io::TransformOp::ResizeCanvas {
+                                width: new_w,
+                                height: new_h,
+                                anchor: ResizeAnchor::TopLeft,
+                                fill: CanvasFillMode::Transparent,
+                                bg,
+                            },
+                            PendingTransformKind::OversizePasteExpand,
+                            Some((w, h, premul_data)),
                         );
-                        (doc.width, doc.height) != prev
-                    }) {
-                        self.canvas.invalidate_textures();
+                        return;
                     }
                 }
                 self.place_pasted_float(w, h, premul_data);
@@ -2930,13 +3265,18 @@ impl WoolyApp {
                 if (nw, nh) == (self.state.doc.width, self.state.doc.height) {
                     return;
                 }
-                if self.state.push_document_snapshot_and_apply(true, |doc| {
-                    doc.scale_image(nw, nh, filter);
-                    true
-                }) {
-                    self.state.active_tab_needs_fit = true;
-                    self.canvas.invalidate_textures();
-                }
+                let before = self.state.doc.clone();
+                self.start_transform(
+                    ctx,
+                    before,
+                    io::TransformOp::ScaleImage {
+                        width: nw,
+                        height: nh,
+                        filter,
+                    },
+                    PendingTransformKind::ScaleImage,
+                    None,
+                );
             }
             DialogOutcome::ExportImage {
                 format,
@@ -2998,11 +3338,12 @@ impl WoolyApp {
                 contrast,
             } => {
                 self.preview_live_filter(
+                    ctx,
                     LiveFilterSpec::BrightnessContrast {
                         brightness,
                         contrast,
                     },
-                    |src, dst, _alpha_lock, clip| {
+                    move |src, dst, _alpha_lock, clip| {
                         crate::document::filters::adjust_brightness_contrast_from(
                             src, dst, brightness, contrast, clip,
                         )
@@ -3031,12 +3372,13 @@ impl WoolyApp {
                 lightness,
             } => {
                 self.preview_live_filter(
+                    ctx,
                     LiveFilterSpec::HueSaturation {
                         hue,
                         saturation,
                         lightness,
                     },
-                    |src, dst, _alpha_lock, clip| {
+                    move |src, dst, _alpha_lock, clip| {
                         crate::document::filters::adjust_hsl_from(
                             src, dst, hue, saturation, lightness, clip,
                         )
@@ -3063,8 +3405,9 @@ impl WoolyApp {
             }
             DialogOutcome::PreviewGaussianBlur { radius } => {
                 self.preview_live_filter(
+                    ctx,
                     LiveFilterSpec::GaussianBlur { radius },
-                    |src, dst, alpha_lock, clip| {
+                    move |src, dst, alpha_lock, clip| {
                         crate::document::filters::gaussian_blur_from(
                             src, dst, alpha_lock, radius, clip,
                         )
@@ -3147,6 +3490,81 @@ impl WoolyApp {
                         self.io
                             .spawn_write_palette_file(ctx.clone(), path, suggested_name, colors);
                     }
+                }
+            }
+        }
+    }
+
+    fn start_transform(
+        &mut self,
+        ctx: &egui::Context,
+        before: Document,
+        op: io::TransformOp,
+        kind: PendingTransformKind,
+        paste: Option<(i32, i32, Vec<u8>)>,
+    ) {
+        self.transform_seq = self.transform_seq.wrapping_add(1);
+        let id = self.transform_seq;
+        let tab_id = self.state.active_tab_id;
+        let start_revision = self.state.document_visual_revision;
+        self.pending_transform = Some(PendingTransform {
+            id,
+            tab_id,
+            start_revision,
+            before: before.clone(),
+            kind,
+            paste,
+        });
+        self.io.spawn_document_transform(ctx.clone(), id, before, op);
+        ctx.request_repaint();
+    }
+
+    fn finish_transform(&mut self, id: u64, doc: Document) {
+        let Some(pending) = self.pending_transform.take() else {
+            return;
+        };
+        if pending.id != id {
+            self.pending_transform = Some(pending);
+            return;
+        }
+        if self.state.active_tab_id != pending.tab_id
+            || self.state.document_visual_revision != pending.start_revision
+        {
+            return;
+        }
+        let changed = (doc.width, doc.height) != (pending.before.width, pending.before.height);
+        match pending.kind {
+            PendingTransformKind::ScaleImage => {
+                if !changed {
+                    return;
+                }
+                self.state
+                    .apply_document_snapshot(pending.before, doc, true);
+                self.state.active_tab_needs_fit = true;
+                self.canvas.invalidate_textures();
+            }
+            PendingTransformKind::ResizeCanvas {
+                clear_selection,
+                needs_fit,
+            } => {
+                if !changed {
+                    return;
+                }
+                self.state
+                    .apply_document_snapshot(pending.before, doc, clear_selection);
+                if needs_fit {
+                    self.state.active_tab_needs_fit = true;
+                }
+                self.canvas.invalidate_textures();
+            }
+            PendingTransformKind::OversizePasteExpand => {
+                if changed {
+                    self.state
+                        .apply_document_snapshot(pending.before, doc, false);
+                    self.canvas.invalidate_textures();
+                }
+                if let Some((w, h, premul_data)) = pending.paste {
+                    self.place_pasted_float(w, h, premul_data);
                 }
             }
         }
@@ -4602,6 +5020,7 @@ mod visual_tests {
                 fill: CanvasFillMode::Transparent,
             },
         );
+        wait_transform_idle(&mut app, &ctx);
         assert_eq!((app.state.doc.width, app.state.doc.height), (60, 50));
         app.undo();
         assert_eq!((app.state.doc.width, app.state.doc.height), (40, 30));
@@ -4618,6 +5037,7 @@ mod visual_tests {
                 filter: ScaleFilter::Nearest,
             },
         );
+        wait_transform_idle(&mut app, &ctx);
         assert_eq!((app.state.doc.width, app.state.doc.height), (20, 15));
         app.undo();
         assert_eq!((app.state.doc.width, app.state.doc.height), (40, 30));
@@ -4680,6 +5100,7 @@ mod visual_tests {
                 contrast: 0.0,
             },
         );
+        wait_live_filter_idle(&mut app, &ctx);
         assert!(app.state.doc.layers[0].pixel_premul(8, 8)[0] > orig[0]);
         app.handle_dialog_outcome(&ctx, DialogOutcome::CancelLiveFilter);
         assert!(app.modal.is_none());
@@ -4695,6 +5116,7 @@ mod visual_tests {
                 contrast: 10.0,
             },
         );
+        wait_live_filter_idle(&mut app, &ctx);
         app.handle_dialog_outcome(
             &ctx,
             DialogOutcome::ApplyBrightnessContrast {
@@ -4712,6 +5134,7 @@ mod visual_tests {
         // Gaussian Blur live filter works similarly.
         app.handle_top_bar_action(&ctx, TopBarAction::FilterGaussianBlur);
         app.handle_dialog_outcome(&ctx, DialogOutcome::PreviewGaussianBlur { radius: 2.0 });
+        wait_live_filter_idle(&mut app, &ctx);
         app.handle_dialog_outcome(&ctx, DialogOutcome::CancelLiveFilter);
         assert_eq!(app.state.doc.layers[0].pixel_premul(8, 8), applied_px);
 
@@ -5118,6 +5541,7 @@ mod visual_tests {
                 contrast: 0.0,
             },
         );
+        wait_live_filter_idle(&mut app, &ctx);
         assert_ne!(app.state.doc.layers[0].pixel_premul(8, 8), orig);
         app.replace_modal(ModalDialog::Alert {
             title: "Note".into(),
@@ -5136,6 +5560,7 @@ mod visual_tests {
                 contrast: 0.0,
             },
         );
+        wait_live_filter_idle(&mut app, &ctx);
         app.adopt_loaded_document(Document::new(16, 16));
         assert!(app.state.live_filter_backup.is_none());
         assert!(app.modal.is_none());
@@ -5509,6 +5934,39 @@ mod visual_tests {
         out.textures_delta.clear();
     }
 
+    fn wait_live_filter_idle(app: &mut WoolyApp, ctx: &egui::Context) {
+        let start = Instant::now();
+        loop {
+            app.poll_live_filter_preview(ctx);
+            if app.pending_live_filter.is_none() && app.live_filter_in_flight.is_none() {
+                app.poll_live_filter_preview(ctx);
+                if app.pending_live_filter.is_none() && app.live_filter_in_flight.is_none() {
+                    return;
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "live filter preview timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wait_transform_idle(app: &mut WoolyApp, ctx: &egui::Context) {
+        let start = Instant::now();
+        loop {
+            app.poll_io(ctx);
+            if app.pending_transform.is_none() {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "document transform timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn press_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key {
             key,
@@ -5559,6 +6017,7 @@ mod visual_tests {
                 contrast: 0.0,
             },
         );
+        wait_live_filter_idle(&mut app, &ctx);
         assert_eq!(
             app.state.change_since(rev0),
             crate::state::VisualChange::Pixels {
@@ -5584,6 +6043,7 @@ mod visual_tests {
                 contrast: 0.0,
             },
         );
+        wait_live_filter_idle(&mut app, &ctx);
         assert_eq!(
             app.state.change_since(rev1),
             crate::state::VisualChange::Pixels {
@@ -5627,6 +6087,7 @@ mod visual_tests {
 
     #[test]
     fn live_filter_commit_reuses_preview_without_rerunning_filter() {
+        let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.doc = Document::new(16, 16);
         state.doc.layers[0].pixels.fill_color([80, 100, 120, 255]);
@@ -5641,11 +6102,12 @@ mod visual_tests {
             brightness: 25.0,
             contrast: 10.0,
         };
-        app.preview_live_filter(spec, |src, dst, _alpha_lock, clip| {
+        app.preview_live_filter(&ctx, spec, |src, dst, _alpha_lock, clip| {
             crate::document::filters::adjust_brightness_contrast_from(
                 src, dst, 25.0, 10.0, clip,
             )
         });
+        wait_live_filter_idle(&mut app, &ctx);
         let mut reference = crate::document::Layer::new(16, 16, "ref");
         reference.pixels = before;
         crate::document::filters::adjust_brightness_contrast(&mut reference, 25.0, 10.0, None);
@@ -5659,6 +6121,7 @@ mod visual_tests {
 
     #[test]
     fn live_filter_preview_cancel_restores_pixels_and_state() {
+        let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.doc = Document::new(16, 16);
         state.doc.layers[0].pixels.fill_color([80, 100, 120, 255]);
@@ -5670,6 +6133,7 @@ mod visual_tests {
             last_applied: (0.0, 0.0),
         });
         app.preview_live_filter(
+            &ctx,
             LiveFilterSpec::BrightnessContrast {
                 brightness: 30.0,
                 contrast: 0.0,
@@ -5680,6 +6144,7 @@ mod visual_tests {
                 )
             },
         );
+        wait_live_filter_idle(&mut app, &ctx);
         assert_ne!(app.state.doc.layers[0].pixels, before);
         assert!(app.state.modified);
         app.cancel_live_filter();
@@ -5693,6 +6158,7 @@ mod visual_tests {
 
     #[test]
     fn live_filter_commit_without_preview_or_mismatched_spec_runs_filter() {
+        let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.doc = Document::new(16, 16);
         state.doc.layers[0].pixels.fill_color([80, 100, 120, 255]);
@@ -5728,6 +6194,7 @@ mod visual_tests {
             last_applied: (0.0, 0.0),
         });
         app.preview_live_filter(
+            &ctx,
             LiveFilterSpec::BrightnessContrast {
                 brightness: 10.0,
                 contrast: 0.0,
@@ -5738,6 +6205,7 @@ mod visual_tests {
                 )
             },
         );
+        wait_live_filter_idle(&mut app, &ctx);
         let mut calls = 0;
         app.commit_live_filter(
             LiveFilterSpec::BrightnessContrast {
@@ -5773,6 +6241,7 @@ mod visual_tests {
 
     #[test]
     fn live_filter_preview_unions_bounds_and_skips_bump_when_none() {
+        let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.doc = Document::new(16, 16);
         state.doc.layers[0].pixels.fill_color([50, 60, 70, 255]);
@@ -5786,11 +6255,13 @@ mod visual_tests {
             brightness: 1.0,
             contrast: 0.0,
         };
-        app.preview_live_filter(spec, |_, _, _, _| Some((0, 0, 4, 4)));
+        app.preview_live_filter(&ctx, spec, |_, _, _, _| Some((0, 0, 4, 4)));
+        wait_live_filter_idle(&mut app, &ctx);
         assert_eq!(app.state.stroke_dirty_rect, Some((0, 0, 4, 4)));
         app.state.take_stroke_dirty_rect();
         let rev = app.state.document_visual_revision;
-        app.preview_live_filter(spec, |_, _, _, _| Some((10, 10, 4, 4)));
+        app.preview_live_filter(&ctx, spec, |_, _, _, _| Some((10, 10, 4, 4)));
+        wait_live_filter_idle(&mut app, &ctx);
         assert_eq!(
             app.state.change_since(rev),
             crate::state::VisualChange::Pixels {
@@ -5802,7 +6273,8 @@ mod visual_tests {
         app.state.take_stroke_dirty_rect();
 
         let rev = app.state.document_visual_revision;
-        app.preview_live_filter(spec, |_, _, _, _| None);
+        app.preview_live_filter(&ctx, spec, |_, _, _, _| None);
+        wait_live_filter_idle(&mut app, &ctx);
         assert_eq!(
             app.state.change_since(rev),
             crate::state::VisualChange::Pixels {
@@ -5812,7 +6284,8 @@ mod visual_tests {
         );
         app.state.take_stroke_dirty_rect();
         let rev = app.state.document_visual_revision;
-        app.preview_live_filter(spec, |_, _, _, _| None);
+        app.preview_live_filter(&ctx, spec, |_, _, _, _| None);
+        wait_live_filter_idle(&mut app, &ctx);
         assert_eq!(app.state.document_visual_revision, rev);
         assert!(app.state.stroke_dirty_rect.is_none());
         assert!(app.state.modified);
@@ -5820,6 +6293,7 @@ mod visual_tests {
 
     #[test]
     fn live_filter_preview_reuses_owned_buffer_and_matches_commit_and_cancel() {
+        let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.doc = Document::new(131, 69);
         let len = state.doc.layers[0].pixels.len();
@@ -5847,11 +6321,12 @@ mod visual_tests {
             brightness: 20.0,
             contrast: 10.0,
         };
-        app.preview_live_filter(spec, |src, dst, _alpha_lock, clip| {
+        app.preview_live_filter(&ctx, spec, |src, dst, _alpha_lock, clip| {
             crate::document::filters::adjust_brightness_contrast_from(
                 src, dst, 20.0, 10.0, clip,
             )
         });
+        wait_live_filter_idle(&mut app, &ctx);
         let preview_ptrs = {
             let backup = app.state.live_filter_backup.as_ref().unwrap();
             let preview = backup.preview.as_ref().unwrap();
@@ -5882,11 +6357,12 @@ mod visual_tests {
             brightness: 35.0,
             contrast: 0.0,
         };
-        app.preview_live_filter(spec2, |src, dst, _alpha_lock, clip| {
+        app.preview_live_filter(&ctx, spec2, |src, dst, _alpha_lock, clip| {
             crate::document::filters::adjust_brightness_contrast_from(
                 src, dst, 35.0, 0.0, clip,
             )
         });
+        wait_live_filter_idle(&mut app, &ctx);
         assert_eq!(
             app.state
                 .live_filter_backup
@@ -5913,18 +6389,20 @@ mod visual_tests {
             brightness: 0.0,
             contrast: 0.0,
         };
-        app.preview_live_filter(spec0, |src, dst, _alpha_lock, clip| {
+        app.preview_live_filter(&ctx, spec0, |src, dst, _alpha_lock, clip| {
             crate::document::filters::adjust_brightness_contrast_from(
                 src, dst, 0.0, 0.0, clip,
             )
         });
+        wait_live_filter_idle(&mut app, &ctx);
         assert_eq!(app.state.doc.layers[0].pixels, before);
 
-        app.preview_live_filter(spec2, |src, dst, _alpha_lock, clip| {
+        app.preview_live_filter(&ctx, spec2, |src, dst, _alpha_lock, clip| {
             crate::document::filters::adjust_brightness_contrast_from(
                 src, dst, 35.0, 0.0, clip,
             )
         });
+        wait_live_filter_idle(&mut app, &ctx);
         app.commit_live_filter(spec2, |_, _, _, _| {
             panic!("commit must reuse the previewed pixels")
         });
@@ -5941,14 +6419,236 @@ mod visual_tests {
             last_applied: 0.0,
         });
         let blur_spec = LiveFilterSpec::GaussianBlur { radius: 2.0 };
-        app.preview_live_filter(blur_spec, |src, dst, alpha_lock, clip| {
+        app.preview_live_filter(&ctx, blur_spec, |src, dst, alpha_lock, clip| {
             crate::document::filters::gaussian_blur_from(src, dst, alpha_lock, 2.0, clip)
         });
+        wait_live_filter_idle(&mut app, &ctx);
         assert_ne!(app.state.doc.layers[0].pixels, before);
         app.cancel_live_filter();
         assert_eq!(app.state.doc.layers[0].pixels, before);
         assert!(!app.state.modified);
         assert!(app.state.live_filter_backup.is_none());
+    }
+
+    #[test]
+    fn live_filter_preview_stale_result_is_discarded() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.doc.layers[0].pixels.fill_color([80, 100, 120, 255]);
+        let before = state.doc.layers[0].pixels.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        app.open_live_filter(ModalDialog::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            last_applied: (0.0, 0.0),
+        });
+        let (started_a_tx, started_a_rx) = std::sync::mpsc::channel();
+        let (release_a_tx, release_a_rx) = std::sync::mpsc::channel::<()>();
+        let spec_a = LiveFilterSpec::BrightnessContrast {
+            brightness: 10.0,
+            contrast: 0.0,
+        };
+        app.preview_live_filter(&ctx, spec_a, move |src, dst, _alpha_lock, clip| {
+            let _ = started_a_tx.send(());
+            let _ = release_a_rx.recv();
+            crate::document::filters::adjust_brightness_contrast_from(src, dst, 10.0, 0.0, clip)
+        });
+        started_a_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started tick A");
+        let (started_b_tx, started_b_rx) = std::sync::mpsc::channel();
+        let (release_b_tx, release_b_rx) = std::sync::mpsc::channel::<()>();
+        let spec_b = LiveFilterSpec::BrightnessContrast {
+            brightness: 40.0,
+            contrast: 0.0,
+        };
+        app.preview_live_filter(&ctx, spec_b, move |src, dst, _alpha_lock, clip| {
+            let _ = started_b_tx.send(());
+            let _ = release_b_rx.recv();
+            crate::document::filters::adjust_brightness_contrast_from(src, dst, 40.0, 0.0, clip)
+        });
+        release_a_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_live_filter_preview(&ctx);
+            if started_b_rx.try_recv().is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "worker did not start tick B");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            app.state.doc.layers[0].pixels, before,
+            "stale tick A must not be applied"
+        );
+        assert!(!app.live_filter_preview_applied);
+        release_b_tx.send(()).unwrap();
+        wait_live_filter_idle(&mut app, &ctx);
+        let mut reference = crate::document::Layer::new(16, 16, "ref");
+        reference.pixels = before;
+        crate::document::filters::adjust_brightness_contrast(&mut reference, 40.0, 0.0, None);
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+        assert_eq!(app.live_filter_preview_spec, Some(spec_b));
+        assert!(app.live_filter_preview_applied);
+    }
+
+    #[test]
+    fn live_filter_commit_after_in_flight_tick_discards_stale_result() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.doc.layers[0].pixels.fill_color([80, 100, 120, 255]);
+        let before = state.doc.layers[0].pixels.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        app.open_live_filter(ModalDialog::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            last_applied: (0.0, 0.0),
+        });
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let spec_a = LiveFilterSpec::BrightnessContrast {
+            brightness: 10.0,
+            contrast: 0.0,
+        };
+        app.preview_live_filter(&ctx, spec_a, move |src, dst, _alpha_lock, clip| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            crate::document::filters::adjust_brightness_contrast_from(src, dst, 10.0, 0.0, clip)
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started tick A");
+        let commit_spec = LiveFilterSpec::BrightnessContrast {
+            brightness: 25.0,
+            contrast: 0.0,
+        };
+        app.commit_live_filter(commit_spec, |src, dst, _alpha_lock, clip| {
+            crate::document::filters::adjust_brightness_contrast_from(src, dst, 25.0, 0.0, clip)
+        });
+        let mut reference = crate::document::Layer::new(16, 16, "ref");
+        reference.pixels = before.clone();
+        crate::document::filters::adjust_brightness_contrast(&mut reference, 25.0, 0.0, None);
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+        assert!(app.state.live_filter_backup.is_none());
+        assert!(app.state.history.can_undo());
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_live_filter_preview(&ctx);
+            if app.live_filter_in_flight.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "stale worker result did not drain");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.poll_live_filter_preview(&ctx);
+        assert_eq!(
+            app.state.doc.layers[0].pixels, reference.pixels,
+            "stale in-flight tick must not overwrite the commit"
+        );
+        assert!(app.state.live_filter_backup.is_none());
+        assert!(app.state.undo());
+        assert_eq!(app.state.doc.layers[0].pixels, before);
+    }
+
+    #[test]
+    fn live_filter_cancel_while_tick_in_flight_restores_before() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.doc.layers[0].pixels.fill_color([80, 100, 120, 255]);
+        let before = state.doc.layers[0].pixels.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        app.open_live_filter(ModalDialog::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            last_applied: (0.0, 0.0),
+        });
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let spec = LiveFilterSpec::BrightnessContrast {
+            brightness: 30.0,
+            contrast: 0.0,
+        };
+        app.preview_live_filter(&ctx, spec, move |src, dst, _alpha_lock, clip| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            crate::document::filters::adjust_brightness_contrast_from(src, dst, 30.0, 0.0, clip)
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started tick");
+        app.cancel_live_filter();
+        assert_eq!(app.state.doc.layers[0].pixels, before);
+        assert!(!app.state.modified);
+        assert!(app.state.live_filter_backup.is_none());
+        assert!(app.modal.is_none());
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_live_filter_preview(&ctx);
+            if app.live_filter_in_flight.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "cancelled worker result did not drain");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.poll_live_filter_preview(&ctx);
+        assert_eq!(app.state.doc.layers[0].pixels, before);
+        assert!(!app.state.modified);
+        assert!(!app.state.history.can_undo());
+        assert!(app.state.stroke_dirty_rect.is_none());
+    }
+
+    #[test]
+    fn live_filter_preview_debounce_coalesces_to_latest() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.doc.layers[0].pixels.fill_color([80, 100, 120, 255]);
+        let before = state.doc.layers[0].pixels.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        app.live_filter_debounce = Duration::from_millis(40);
+        app.open_live_filter(ModalDialog::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            last_applied: (0.0, 0.0),
+        });
+        let calls_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_a_worker = Arc::clone(&calls_a);
+        let calls_b_worker = Arc::clone(&calls_b);
+        let spec_a = LiveFilterSpec::BrightnessContrast {
+            brightness: 10.0,
+            contrast: 0.0,
+        };
+        let spec_b = LiveFilterSpec::BrightnessContrast {
+            brightness: 40.0,
+            contrast: 0.0,
+        };
+        app.preview_live_filter(&ctx, spec_a, move |src, dst, _alpha_lock, clip| {
+            calls_a_worker.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::document::filters::adjust_brightness_contrast_from(src, dst, 10.0, 0.0, clip)
+        });
+        app.preview_live_filter(&ctx, spec_b, move |src, dst, _alpha_lock, clip| {
+            calls_b_worker.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::document::filters::adjust_brightness_contrast_from(src, dst, 40.0, 0.0, clip)
+        });
+        app.poll_live_filter_preview(&ctx);
+        assert_eq!(calls_a.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(app.live_filter_in_flight.is_none());
+        std::thread::sleep(Duration::from_millis(60));
+        wait_live_filter_idle(&mut app, &ctx);
+        assert_eq!(calls_a.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(calls_b.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let mut reference = crate::document::Layer::new(16, 16, "ref");
+        reference.pixels = before;
+        crate::document::filters::adjust_brightness_contrast(&mut reference, 40.0, 0.0, None);
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+        assert_eq!(app.live_filter_preview_spec, Some(spec_b));
     }
 
     #[test]
@@ -5975,6 +6675,7 @@ mod visual_tests {
                 lightness: -5.0,
             },
         );
+        wait_live_filter_idle(&mut app, &ctx);
         let mut reference = crate::document::Layer::new(64, 64, "ref");
         reference.pixels = before.clone();
         crate::document::filters::adjust_hsl(
@@ -6000,6 +6701,7 @@ mod visual_tests {
 
         app.handle_top_bar_action(&ctx, TopBarAction::FilterGaussianBlur);
         app.handle_dialog_outcome(&ctx, DialogOutcome::PreviewGaussianBlur { radius: 2.0 });
+        wait_live_filter_idle(&mut app, &ctx);
         let mut reference = crate::document::Layer::new(64, 64, "ref");
         reference.pixels = before.clone();
         crate::document::filters::gaussian_blur(
@@ -7150,10 +7852,306 @@ mod visual_tests {
                 filter: ScaleFilter::Lanczos3,
             },
         );
+        wait_transform_idle(&mut app, &ctx);
         assert_eq!((app.state.doc.width, app.state.doc.height), (8, 8));
         assert!(app.state.history.can_undo());
         assert!(app.state.active_tab_needs_fit);
         assert_eq!(app.canvas.uploaded_revision, u64::MAX);
+    }
+
+    #[test]
+    fn scale_image_async_matches_sync_and_busy_state() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let i = state.doc.layers[0].idx(x, y);
+                state.doc.layers[0].pixels[i..i + 4].copy_from_slice(&[
+                    (x * 7) as u8,
+                    (y * 5) as u8,
+                    ((x ^ y) * 3) as u8,
+                    255,
+                ]);
+            }
+        }
+        state.selection = Some(Selection::Rect(2, 2, 8, 8));
+        let before = state.doc.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        app.state.active_tab_needs_fit = false;
+        app.canvas.uploaded_revision = 9;
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        app.io.set_transform_gate(Some(Arc::clone(&gate)));
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::ScaleImage {
+                width: 16,
+                height: 16,
+                filter: ScaleFilter::Lanczos3,
+            },
+        );
+        assert!(app.pending_transform.is_some());
+        assert_eq!((app.state.doc.width, app.state.doc.height), (32, 32));
+        assert!(!app.state.history.can_undo());
+        let px_before = app.state.doc.layers[0].pixel_premul(1, 1);
+        app.handle_top_bar_action(&ctx, TopBarAction::FilterInvert);
+        assert_eq!(app.state.doc.layers[0].pixel_premul(1, 1), px_before);
+        app.handle_layers_action(LayersAction::ClearLayer(0));
+        assert_eq!(app.state.doc.layers[0].pixel_premul(1, 1), px_before);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            max_texture_side: Some(16384),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw.clone(), |ui| app.show(ui));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(raw, |ui| app.show(ui));
+        out.textures_delta.clear();
+        assert!(app.pending_transform.is_some());
+        let texts = output_texts(&out);
+        assert!(
+            texts.iter().any(|t| t == "Scaling image…"),
+            "busy overlay should be visible: {texts:?}"
+        );
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        wait_transform_idle(&mut app, &ctx);
+        app.io.set_transform_gate(None);
+        assert!(app.pending_transform.is_none());
+        assert_eq!((app.state.doc.width, app.state.doc.height), (16, 16));
+        assert!(app.state.selection.is_none());
+        assert!(app.state.active_tab_needs_fit);
+        assert_eq!(app.canvas.uploaded_revision, u64::MAX);
+        assert!(app.state.history.can_undo());
+        assert!(app.state.modified);
+        let mut reference = before.clone();
+        reference.scale_image(16, 16, ScaleFilter::Lanczos3);
+        assert_eq!(app.state.doc.width, reference.width);
+        assert_eq!(app.state.doc.height, reference.height);
+        for (live, expected) in app.state.doc.layers.iter().zip(&reference.layers) {
+            assert_eq!(live.pixels, expected.pixels);
+            assert_eq!((live.width, live.height), (expected.width, expected.height));
+        }
+        assert!(app.state.undo());
+        assert_eq!((app.state.doc.width, app.state.doc.height), (32, 32));
+        assert_eq!(app.state.doc.layers[0].pixels, before.layers[0].pixels);
+    }
+
+    #[test]
+    fn resize_canvas_async_matches_sync_and_handles_noop() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(20, 16);
+        state.doc.layers[0].pixels.fill_color([10, 20, 30, 255]);
+        state.selection = Some(Selection::Rect(1, 1, 4, 4));
+        state.bg = [200, 100, 50, 255];
+        let before = state.doc.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        app.state.active_tab_needs_fit = false;
+        app.canvas.uploaded_revision = 5;
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        app.io.set_transform_gate(Some(Arc::clone(&gate)));
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::ResizeCanvas {
+                width: 30,
+                height: 24,
+                anchor: ResizeAnchor::Center,
+                fill: CanvasFillMode::White,
+            },
+        );
+        assert!(app.pending_transform.is_some());
+        assert_eq!((app.state.doc.width, app.state.doc.height), (20, 16));
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        wait_transform_idle(&mut app, &ctx);
+        assert_eq!((app.state.doc.width, app.state.doc.height), (30, 24));
+        assert!(app.state.selection.is_none());
+        assert!(app.state.active_tab_needs_fit);
+        assert_eq!(app.canvas.uploaded_revision, u64::MAX);
+        assert!(app.state.history.can_undo());
+        let mut reference = before.clone();
+        crate::ui::dialogs::resize_document_with_anchor(
+            &mut reference,
+            30,
+            24,
+            ResizeAnchor::Center,
+            CanvasFillMode::White,
+            [200, 100, 50, 255],
+        );
+        for (live, expected) in app.state.doc.layers.iter().zip(&reference.layers) {
+            assert_eq!(live.pixels, expected.pixels);
+        }
+        app.state.selection = Some(Selection::Rect(2, 2, 3, 3));
+        app.state.active_tab_needs_fit = false;
+        app.canvas.uploaded_revision = 7;
+        let undo_before = app.state.history.can_undo();
+        app.io.set_transform_gate(Some(Arc::new((
+            std::sync::Mutex::new(true),
+            std::sync::Condvar::new(),
+        ))));
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::ResizeCanvas {
+                width: 30,
+                height: 24,
+                anchor: ResizeAnchor::Center,
+                fill: CanvasFillMode::White,
+            },
+        );
+        wait_transform_idle(&mut app, &ctx);
+        app.io.set_transform_gate(None);
+        assert_eq!((app.state.doc.width, app.state.doc.height), (30, 24));
+        assert!(matches!(
+            app.state.selection,
+            Some(Selection::Rect(2, 2, 3, 3))
+        ));
+        assert!(!app.state.active_tab_needs_fit);
+        assert_eq!(app.canvas.uploaded_revision, 7);
+        assert_eq!(app.state.history.can_undo(), undo_before);
+    }
+
+    #[test]
+    fn oversize_paste_expand_async_places_float_after_resize() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        state.doc.layers[0].pixels.fill_color([10, 20, 30, 255]);
+        state.bg = [0, 0, 0, 255];
+        let before = state.doc.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        app.io.set_transform_gate(Some(Arc::clone(&gate)));
+        let premul = [255u8, 0, 0, 255].repeat(12 * 10);
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::OversizePasteApply {
+                w: 12,
+                h: 10,
+                premul_data: premul,
+                expand_canvas: true,
+            },
+        );
+        assert!(app.pending_transform.is_some());
+        assert_eq!((app.state.doc.width, app.state.doc.height), (8, 8));
+        assert!(app.state.floating.is_none());
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        wait_transform_idle(&mut app, &ctx);
+        app.io.set_transform_gate(None);
+        assert_eq!((app.state.doc.width, app.state.doc.height), (12, 10));
+        let floating = app.state.floating.as_ref().expect("pasted float");
+        assert_eq!((floating.w, floating.h), (12, 10));
+        assert_eq!(floating.data.len(), 12 * 10 * 4);
+        assert!(app.state.history.can_undo());
+        assert_eq!(app.state.tool, ToolKind::Move);
+        let mut reference = before.clone();
+        crate::ui::dialogs::resize_document_with_anchor(
+            &mut reference,
+            12,
+            10,
+            ResizeAnchor::TopLeft,
+            CanvasFillMode::Transparent,
+            [0, 0, 0, 255],
+        );
+        for (live, expected) in app.state.doc.layers.iter().zip(&reference.layers) {
+            assert_eq!(live.pixels, expected.pixels);
+        }
+    }
+
+    #[test]
+    fn transform_result_discarded_when_document_changes() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        let before = state.doc.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        app.io.set_transform_gate(Some(Arc::clone(&gate)));
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::ScaleImage {
+                width: 8,
+                height: 8,
+                filter: ScaleFilter::Nearest,
+            },
+        );
+        assert!(app.pending_transform.is_some());
+        app.state.document_visual_revision = app.state.document_visual_revision.wrapping_add(1);
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        wait_transform_idle(&mut app, &ctx);
+        app.io.set_transform_gate(None);
+        assert!(app.pending_transform.is_none());
+        assert_eq!((app.state.doc.width, app.state.doc.height), (16, 16));
+        assert!(!app.state.history.can_undo());
+        assert_eq!(app.state.doc.layers[0].pixels, before.layers[0].pixels);
+    }
+
+    #[test]
+    fn export_snapshot_defers_floating_commit_to_worker() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        state.doc.layers[0].pixels.fill_color([0, 0, 0, 255]);
+        state.floating = Some(FloatingSelection::new_pasted(
+            2,
+            2,
+            [255, 0, 0, 255].repeat(4),
+            1.0,
+            1.0,
+        ));
+        let tab_id = state.active_tab_id;
+        let (doc, floating) = io::tab_doc_snapshot_for_io(&state, tab_id).unwrap();
+        assert_eq!(doc.layers[0].pixel_premul(1, 1), [0, 0, 0, 255]);
+        assert!(floating.is_some());
+        let mut committed = doc.clone();
+        io::commit_floating_snapshot(&mut committed, floating.as_ref());
+        assert_eq!(committed.layers[0].pixel_premul(1, 1), [255, 0, 0, 255]);
+        let mut app = WoolyApp::new_for_test(state);
+        let root =
+            std::env::temp_dir().join(format!("wooly_paint_export_float_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("out.png");
+        app.spawn_export_for_tab(&ctx, tab_id, path.clone(), 90);
+        assert_eq!(app.state.doc.layers[0].pixel_premul(1, 1), [0, 0, 0, 255]);
+        assert!(app.state.floating.is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut exported = false;
+        while Instant::now() < deadline {
+            for event in app.io.poll_events() {
+                if let IoEvent::DocumentExported { path: p, result } = event {
+                    assert!(result.is_ok(), "{result:?}");
+                    assert_eq!(p, path);
+                    exported = true;
+                }
+            }
+            if exported {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(exported, "export did not complete");
+        let loaded = Document::load_raster_image_with_notice(&path).unwrap().0;
+        assert_eq!(loaded.layers[0].pixel_premul(1, 1), [255, 0, 0, 255]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -7234,6 +8232,7 @@ mod visual_tests {
             let mut preview_allocs = Vec::new();
             let mut frame_ms = Vec::new();
             let mut frame_allocs = Vec::new();
+            let mut applied_ms = Vec::new();
             for tick in 1..=6 {
                 let brightness = tick as f32 * 8.0;
                 let rev_before = app.state.document_visual_revision;
@@ -7247,18 +8246,29 @@ mod visual_tests {
                         },
                     );
                 });
-                preview_ms.push(preview_start.elapsed().as_secs_f64() * 1000.0);
+                let ui_ms = preview_start.elapsed().as_secs_f64() * 1000.0;
+                preview_ms.push(ui_ms);
                 preview_allocs.push((alloc_count, alloc_bytes));
-                let change = app.state.change_since(rev_before);
                 let ((), frame_alloc_count, frame_alloc_bytes) = measure_allocs(|| {
                     let start = std::time::Instant::now();
                     run_bench_frame(&ctx, &mut app);
                     frame_ms.push(start.elapsed().as_secs_f64() * 1000.0);
                 });
                 frame_allocs.push((frame_alloc_count, frame_alloc_bytes));
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    app.poll_live_filter_preview(&ctx);
+                    if app.pending_live_filter.is_none() && app.live_filter_in_flight.is_none() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "live filter preview timed out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let total_ms = preview_start.elapsed().as_secs_f64() * 1000.0;
+                applied_ms.push(total_ms);
+                let change = app.state.change_since(rev_before);
                 println!(
-                    "BENCH[{label}] tick {tick}: preview={:.2}ms preview_allocs={} preview_mb={:.1} frame={:.2}ms frame_allocs={} frame_mb={:.1} change={change:?} dirty={:?}",
-                    preview_ms.last().unwrap(),
+                    "BENCH[{label}] tick {tick}: ui_call={ui_ms:.2}ms ui_allocs={} ui_mb={:.1} frame={:.2}ms frame_allocs={} frame_mb={:.1} applied={total_ms:.2}ms change={change:?} dirty={:?}",
                     alloc_count,
                     alloc_bytes as f64 / (1024.0 * 1024.0),
                     frame_ms.last().unwrap(),
@@ -7281,12 +8291,14 @@ mod visual_tests {
             run_bench_frame(&ctx, &mut app);
             preview_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
             frame_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            applied_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let median_preview = preview_ms[preview_ms.len() / 2];
             let median_frame = frame_ms[frame_ms.len() / 2];
+            let median_applied = applied_ms[applied_ms.len() / 2];
             let median_preview_alloc = preview_allocs[preview_allocs.len() / 2];
             let median_frame_alloc = frame_allocs[frame_allocs.len() / 2];
             println!(
-                "BENCH[{label}] live_filter_preview_4096 median_preview_ms={median_preview:.2} median_preview_allocs={} median_preview_mb={:.1} median_frame_ms={median_frame:.2} median_frame_allocs={} apply_ms={apply_ms:.2} apply_allocs={apply_allocs} apply_mb={:.1}",
+                "BENCH[{label}] live_filter_preview_4096 median_ui_call_ms={median_preview:.2} median_ui_allocs={} median_ui_mb={:.1} median_frame_ms={median_frame:.2} median_frame_allocs={} median_applied_ms={median_applied:.2} apply_ms={apply_ms:.2} apply_allocs={apply_allocs} apply_mb={:.1}",
                 median_preview_alloc.0,
                 median_preview_alloc.1 as f64 / (1024.0 * 1024.0),
                 median_frame_alloc.0,
@@ -7296,6 +8308,138 @@ mod visual_tests {
                 if let Some(line) = status.lines().find(|l| l.starts_with("VmHWM:")) {
                     println!("BENCH[{label}] {line}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with --ignored --nocapture bench_"]
+    fn bench_transform_ui_4096() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut state = AppState::new();
+        state.doc = Document::new(4096, 4096);
+        let len = state.doc.layers[0].pixels.len();
+        let mut raw = vec![0u8; len];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        state.doc.layers[0].pixels.copy_from_slice(&raw);
+        drop(raw);
+        let mut app = WoolyApp::new_for_test(state);
+        run_bench_frame(&ctx, &mut app);
+        let start = Instant::now();
+        let ((), alloc_count, alloc_bytes) = measure_allocs(|| {
+            app.handle_dialog_outcome(
+                &ctx,
+                DialogOutcome::ScaleImage {
+                    width: 2048,
+                    height: 2048,
+                    filter: ScaleFilter::Lanczos3,
+                },
+            );
+        });
+        let ui_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let busy = app.pending_transform.is_some();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            app.poll_io(&ctx);
+            if app.pending_transform.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "scale transform timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH transform_ui_4096 scale_lanczos3 ui_call_ms={ui_ms:.2} ui_allocs={alloc_count} ui_mb={:.1} busy={busy} total_ms={total_ms:.2} dims={}x{}",
+            alloc_bytes as f64 / (1024.0 * 1024.0),
+            app.state.doc.width,
+            app.state.doc.height,
+        );
+
+        let mut state = AppState::new();
+        state.doc = Document::new(4096, 4096);
+        let len = state.doc.layers[0].pixels.len();
+        let mut raw = vec![0u8; len];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+        }
+        state.doc.layers[0].pixels.copy_from_slice(&raw);
+        drop(raw);
+        let mut app = WoolyApp::new_for_test(state);
+        let start = Instant::now();
+        let ((), alloc_count, alloc_bytes) = measure_allocs(|| {
+            app.handle_dialog_outcome(
+                &ctx,
+                DialogOutcome::ResizeCanvas {
+                    width: 4200,
+                    height: 4200,
+                    anchor: ResizeAnchor::Center,
+                    fill: CanvasFillMode::Transparent,
+                },
+            );
+        });
+        let ui_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let busy = app.pending_transform.is_some();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            app.poll_io(&ctx);
+            if app.pending_transform.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "resize transform timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH transform_ui_4096 resize_canvas_center ui_call_ms={ui_ms:.2} ui_allocs={alloc_count} ui_mb={:.1} busy={busy} total_ms={total_ms:.2} dims={}x{}",
+            alloc_bytes as f64 / (1024.0 * 1024.0),
+            app.state.doc.width,
+            app.state.doc.height,
+        );
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(line) = status.lines().find(|l| l.starts_with("VmHWM:")) {
+                println!("BENCH transform_ui_4096 {line}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with --ignored --nocapture bench_"]
+    fn bench_export_floating_ui_4096() {
+        let mut state = AppState::new();
+        state.doc = Document::new(4096, 4096);
+        state.doc.layers[0].pixels.fill_color([0, 0, 0, 255]);
+        let fw = 2048i32;
+        let fh = 2048i32;
+        state.floating = Some(FloatingSelection::new_pasted(
+            fw,
+            fh,
+            [255, 0, 0, 255].repeat((fw * fh) as usize),
+            0.0,
+            0.0,
+        ));
+        let tab_id = state.active_tab_id;
+        let start = Instant::now();
+        let old = clone_tab_doc_with_floating_committed(&state, tab_id).unwrap();
+        let old_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old.layers[0].pixel_premul(10, 10), [255, 0, 0, 255]);
+        let start = Instant::now();
+        let (mut doc, floating) = io::tab_doc_snapshot_for_io(&state, tab_id).unwrap();
+        let snapshot_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(doc.layers[0].pixel_premul(10, 10), [0, 0, 0, 255]);
+        assert!(floating.is_some());
+        let start = Instant::now();
+        io::commit_floating_snapshot(&mut doc, floating.as_ref());
+        let worker_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(doc.layers[0].pixel_premul(10, 10), [255, 0, 0, 255]);
+        println!(
+            "BENCH export_floating_ui_4096 old_ui_commit_ms={old_ms:.2} new_ui_snapshot_ms={snapshot_ms:.2} worker_commit_ms={worker_ms:.2}"
+        );
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(line) = status.lines().find(|l| l.starts_with("VmHWM:")) {
+                println!("BENCH export_floating_ui_4096 {line}");
             }
         }
     }

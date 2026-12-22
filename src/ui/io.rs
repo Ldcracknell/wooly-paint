@@ -3,10 +3,11 @@
 use crate::document::composite::premultiply_in_place;
 #[cfg(not(test))]
 use crate::document::{premul_to_straight_rgba, MAX_CANVAS_DIMENSION};
-use crate::document::Document;
+use crate::document::{Document, ScaleFilter};
 use crate::selection::{region_mask_outline_segments, Selection, SelectionOp};
 use crate::state::{AppState, ClipboardImage, FloatingSelection};
 use crate::tools::flood_select_with_options;
+use crate::ui::dialogs::{CanvasFillMode, ResizeAnchor};
 use crate::updater::{self, UpdateApplyResult, UpdateCheckResult, UpdateInfo};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -88,6 +89,27 @@ pub enum IoEvent {
         silent: bool,
     },
     UpdateApplyDone(Result<UpdateApplyResult, String>),
+    TransformDone {
+        id: u64,
+        doc: Document,
+    },
+}
+
+/// Heavy document transform executed on a worker thread.
+#[derive(Clone, Copy, Debug)]
+pub enum TransformOp {
+    ScaleImage {
+        width: u32,
+        height: u32,
+        filter: ScaleFilter,
+    },
+    ResizeCanvas {
+        width: u32,
+        height: u32,
+        anchor: ResizeAnchor,
+        fill: CanvasFillMode,
+        bg: [u8; 4],
+    },
 }
 
 struct PendingRecoveryWrite {
@@ -96,6 +118,7 @@ struct PendingRecoveryWrite {
     tab_id: u64,
     revision: u64,
     doc: Document,
+    floating: Option<FloatingSelection>,
     title: String,
     token: crate::recovery::RecoveryToken,
 }
@@ -117,6 +140,7 @@ struct PendingMagicSelect {
 struct PendingExport {
     ctx: egui::Context,
     doc: Document,
+    floating: Option<FloatingSelection>,
     path: PathBuf,
     jpeg_quality: u8,
 }
@@ -212,6 +236,8 @@ pub struct IoManager {
     import_palette_dialog_active: Arc<AtomicBool>,
     export_palette_dialog_active: Arc<AtomicBool>,
     export_dialog_active: Arc<AtomicBool>,
+    #[cfg(test)]
+    transform_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
 }
 
 impl IoManager {
@@ -242,7 +268,14 @@ impl IoManager {
             import_palette_dialog_active: Arc::new(AtomicBool::new(false)),
             export_palette_dialog_active: Arc::new(AtomicBool::new(false)),
             export_dialog_active: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            transform_gate: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_transform_gate(&mut self, gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>) {
+        self.transform_gate = gate;
     }
 
     /// Drain completed background events and clear matching in-flight guards.
@@ -344,11 +377,13 @@ impl IoManager {
             let tx = self.tx.clone();
             let PendingExport {
                 ctx,
-                doc,
+                mut doc,
+                floating,
                 path,
                 jpeg_quality,
             } = req;
             std::thread::spawn(move || {
+                commit_floating_snapshot(&mut doc, floating.as_ref());
                 let result = doc
                     .save_raster_image_with_quality(&path, jpeg_quality)
                     .map_err(|e| e.to_string());
@@ -404,7 +439,8 @@ impl IoManager {
             dir,
             tab_id,
             revision,
-            doc,
+            mut doc,
+            floating,
             title,
             token,
         } = req;
@@ -413,6 +449,7 @@ impl IoManager {
                 set: done,
                 tab_id,
             };
+            commit_floating_snapshot(&mut doc, floating.as_ref());
             let ok = crate::recovery::write_recovery_entry_with_token(
                 &dir, tab_id, &doc, title, token,
             )
@@ -752,18 +789,21 @@ impl IoManager {
         &self,
         ctx: egui::Context,
         doc: Document,
+        floating: Option<FloatingSelection>,
         path: PathBuf,
         jpeg_quality: u8,
     ) {
         self.export_queue.borrow_mut().push_back(PendingExport {
             ctx,
             doc,
+            floating,
             path,
             jpeg_quality,
         });
         self.pump_exports();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_recovery_write(
         &mut self,
         ctx: egui::Context,
@@ -771,6 +811,7 @@ impl IoManager {
         tab_id: u64,
         revision: u64,
         doc: Document,
+        floating: Option<FloatingSelection>,
         title: String,
     ) {
         if self.recovery_write_in_flight(tab_id, revision) {
@@ -783,6 +824,7 @@ impl IoManager {
             tab_id,
             revision,
             doc,
+            floating,
             title,
             token,
         };
@@ -803,6 +845,48 @@ impl IoManager {
                 .recovery_pending
                 .get(&tab_id)
                 .is_some_and(|pending| pending.revision == revision)
+    }
+
+    /// Run a heavy document transform on a worker thread and deliver the
+    /// transformed document through [`IoEvent::TransformDone`].
+    pub fn spawn_document_transform(
+        &self,
+        ctx: egui::Context,
+        id: u64,
+        doc: Document,
+        op: TransformOp,
+    ) {
+        let tx = self.tx.clone();
+        #[cfg(test)]
+        let gate = self.transform_gate.clone();
+        std::thread::spawn(move || {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let (lock, cv) = &*gate;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cv.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            let mut doc = doc;
+            match op {
+                TransformOp::ScaleImage {
+                    width,
+                    height,
+                    filter,
+                } => doc.scale_image(width, height, filter),
+                TransformOp::ResizeCanvas {
+                    width,
+                    height,
+                    anchor,
+                    fill,
+                    bg,
+                } => crate::ui::dialogs::resize_document_with_anchor(
+                    &mut doc, width, height, anchor, fill, bg,
+                ),
+            }
+            send_event(&tx, &ctx, IoEvent::TransformDone { id, doc });
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -900,12 +984,28 @@ pub fn initial_dialog_dir(state: &AppState) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Snapshot a tab's document and floating selection for off-thread I/O.
+/// The floating selection is committed on the worker thread.
+pub fn tab_doc_snapshot_for_io(
+    state: &AppState,
+    tab_id: u64,
+) -> Option<(Document, Option<FloatingSelection>)> {
+    let doc = state.tab_doc(tab_id)?.clone();
+    let floating = tab_floating(state, tab_id).cloned();
+    Some((doc, floating))
+}
+
+/// Commit a floating-selection snapshot onto a document snapshot (worker side).
+pub fn commit_floating_snapshot(doc: &mut Document, floating: Option<&FloatingSelection>) {
+    if let Some(floating) = floating {
+        commit_floating_onto_document(doc, floating);
+    }
+}
+
 /// Share layer pixels with the snapshot. Baking a float detaches only its target layer.
 pub fn clone_tab_doc_with_floating_committed(state: &AppState, tab_id: u64) -> Option<Document> {
-    let mut doc = state.tab_doc(tab_id)?.clone();
-    if let Some(floating) = tab_floating(state, tab_id) {
-        commit_floating_onto_document(&mut doc, floating);
-    }
+    let (mut doc, floating) = tab_doc_snapshot_for_io(state, tab_id)?;
+    commit_floating_snapshot(&mut doc, floating.as_ref());
     Some(doc)
 }
 
@@ -1807,8 +1907,8 @@ mod tests {
         let ctx = egui::Context::default();
         let low = root.join("low.jpg");
         let high = root.join("high.jpg");
-        io.spawn_export_document(ctx.clone(), doc.clone(), low.clone(), 20);
-        io.spawn_export_document(ctx, doc, high.clone(), 95);
+        io.spawn_export_document(ctx.clone(), doc.clone(), None, low.clone(), 20);
+        io.spawn_export_document(ctx, doc, None, high.clone(), 95);
         assert_eq!(io.active_exports.get(), 1);
         assert_eq!(io.export_queue.borrow().len(), 1);
         assert!(io.has_in_flight_saves());
@@ -1842,13 +1942,119 @@ mod tests {
     }
 
     #[test]
+    fn spawn_export_document_commits_floating_on_worker() {
+        let root = temp_dir("export_floating");
+        let mut doc = Document::new(8, 8);
+        doc.layers[0].pixels.fill_color([0, 0, 0, 255]);
+        let floating =
+            FloatingSelection::new_pasted(2, 2, [255, 0, 0, 255].repeat(4), 1.0, 1.0);
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let path = root.join("float.png");
+        io.spawn_export_document(ctx, doc.clone(), Some(floating), path.clone(), 90);
+        match wait_for_event(&mut io, |event| {
+            matches!(event, IoEvent::DocumentExported { .. })
+        }) {
+            IoEvent::DocumentExported { path: p, result } => {
+                assert_eq!(p, path);
+                assert!(result.is_ok(), "{result:?}");
+            }
+            _ => unreachable!(),
+        }
+        let loaded = Document::load_raster_image_with_notice(&path).unwrap().0;
+        assert_eq!(loaded.layers[0].pixel_premul(1, 1), [255, 0, 0, 255]);
+        assert_eq!(doc.layers[0].pixel_premul(1, 1), [0, 0, 0, 255]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spawn_document_transform_scales_and_resizes_off_thread() {
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let mut doc = Document::new(16, 16);
+        doc.layers[0].pixels.fill_color([10, 20, 30, 255]);
+        io.spawn_document_transform(
+            ctx.clone(),
+            7,
+            doc.clone(),
+            TransformOp::ScaleImage {
+                width: 8,
+                height: 8,
+                filter: ScaleFilter::Nearest,
+            },
+        );
+        match wait_for_event(&mut io, |event| {
+            matches!(event, IoEvent::TransformDone { .. })
+        }) {
+            IoEvent::TransformDone { id, doc: out } => {
+                assert_eq!(id, 7);
+                assert_eq!((out.width, out.height), (8, 8));
+                assert_eq!(out.layers[0].pixel_premul(1, 1), [10, 20, 30, 255]);
+            }
+            _ => unreachable!(),
+        }
+        io.spawn_document_transform(
+            ctx,
+            8,
+            doc,
+            TransformOp::ResizeCanvas {
+                width: 20,
+                height: 12,
+                anchor: ResizeAnchor::TopLeft,
+                fill: CanvasFillMode::Transparent,
+                bg: [0, 0, 0, 255],
+            },
+        );
+        match wait_for_event(&mut io, |event| {
+            matches!(event, IoEvent::TransformDone { .. })
+        }) {
+            IoEvent::TransformDone { id, doc: out } => {
+                assert_eq!(id, 8);
+                assert_eq!((out.width, out.height), (20, 12));
+                assert_eq!(out.layers[0].pixel_premul(0, 0), [10, 20, 30, 255]);
+                assert_eq!(out.layers[0].pixel_premul(19, 11), [0, 0, 0, 0]);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn spawn_recovery_write_commits_floating_on_worker() {
+        let root = temp_dir("recovery_floating");
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let mut doc = Document::new(8, 8);
+        doc.layers[0].pixels.fill_color([0, 0, 0, 255]);
+        let floating =
+            FloatingSelection::new_pasted(2, 2, [255, 0, 0, 255].repeat(4), 1.0, 1.0);
+        io.spawn_recovery_write(
+            ctx,
+            root.clone(),
+            21,
+            5,
+            doc,
+            Some(floating),
+            "Float tab".into(),
+        );
+        let _ = wait_for_event(&mut io, |event| {
+            matches!(event, IoEvent::RecoverySaved { .. })
+        });
+        let loaded = crate::recovery::load_recovery_entries(&root);
+        assert_eq!(loaded.len(), 1);
+        let doc =
+            crate::recovery::load_recovery_document(&root, &loaded[0].0).expect("recovery doc");
+        assert_eq!(doc.layers[0].pixel_premul(1, 1), [255, 0, 0, 255]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn spawn_recovery_write_emits_recovery_saved() {
         let root = temp_dir("recovery_write");
         let mut io = IoManager::new();
         let ctx = egui::Context::default();
         let mut doc = Document::new(8, 8);
         doc.path = Some(root.join("original.png"));
-        io.spawn_recovery_write(ctx, root.clone(), 11, 42, doc, "Recovered tab".into());
+        io.spawn_recovery_write(ctx, root.clone(), 11, 42, doc, None, "Recovered tab".into());
 
         match wait_for_event(&mut io, |event| {
             matches!(event, IoEvent::RecoverySaved { .. })
@@ -1878,8 +2084,8 @@ mod tests {
         let mut io = IoManager::new();
         let ctx = egui::Context::default();
         let doc = Document::new(8, 8);
-        io.spawn_recovery_write(ctx.clone(), root.clone(), 3, 1, doc.clone(), "First".into());
-        io.spawn_recovery_write(ctx, root.clone(), 3, 2, doc, "Second".into());
+        io.spawn_recovery_write(ctx.clone(), root.clone(), 3, 1, doc.clone(), None, "First".into());
+        io.spawn_recovery_write(ctx, root.clone(), 3, 2, doc, None, "Second".into());
         let events = wait_for_events(&mut io, 2, |event| {
             matches!(event, IoEvent::RecoverySaved { .. })
         });
@@ -2696,7 +2902,7 @@ mod tests {
         let mut io = IoManager::new();
         let ctx = egui::Context::default();
         let doc = Document::new(8, 8);
-        io.spawn_recovery_write(ctx, not_a_dir, 31, 2, doc, "Fail".into());
+        io.spawn_recovery_write(ctx, not_a_dir, 31, 2, doc, None, "Fail".into());
         let start = Instant::now();
         loop {
             let events = io.poll_events();
@@ -2720,8 +2926,8 @@ mod tests {
         let mut io = IoManager::new();
         let ctx = egui::Context::default();
         let doc = Document::new(8, 8);
-        io.spawn_recovery_write(ctx.clone(), root.clone(), 4, 7, doc.clone(), "One".into());
-        io.spawn_recovery_write(ctx, root.clone(), 4, 7, doc, "One".into());
+        io.spawn_recovery_write(ctx.clone(), root.clone(), 4, 7, doc.clone(), None, "One".into());
+        io.spawn_recovery_write(ctx, root.clone(), 4, 7, doc, None, "One".into());
         assert!(io.recovery_pending.is_empty());
         assert!(io.recovery_queue.is_empty());
         let events = wait_for_events(&mut io, 1, |event| {
@@ -2747,8 +2953,8 @@ mod tests {
         let mut io = IoManager::new();
         let ctx = egui::Context::default();
         let doc = Document::new(8, 8);
-        io.spawn_recovery_write(ctx.clone(), root.clone(), 1, 1, doc.clone(), "Active".into());
-        io.spawn_recovery_write(ctx.clone(), root.clone(), 2, 1, doc, "Closed".into());
+        io.spawn_recovery_write(ctx.clone(), root.clone(), 1, 1, doc.clone(), None, "Active".into());
+        io.spawn_recovery_write(ctx.clone(), root.clone(), 2, 1, doc, None, "Closed".into());
         assert!(io.recovery_pending.contains_key(&2));
         crate::recovery::remove_recovery_entry(&root, 2);
         let mut events = io.poll_events();
@@ -2776,9 +2982,9 @@ mod tests {
         let mut io = IoManager::new();
         let ctx = egui::Context::default();
         let doc = Document::new(8, 8);
-        io.spawn_recovery_write(ctx.clone(), root.clone(), 1, 1, doc.clone(), "Active".into());
-        io.spawn_recovery_write(ctx.clone(), root.clone(), 2, 1, doc.clone(), "Pending".into());
-        io.spawn_recovery_write(ctx, root.clone(), 2, 1, doc, "Pending".into());
+        io.spawn_recovery_write(ctx.clone(), root.clone(), 1, 1, doc.clone(), None, "Active".into());
+        io.spawn_recovery_write(ctx.clone(), root.clone(), 2, 1, doc.clone(), None, "Pending".into());
+        io.spawn_recovery_write(ctx, root.clone(), 2, 1, doc, None, "Pending".into());
         assert_eq!(io.recovery_queue.len(), 1);
         assert_eq!(io.recovery_pending.get(&2).map(|req| req.revision), Some(1));
         let events = wait_for_events(&mut io, 2, |event| {
