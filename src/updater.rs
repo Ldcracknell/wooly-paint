@@ -1086,10 +1086,7 @@ mod tests {
     fn t09_extract_windows_exe_nested_file() {
         let temp_dir = create_private_temp_dir().unwrap();
         let exe_content = b"WOOLY_PAINT_EXE_DATA";
-        let buffer = make_zip(&[
-            ("bundle/", b""),
-            ("bundle/wooly-paint.exe", exe_content),
-        ]);
+        let buffer = make_zip(&[("bundle/", b""), ("bundle/wooly-paint.exe", exe_content)]);
         let dest = temp_dir.path().join("wooly-paint.exe");
         extract_windows_exe(&buffer, &dest).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), exe_content);

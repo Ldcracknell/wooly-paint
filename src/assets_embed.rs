@@ -152,9 +152,8 @@ impl IconAtlas {
 
     fn texture_ref(&mut self, ctx: &Context, icon: UiIcon) -> &TextureHandle {
         self.textures.entry(icon).or_insert_with(|| {
-            let image = decode_png_rgba(icon.png_bytes()).unwrap_or_else(|| {
-                ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0])
-            });
+            let image = decode_png_rgba(icon.png_bytes())
+                .unwrap_or_else(|| ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]));
             ctx.load_texture(icon.texture_name(), image, TextureOptions::LINEAR)
         })
     }
@@ -169,14 +168,9 @@ impl IconAtlas {
         if let Some(handle) = &self.cursor_textures[idx] {
             return (handle.clone(), assets.hotspot);
         }
-        let image = decode_png_rgba(assets.cursor).unwrap_or_else(|| {
-            ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0])
-        });
-        let handle = ctx.load_texture(
-            format!("tool-cursor-{idx}"),
-            image,
-            TextureOptions::NEAREST,
-        );
+        let image = decode_png_rgba(assets.cursor)
+            .unwrap_or_else(|| ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]));
+        let handle = ctx.load_texture(format!("tool-cursor-{idx}"), image, TextureOptions::NEAREST);
         self.cursor_textures[idx] = Some(handle.clone());
         (handle, assets.hotspot)
     }
@@ -381,8 +375,8 @@ mod tests {
         }
         for tool in ToolKind::ALL {
             let assets = tool_assets(tool);
-            let image = decode_png_rgba(assets.cursor)
-                .unwrap_or_else(|| panic!("{tool:?} cursor decodes"));
+            let image =
+                decode_png_rgba(assets.cursor).unwrap_or_else(|| panic!("{tool:?} cursor decodes"));
             assert_eq!(image.resolution(), [24, 24], "{tool:?} cursor size");
             let (hx, hy) = assets.hotspot;
             assert!(
