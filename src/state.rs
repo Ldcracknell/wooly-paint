@@ -13,6 +13,10 @@ use crate::tools::{
 use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Premultiplied RGBA clipboard image shared between app state and paste workers.
+pub type ClipboardImage = Arc<(i32, i32, Vec<u8>)>;
 
 static NEXT_FLOATING_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
@@ -338,7 +342,7 @@ pub struct AppState {
     /// When true, draw 1×1 pixel cell lines over the canvas (document space).
     pub show_pixel_grid: bool,
     pub selection: Option<Selection>,
-    pub clipboard: Option<(i32, i32, Vec<u8>)>,
+    pub clipboard: Option<ClipboardImage>,
     pub floating: Option<FloatingSelection>,
     pub undo_snapshot: Option<PendingUndoSnapshot>,
     pub last_doc_pos: Option<(f64, f64)>,
