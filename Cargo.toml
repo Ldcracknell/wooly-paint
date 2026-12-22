@@ -14,7 +14,7 @@ winresource = { version = "0.1", default-features = false }
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wayland", "web_screen_reader", "wgpu", "x11"] }
 egui = "0.38.1"
-rfd = "0.18.0"
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 arboard = "3.7.0"
 # Raster import: decode to RGBA via `image` (flat files). ORA stays a separate path (layers + zip).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
