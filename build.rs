@@ -182,12 +182,8 @@ fn rasterize_ui_svg(svg_path: &Path, png_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn windows_target() -> bool {
-    env::var_os("CARGO_CFG_TARGET_OS")
-        .is_some_and(|v| v == "windows")
-}
-
 /// Embed `src/assets/icon.ico` so the `.exe` has a shell icon when pinned or when the app is not running.
+#[cfg(windows)]
 fn embed_windows_exe_icon() {
     println!("cargo:rerun-if-changed=src/assets/icon.ico");
     let mut res = winresource::WindowsResource::new();
@@ -201,9 +197,8 @@ fn embed_windows_exe_icon() {
 }
 
 fn main() {
-    if windows_target() {
-        embed_windows_exe_icon();
-    }
+    #[cfg(windows)]
+    embed_windows_exe_icon();
 
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let svg_dir = Path::new("assets/cursors/svg");

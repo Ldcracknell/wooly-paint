@@ -7,6 +7,8 @@ repository = "https://github.com/Ldcracknell/wooly-paint"
 
 [build-dependencies]
 resvg = { version = "0.44", default-features = false }
+
+[target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }
 
 [dependencies]
