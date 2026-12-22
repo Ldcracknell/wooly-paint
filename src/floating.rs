@@ -395,7 +395,13 @@ fn sample_premul(data: &[u8], w: i32, h: i32, x: i32, y: i32) -> [u8; 4] {
     if x < 0 || y < 0 || x >= w || y >= h {
         return [0, 0, 0, 0];
     }
-    let i = ((y * w + x) * 4) as usize;
+    let Some(i) = (y as usize)
+        .checked_mul(w as usize)
+        .and_then(|v| v.checked_add(x as usize))
+        .and_then(|v| v.checked_mul(4))
+    else {
+        return [0, 0, 0, 0];
+    };
     if i + 3 >= data.len() {
         return [0, 0, 0, 0];
     }
@@ -412,9 +418,9 @@ fn sample_bilinear_premul(data: &[u8], w: i32, h: i32, lx: f64, ly: f64) -> [u8;
     let tx = lx - x0 as f64;
     let ty = ly - y0 as f64;
     let p00 = sample_premul(data, w, h, x0, y0);
-    let p10 = sample_premul(data, w, h, x0 + 1, y0);
-    let p01 = sample_premul(data, w, h, x0, y0 + 1);
-    let p11 = sample_premul(data, w, h, x0 + 1, y0 + 1);
+    let p10 = sample_premul(data, w, h, x0.saturating_add(1), y0);
+    let p01 = sample_premul(data, w, h, x0, y0.saturating_add(1));
+    let p11 = sample_premul(data, w, h, x0.saturating_add(1), y0.saturating_add(1));
     let mut out = [0u8; 4];
     for c in 0..4 {
         let a = lerp_u8(p00[c], p10[c], tx);
@@ -473,21 +479,60 @@ fn rasterize_into(
     if f.data.len() < expected {
         return None;
     }
-    let mut out = vec![0u8; (rw * rh * 4) as usize];
+    let rw_usize = rw as usize;
+    let rh_usize = rh as usize;
+    let out_len = rw_usize.checked_mul(rh_usize)?.checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
+    let step_x = (inv.xx, inv.yx);
+    let step_y = (inv.xy, inv.yy);
+    let min_step = step_x.0.hypot(step_x.1).min(step_y.0.hypot(step_y.1));
+    let samples: usize = if nearest {
+        1
+    } else if min_step > 4.0 {
+        4
+    } else if min_step > 2.0 {
+        2
+    } else {
+        1
+    };
+    let sample_count = (samples * samples) as u32;
     for row in 0..rh {
         for col in 0..rw {
-            let dx = min_ix as f64 + col as f64 + 0.5;
-            let dy = min_iy as f64 + row as f64 + 0.5;
-            let (lx, ly) = inv.transform_point(dx, dy);
-            let px = if nearest {
-                let sx = lx.floor() as i32;
-                let sy = ly.floor() as i32;
-                sample_premul(&f.data, fw, fh, sx, sy)
+            let px = if samples == 1 {
+                let dx = min_ix as f64 + col as f64 + 0.5;
+                let dy = min_iy as f64 + row as f64 + 0.5;
+                let (lx, ly) = inv.transform_point(dx, dy);
+                if nearest {
+                    let sx = lx.floor() as i32;
+                    let sy = ly.floor() as i32;
+                    sample_premul(&f.data, fw, fh, sx, sy)
+                } else {
+                    // Sample at pixel centers in source space.
+                    sample_bilinear_premul(&f.data, fw, fh, lx - 0.5, ly - 0.5)
+                }
             } else {
-                // Sample at pixel centers in source space.
-                sample_bilinear_premul(&f.data, fw, fh, lx - 0.5, ly - 0.5)
+                let mut sum = [0u32; 4];
+                let inv_n = 1.0 / samples as f64;
+                for sy_i in 0..samples {
+                    let dy = min_iy as f64 + row as f64 + (sy_i as f64 + 0.5) * inv_n;
+                    for sx_i in 0..samples {
+                        let dx = min_ix as f64 + col as f64 + (sx_i as f64 + 0.5) * inv_n;
+                        let (lx, ly) = inv.transform_point(dx, dy);
+                        let p = sample_bilinear_premul(&f.data, fw, fh, lx - 0.5, ly - 0.5);
+                        for c in 0..4 {
+                            sum[c] += p[c] as u32;
+                        }
+                    }
+                }
+                let half = sample_count / 2;
+                [
+                    ((sum[0] + half) / sample_count) as u8,
+                    ((sum[1] + half) / sample_count) as u8,
+                    ((sum[2] + half) / sample_count) as u8,
+                    ((sum[3] + half) / sample_count) as u8,
+                ]
             };
-            let di = ((row * rw + col) * 4) as usize;
+            let di = (row as usize * rw_usize + col as usize) * 4;
             out[di..di + 4].copy_from_slice(&px);
         }
     }
@@ -724,5 +769,162 @@ mod tests {
         assert_eq!(floating_transform_center(&f), (2.0, 1.0));
         assert_eq!(corner_local(2, 4.0, 2.0), (4.0, 2.0));
         assert_eq!(edge_anchor_local_for_resize(0, 4.0, 2.0), (2.0, 2.0));
+    }
+
+    #[test]
+    fn resize_corner_and_edge_keep_anchor_and_track_pointer() {
+        for angle in [0.0, 30.0, -45.0, 90.0] {
+            for flip_h in [false, true] {
+                for flip_v in [false, true] {
+                    let mut f = solid(10, 6, [10, 20, 30, 255]);
+                    f.x = 4.0;
+                    f.y = 5.0;
+                    f.angle_deg = angle;
+                    f.flip_h = flip_h;
+                    f.flip_v = flip_v;
+                    let fw = f.w as f64;
+                    let fh = f.h as f64;
+                    for corner in 0u8..4 {
+                        let mut g = f.clone();
+                        let opp = (corner + 2) % 4;
+                        let m = floating_image_to_doc_matrix(&g);
+                        let (ax, ay) = corner_local(opp, fw, fh);
+                        let anchor = m.transform_point(ax, ay);
+                        let (dx, dy) = corner_local(corner, fw, fh);
+                        let dragged = m.transform_point(dx, dy);
+                        let p = (dragged.0 + 3.0, dragged.1 - 2.0);
+                        apply_floating_resize_corner(&mut g, corner, anchor, p);
+                        let m2 = floating_image_to_doc_matrix(&g);
+                        let anchor2 = m2.transform_point(ax, ay);
+                        assert!(
+                            (anchor2.0 - anchor.0).abs() < 1e-6
+                                && (anchor2.1 - anchor.1).abs() < 1e-6,
+                            "corner anchor drifted: {angle} {flip_h} {flip_v} {corner}"
+                        );
+                        let dragged2 = m2.transform_point(dx, dy);
+                        assert!(
+                            (dragged2.0 - p.0).abs() < 1e-6
+                                && (dragged2.1 - p.1).abs() < 1e-6,
+                            "corner drag missed pointer: {angle} {flip_h} {flip_v} {corner}"
+                        );
+                    }
+                    for edge in 0u8..4 {
+                        let mut g = f.clone();
+                        let m = floating_image_to_doc_matrix(&g);
+                        let (ax, ay) = edge_anchor_local_for_resize(edge, fw, fh);
+                        let anchor = m.transform_point(ax, ay);
+                        let (c0x, c0y) = corner_local(edge, fw, fh);
+                        let (c1x, c1y) = corner_local((edge + 1) % 4, fw, fh);
+                        let mid = ((c0x + c1x) * 0.5, (c0y + c1y) * 0.5);
+                        let dragged = m.transform_point(mid.0, mid.1);
+                        let dir = (dragged.0 - anchor.0, dragged.1 - anchor.1);
+                        let p = (anchor.0 + dir.0 * 1.5, anchor.1 + dir.1 * 1.5);
+                        apply_floating_resize_edge(&mut g, edge, anchor, p);
+                        let m2 = floating_image_to_doc_matrix(&g);
+                        let anchor2 = m2.transform_point(ax, ay);
+                        assert!(
+                            (anchor2.0 - anchor.0).abs() < 1e-6
+                                && (anchor2.1 - anchor.1).abs() < 1e-6,
+                            "edge anchor drifted: {angle} {flip_h} {flip_v} {edge}"
+                        );
+                        let dragged2 = m2.transform_point(mid.0, mid.1);
+                        assert!(
+                            (dragged2.0 - p.0).abs() < 1e-6
+                                && (dragged2.1 - p.1).abs() < 1e-6,
+                            "edge drag missed pointer: {angle} {flip_h} {flip_v} {edge}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resize_clamps_scale_and_keeps_anchor() {
+        let mut f = solid(10, 6, [1, 2, 3, 255]);
+        f.x = 2.0;
+        f.y = 3.0;
+        f.angle_deg = 25.0;
+        let fw = f.w as f64;
+        let fh = f.h as f64;
+        let m = floating_image_to_doc_matrix(&f);
+        let anchor = m.transform_point(0.0, 0.0);
+        let dragged = m.transform_point(fw, fh);
+        let p = (
+            anchor.0 + (dragged.0 - anchor.0) * 0.001,
+            anchor.1 + (dragged.1 - anchor.1) * 0.001,
+        );
+        apply_floating_resize_corner(&mut f, 2, anchor, p);
+        assert!((f.scale_x - 0.02).abs() < 1e-9);
+        assert!((f.scale_y - 0.02).abs() < 1e-9);
+        let m2 = floating_image_to_doc_matrix(&f);
+        let anchor2 = m2.transform_point(0.0, 0.0);
+        assert!((anchor2.0 - anchor.0).abs() < 1e-6 && (anchor2.1 - anchor.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bilinear_scale_and_fractional_translation_match_hand_computed_values() {
+        let mut f = FloatingSelection::new_pasted(
+            3,
+            1,
+            vec![200, 0, 0, 200, 0, 100, 0, 100, 0, 0, 200, 200],
+            -0.25,
+            0.0,
+        );
+        f.scale_x = 1.5;
+        f.scale_y = 1.5;
+        let (x, y, w, h, buf) = rasterize_floating_to_premul_clipped(&f, 8, 8).unwrap();
+        assert_eq!((x, y), (0, 0));
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(pixel_at(&buf, w, 0, 0), [100, 50, 0, 150]);
+        let p = pixel_at(&buf, w, 1, 0);
+        assert!(p[0] <= 1);
+        assert!((p[1] as i32 - 83).abs() <= 1);
+        assert!((p[2] as i32 - 33).abs() <= 1);
+        assert!((p[3] as i32 - 117).abs() <= 1);
+    }
+
+    #[test]
+    fn rotated_quad_is_clipped_to_document_bounds() {
+        let mut f = solid(6, 6, [255, 0, 0, 255]);
+        f.x = -1.0;
+        f.y = -1.0;
+        f.angle_deg = 45.0;
+        let (x, y, w, h, buf) = rasterize_floating_to_premul_clipped(&f, 4, 4).unwrap();
+        assert!(x >= 0 && y >= 0 && x + w <= 4 && y + h <= 4);
+        assert_eq!(buf.len(), (w * h * 4) as usize);
+        let center = pixel_at(&buf, w, 2 - x, 2 - y);
+        assert_eq!(center, [255, 0, 0, 255]);
+        f.x = 100.0;
+        f.y = 100.0;
+        assert!(rasterize_floating_to_premul_clipped(&f, 4, 4).is_none());
+    }
+
+    #[test]
+    fn sample_premul_handles_wide_indices_without_overflow() {
+        let data = vec![0u8; 16];
+        assert_eq!(sample_premul(&data, 40000, 16384, 16383, 13422), [0, 0, 0, 0]);
+        assert_eq!(sample_premul(&data, 40000, 16384, 0, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn downscale_prefilters_source_footprint() {
+        let mut data = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let i = (y * 4 + x) * 4;
+                data[i..i + 4].copy_from_slice(if x == 0 && y == 0 {
+                    &[255, 0, 0, 255]
+                } else {
+                    &[0, 0, 255, 255]
+                });
+            }
+        }
+        let mut f = FloatingSelection::new_pasted(4, 4, data, -1.5, -1.5);
+        f.scale_x = 0.25;
+        f.scale_y = 0.25;
+        let (x, y, w, h, buf) = rasterize_floating_to_premul_clipped(&f, 8, 8).unwrap();
+        assert_eq!((x, y, w, h), (0, 0, 1, 1));
+        assert_eq!(pixel_at(&buf, w, 0, 0), [16, 0, 239, 255]);
     }
 }

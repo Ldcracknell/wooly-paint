@@ -131,10 +131,12 @@ impl Delta {
 }
 
 enum LayerUndoEntry {
+    #[cfg(test)]
     Full {
         layer_index: usize,
         pixels: LayerPixels,
     },
+    #[cfg(test)]
     Rect {
         layer_index: usize,
         x: i32,
@@ -155,7 +157,9 @@ enum LayerUndoEntry {
 impl LayerUndoEntry {
     fn bytes(&self) -> usize {
         match self {
-            Self::Full { pixels, .. } => pixels.len(),
+            #[cfg(test)]
+            Self::Full { pixels, .. } => pixels.heap_bytes(),
+            #[cfg(test)]
             Self::Rect { pixels, .. } => pixels.capacity(),
             Self::Tiles { tiles, .. } => {
                 tiles.capacity() * size_of::<(u32, u32, Delta)>()
@@ -169,12 +173,13 @@ impl LayerUndoEntry {
 
     fn layer_index(&self) -> usize {
         match self {
-            Self::Full { layer_index, .. }
-            | Self::Rect { layer_index, .. }
-            | Self::Tiles { layer_index, .. } => *layer_index,
+            #[cfg(test)]
+            Self::Full { layer_index, .. } | Self::Rect { layer_index, .. } => *layer_index,
+            Self::Tiles { layer_index, .. } => *layer_index,
         }
     }
 
+    #[cfg(test)]
     fn layer_index_mut(&mut self) -> &mut usize {
         match self {
             Self::Full { layer_index, .. }
@@ -218,10 +223,13 @@ impl HistoryEntry {
             Self::Pixels(entry) => entry.bytes(),
             Self::LayerMeta { meta, .. } => meta.bytes(),
             Self::LayerAdded { .. } | Self::LayerMoved { .. } => 0,
-            Self::LayerRemoved { layer, .. } => layer.pixels.len() + layer.name.capacity(),
-            Self::DocumentSnapshot { layers, .. } => {
-                layers.iter().map(|l| l.pixels.len() + l.name.capacity()).sum()
+            Self::LayerRemoved { layer, .. } => {
+                layer.pixels.heap_bytes() + layer.name.capacity()
             }
+            Self::DocumentSnapshot { layers, .. } => layers
+                .iter()
+                .map(|l| l.pixels.heap_bytes() + l.name.capacity())
+                .sum(),
         }
     }
 }
@@ -233,7 +241,6 @@ pub struct History {
     byte_limit: usize,
 }
 
-#[allow(dead_code)]
 impl History {
     pub fn new() -> Self {
         Self {
@@ -285,6 +292,7 @@ impl History {
     }
 
     /// `before` is the layer pixel buffer before the edit; call after the edit is applied.
+    #[cfg(test)]
     pub fn commit_change(&mut self, layer_index: usize, before: LayerPixels) {
         self.push_undo(HistoryEntry::Pixels(LayerUndoEntry::Full {
             layer_index,
@@ -293,6 +301,7 @@ impl History {
     }
 
     /// `before` is a tight row-major `w * h * 4` premultiplied buffer for document rect `(x,y,w,h)`.
+    #[cfg(test)]
     pub fn commit_rect_change(
         &mut self,
         layer_index: usize,
@@ -389,6 +398,7 @@ impl History {
     }
 
     /// Keep layer indices valid after `Document::move_layer(from, to)` when not recording a move entry.
+    #[cfg(test)]
     pub fn remap_layer_move(&mut self, from: usize, to: usize) {
         if from == to {
             return;
@@ -428,10 +438,12 @@ impl History {
         !self.redo.is_empty()
     }
 
+    #[cfg(test)]
     pub fn undo(&mut self, doc: &mut Document) -> bool {
         self.restore_entry(doc, false).is_some()
     }
 
+    #[cfg(test)]
     pub fn redo(&mut self, doc: &mut Document) -> bool {
         self.restore_entry(doc, true).is_some()
     }
@@ -452,7 +464,9 @@ impl History {
                 };
                 let bounds = match &px_entry {
                     LayerUndoEntry::Tiles { bounds, .. } => *bounds,
+                    #[cfg(test)]
                     LayerUndoEntry::Rect { x, y, w, h, .. } => (*x, *y, *w, *h),
+                    #[cfg(test)]
                     LayerUndoEntry::Full { .. } => (0, 0, layer.width as i32, layer.height as i32),
                 };
                 apply_swap(layer, &mut px_entry);
@@ -549,28 +563,40 @@ impl History {
             }
         };
 
-        self.retained_bytes += inverse.bytes();
+        let inverse_bytes = inverse.bytes();
+        if inverse_bytes > self.byte_limit {
+            return Some(result);
+        }
+        while self.retained_bytes + inverse_bytes > self.byte_limit
+            && (!self.undo.is_empty() || !self.redo.is_empty())
+        {
+            self.evict_oldest();
+        }
         if redo {
+            while self.undo.len() >= MAX_UNDO_ENTRIES {
+                let Some(oldest) = self.undo.pop_front() else {
+                    break;
+                };
+                self.retained_bytes = self.retained_bytes.saturating_sub(oldest.bytes());
+            }
+            self.retained_bytes += inverse_bytes;
             self.undo.push_back(inverse);
         } else {
+            self.retained_bytes += inverse_bytes;
             self.redo.push(inverse);
         }
         Some(result)
     }
 
-    pub fn restore(&mut self, doc: &mut Document, redo: bool) -> Option<(usize, DirtyRect)> {
-        match self.restore_entry(doc, redo)? {
-            HistoryRestore::Pixels { layer, bounds } => Some((layer, bounds)),
-            _ => None,
-        }
-    }
 }
 
 fn apply_swap(layer: &mut Layer, entry: &mut LayerUndoEntry) {
     match entry {
+        #[cfg(test)]
         LayerUndoEntry::Full { pixels, .. } => {
             std::mem::swap(&mut layer.pixels, pixels);
         }
+        #[cfg(test)]
         LayerUndoEntry::Rect {
             x, y, w, h, pixels, ..
         } => swap_rect_pixels(layer, *x, *y, *w, *h, pixels),
@@ -585,6 +611,7 @@ fn apply_swap(layer: &mut Layer, entry: &mut LayerUndoEntry) {
     }
 }
 
+#[cfg(test)]
 fn swap_rect_pixels(
     layer: &mut Layer,
     x: i32,
@@ -789,31 +816,35 @@ mod tests {
     fn byte_budget_evicts_oldest_and_accounts_for_redo_branches() {
         let mut history = History::new();
         let mut doc = Document::new(2, 2);
-        history.byte_limit = 32;
+        history.byte_limit = 272;
         for value in 1..=3 {
-            history.commit_change(0, doc.layers[0].pixels.clone());
+            let before = doc.layers[0].pixels.clone();
             doc.layers[0].pixels[0] = value;
+            history.commit_pixels(0, &before, &mut doc.layers[0].pixels);
         }
-        assert_eq!(history.retained_bytes(), 32);
+        assert_eq!(history.retained_bytes(), 272);
         assert!(history.undo(&mut doc));
         assert!(history.undo(&mut doc));
         assert!(!history.can_undo());
         assert_eq!(doc.layers[0].pixels[0], 1);
         assert!(history.redo(&mut doc));
-        assert_eq!(history.retained_bytes(), 32);
+        assert_eq!(history.retained_bytes(), 272);
         history.commit_rect_change(0, 0, 0, 1, 1, vec![0; 4]);
         assert!(!history.can_redo());
-        assert_eq!(history.retained_bytes(), 20);
+        assert_eq!(history.retained_bytes(), 140);
 
+        history.byte_limit = 136;
         let before = doc.layers[0].pixels.clone();
         doc.layers[0].pixels[0] = 4;
         history.commit_pixels(0, &before, &mut doc.layers[0].pixels);
         assert_eq!(history.undo.len(), 1);
-        assert!(history.retained_bytes() > history.byte_limit);
+        assert_eq!(history.retained_bytes(), 136);
         assert!(history.undo(&mut doc));
         assert!(history.redo(&mut doc));
+        history.byte_limit = 20;
         history.commit_change(0, doc.layers[0].pixels.clone());
-        assert_eq!(history.retained_bytes(), 16);
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+        assert!(history.retained_bytes() > history.byte_limit);
         history.clear();
         assert_eq!(history.retained_bytes(), 0);
     }
@@ -923,5 +954,60 @@ mod tests {
         assert_eq!(history.retained_bytes(), sum_bytes(&history));
         history.clear();
         assert_eq!(history.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn sparse_large_document_snapshot_and_layer_removed_account_heap_bytes() {
+        let mut doc = Document::new(8192, 8192);
+        let mut history = History::new();
+        let layer_bytes = doc.layers[0].pixels.heap_bytes() + doc.layers[0].name.capacity();
+        history.push_document_snapshot(&doc);
+        assert_eq!(history.retained_bytes(), layer_bytes);
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+        assert!(history.retained_bytes() < 1024 * 1024);
+
+        doc.add_layer();
+        let removed = doc.layers.remove(1);
+        let removed_bytes = removed.pixels.heap_bytes() + removed.name.capacity();
+        history.push_layer_removed(1, removed, 0);
+        assert_eq!(history.retained_bytes(), layer_bytes + removed_bytes);
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+        assert!(history.retained_bytes() < 1024 * 1024);
+    }
+
+    #[test]
+    fn restore_entry_enforces_byte_budget_after_geometry_growth() {
+        let mut doc = Document::new(128, 128);
+        doc.layers[0].pixels.fill_color([0; 4]);
+        doc.layers[0].pixels[0] = 10;
+        let mut history = History::new();
+        history.byte_limit = 45_000;
+        history.push_document_snapshot(&doc);
+        history.push_document_snapshot(&doc);
+        assert_eq!(history.undo.len(), 2);
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+        assert!(history.retained_bytes() <= history.byte_limit);
+
+        doc.resize_canvas(256, 256);
+        doc.layers[0].pixels[0] = 1;
+        doc.layers[0].pixels[(64 * 256 + 64) * 4] = 2;
+        assert!(history.undo(&mut doc));
+        assert_eq!(history.retained_bytes(), sum_bytes(&history));
+        assert!(history.retained_bytes() <= history.byte_limit);
+        assert!(history.can_redo());
+        assert!(!history.can_undo());
+
+        let mut doc2 = Document::new(128, 128);
+        doc2.layers[0].pixels.fill_color([0; 4]);
+        doc2.layers[0].pixels[0] = 1;
+        let mut history2 = History::new();
+        history2.byte_limit = 20_000;
+        history2.push_document_snapshot(&doc2);
+        doc2.resize_canvas(256, 256);
+        doc2.layers[0].pixels[0] = 2;
+        doc2.layers[0].pixels[(64 * 256 + 64) * 4] = 3;
+        assert!(history2.undo(&mut doc2));
+        assert_eq!(history2.retained_bytes(), 0);
+        assert!(!history2.can_redo());
     }
 }
