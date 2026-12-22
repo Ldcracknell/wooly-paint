@@ -317,83 +317,6 @@ pub fn blend_layer_premul(dst: &mut [u8], src: &[u8], opacity: f32, mode: BlendM
     }
 }
 
-#[inline]
-fn swizzle_rgba_to_bgra_slice(dst: &mut [u8], src: &[u8]) {
-    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-        d[0] = s[2];
-        d[1] = s[1];
-        d[2] = s[0];
-        d[3] = s[3];
-    }
-}
-
-/// Pack premultiplied RGBA (`width`×`height`, row stride `width * 4`) into Cairo
-/// `Format::ARgb32` memory (BGRA premultiplied on little-endian). `dst_stride` must come from
-/// `Format::ARgb32.stride_for_width(width)`.
-#[cfg(test)]
-pub fn premul_rgba_to_cairo_argb32(
-    dst: &mut [u8],
-    dst_stride: usize,
-    width: u32,
-    height: u32,
-    src: &[u8],
-) {
-    let w = width as usize;
-    let h = height as usize;
-    let src_stride = w * 4;
-    assert!(src.len() >= src_stride * h);
-    assert!(dst.len() >= dst_stride * h);
-    if w == 0 || h == 0 {
-        return;
-    }
-
-    if src_stride * h >= PAR_BLEND_BYTES && h >= 8 {
-        dst[..dst_stride * h]
-            .par_chunks_exact_mut(dst_stride)
-            .zip(src[..src_stride * h].par_chunks_exact(src_stride))
-            .for_each(|(dr, sr)| {
-                swizzle_rgba_to_bgra_slice(&mut dr[..src_stride], sr);
-                if dst_stride > src_stride {
-                    dr[src_stride..].fill(0);
-                }
-            });
-    } else {
-        for (dr, sr) in dst[..dst_stride * h]
-            .chunks_exact_mut(dst_stride)
-            .zip(src[..src_stride * h].chunks_exact(src_stride))
-        {
-            swizzle_rgba_to_bgra_slice(&mut dr[..src_stride], sr);
-            if dst_stride > src_stride {
-                dr[src_stride..].fill(0);
-            }
-        }
-    }
-}
-
-#[allow(dead_code)]
-pub fn premul_rgba_to_cairo_argb32_region(
-    dst: &mut [u8],
-    dst_stride: usize,
-    width: u32,
-    height: u32,
-    src: &[u8],
-    rect: (i32, i32, i32, i32),
-) {
-    let Some((x, y, rw, rh)) = clipped_region(width, height, rect) else {
-        return;
-    };
-    let src_stride = width as usize * 4;
-    assert!(src.len() >= src_stride * height as usize);
-    assert!(dst.len() >= dst_stride * height as usize);
-    let x_off = x * 4;
-    let row_bytes = rw * 4;
-    for row in y..y + rh {
-        let s0 = row * src_stride + x_off;
-        let d0 = row * dst_stride + x_off;
-        swizzle_rgba_to_bgra_slice(&mut dst[d0..d0 + row_bytes], &src[s0..s0 + row_bytes]);
-    }
-}
-
 /// Straight RGBA (unpremultiply). `premul` is premultiplied RGBA.
 pub fn premul_to_straight_rgba(premul: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; premul.len()];
@@ -617,24 +540,6 @@ mod tests {
     }
 
     #[test]
-    fn premul_rgba_to_cairo_swizzle_and_stride() {
-        let w = 3u32;
-        let h = 2u32;
-        let src: Vec<u8> = vec![
-            10, 20, 30, 40, 1, 2, 3, 255, 0, 0, 0, 0, 5, 5, 5, 128, 100, 0, 0, 200, 255, 255, 255,
-            255,
-        ];
-        let stride = 16usize;
-        let mut dst = vec![0u8; stride * h as usize];
-        premul_rgba_to_cairo_argb32(&mut dst, stride, w, h, &src);
-        assert_eq!(&dst[0..4], &[30, 20, 10, 40]);
-        assert_eq!(&dst[12..16], &[0u8; 4]);
-        assert_eq!(&dst[stride..stride + 4], &[5, 5, 5, 128]);
-        assert_eq!(&dst[stride + 4..stride + 8], &[0, 0, 100, 200]);
-        assert_eq!(&dst[stride + 8..stride + 12], &[255, 255, 255, 255]);
-    }
-
-    #[test]
     fn multiply_red_on_white() {
         let w = 1u32;
         let h = 1u32;
@@ -674,5 +579,132 @@ mod tests {
         let out = composite_layers(w, h, &layers);
         assert!(out[0] <= out[3], "premul violated: {:?}", out);
         assert_eq!(out, vec![240, 0, 0, 240]);
+    }
+
+    fn composite_pair(dst: [u8; 4], src: [u8; 4], mode: BlendMode) -> Vec<u8> {
+        let mut base = Layer::new(1, 1, "base");
+        base.pixels.copy_from_slice(&dst);
+        let mut top = Layer::new(1, 1, "top");
+        top.pixels.copy_from_slice(&src);
+        top.blend = mode;
+        composite_layers(1, 1, &[base, top])
+    }
+
+    #[test]
+    fn non_normal_blend_modes_match_known_values() {
+        let blue = [0, 0, 255, 255];
+        let red = [255, 0, 0, 255];
+        assert_eq!(composite_pair(blue, red, BlendMode::Screen), vec![255, 0, 255, 255]);
+        assert_eq!(composite_pair(blue, red, BlendMode::Multiply), vec![0, 0, 0, 255]);
+        assert_eq!(composite_pair(blue, red, BlendMode::Overlay), vec![0, 0, 255, 255]);
+        assert_eq!(composite_pair(blue, red, BlendMode::Darken), vec![0, 0, 0, 255]);
+        assert_eq!(composite_pair(blue, red, BlendMode::Lighten), vec![255, 0, 255, 255]);
+        assert_eq!(composite_pair(blue, red, BlendMode::Difference), vec![255, 0, 255, 255]);
+        // SoftLight: white over mid-gray brightens to ~181; black over mid-gray darkens to ~64.
+        assert_eq!(composite_pair([128, 128, 128, 255], [255, 255, 255, 255], BlendMode::SoftLight), vec![181, 181, 181, 255]);
+        assert_eq!(composite_pair([128, 128, 128, 255], [0, 0, 0, 255], BlendMode::SoftLight), vec![64, 64, 64, 255]);
+    }
+
+    #[test]
+    fn non_normal_blend_modes_handle_semi_transparent_pixels() {
+        // 50% premultiplied red destination, 50% premultiplied blue source.
+        let dst = [128, 0, 0, 128];
+        let src = [0, 0, 128, 128];
+        assert_eq!(composite_pair(dst, src, BlendMode::Screen), vec![128, 0, 128, 192]);
+        assert_eq!(composite_pair(dst, src, BlendMode::Multiply), vec![64, 0, 64, 192]);
+        assert_eq!(composite_pair(dst, src, BlendMode::Overlay), vec![128, 0, 64, 192]);
+        assert_eq!(composite_pair(dst, src, BlendMode::Difference), vec![128, 0, 128, 192]);
+        assert_eq!(composite_pair(dst, src, BlendMode::Darken), vec![64, 0, 64, 192]);
+        assert_eq!(composite_pair(dst, src, BlendMode::Lighten), vec![128, 0, 128, 192]);
+        assert_eq!(composite_pair(dst, src, BlendMode::SoftLight), vec![128, 0, 64, 192]);
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_kernel_matches_scalar_when_supported() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut src = Vec::new();
+        for i in 0..64u32 {
+            let a = (i * 37) as u8;
+            src.extend_from_slice(&[a / 5, a / 3, a, a]);
+        }
+        let dst: Vec<u8> = (0..src.len()).map(|i| (i * 91 + 7) as u8).collect();
+        for op_q in [0, 1, 63, 127, 128, 199, 254, 255] {
+            for len in [0usize, 3, 31, 32, 33, 64, 96] {
+                let src = &src[..len.min(src.len())];
+                let mut expected = dst[..src.len()].to_vec();
+                let mut actual = expected.clone();
+                blend_normal_scalar(&mut expected, src, op_q);
+                // SAFETY: AVX2 support checked above; the kernel handles tails via scalar.
+                unsafe {
+                    simd::blend_avx2::<false>(&mut actual, src, op_q);
+                }
+                assert_eq!(actual, expected, "opacity={op_q}, bytes={len}");
+            }
+            let mut expected = dst.clone();
+            let mut actual = dst.clone();
+            blend_normal_scalar(&mut expected, &src, 255);
+            // SAFETY: AVX2 support checked above.
+            unsafe {
+                simd::blend_avx2::<true>(&mut actual, &src, 255);
+            }
+            assert_eq!(actual, expected, "full opacity");
+        }
+    }
+
+    /// CPU reference of composite.wgsl's integer source-over loop.
+    fn wgsl_reference_composite(layers: &[Layer], opacities: &[u32]) -> Vec<u8> {
+        let w = layers[0].width as usize;
+        let h = layers[0].height as usize;
+        let mut out = vec![0u8; w * h * 4];
+        for i in 0..w * h {
+            let mut dst = [0u32; 4];
+            for (layer, &op) in layers.iter().zip(opacities) {
+                if op == 0 {
+                    continue;
+                }
+                let i4 = i * 4;
+                let src = [
+                    div255(layer.pixels[i4] as u32 * op),
+                    div255(layer.pixels[i4 + 1] as u32 * op),
+                    div255(layer.pixels[i4 + 2] as u32 * op),
+                    div255(layer.pixels[i4 + 3] as u32 * op),
+                ];
+                if src[3] != 0 {
+                    let inv = 255 - src[3];
+                    for c in 0..4 {
+                        dst[c] = (src[c] + div255(dst[c] * inv)).min(255);
+                    }
+                }
+            }
+            for c in 0..4 {
+                out[i * 4 + c] = dst[c] as u8;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn wgsl_reference_matches_cpu_composite() {
+        let w = 8u32;
+        let h = 6u32;
+        let mut layers = Vec::new();
+        let mut opacities = Vec::new();
+        for (li, opacity) in [1.0f32, 0.5, 0.86, 0.0, 0.001, 1.0].into_iter().enumerate() {
+            let mut layer = Layer::new(w, h, "layer");
+            for p in 0..(w * h) as usize {
+                let a = ((p * 31 + li * 17) % 256) as u8;
+                let i = p * 4;
+                layer.pixels[i..i + 4].copy_from_slice(&[a / 5, a / 3, a, a]);
+            }
+            layer.opacity = opacity;
+            layers.push(layer);
+            opacities.push((opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32);
+        }
+        let expected = composite_layers(w, h, &layers);
+        let actual = wgsl_reference_composite(&layers, &opacities);
+        assert_eq!(actual, expected);
     }
 }

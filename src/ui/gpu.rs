@@ -3,7 +3,7 @@
 
 use crate::document::{BlendMode, Document};
 use crate::state::{AppState, VisualChange};
-use crate::tools::{copy_rect, DirtyRect};
+use crate::tools::{copy_rect, union_dirty, DirtyRect};
 use eframe::{egui_wgpu::RenderState, wgpu};
 use egui::{TextureFilter, TextureId};
 use std::future::Future;
@@ -19,7 +19,10 @@ pub(super) struct Compositor {
     rs: RenderState,
     pipeline: wgpu::ComputePipeline,
     cache: Option<Canvas>,
-    failed: bool,
+    /// Size whose allocation/validation failed; a different document size retries.
+    failed: Option<(u32, u32, u32)>,
+    /// Document visual revision currently resident in `cache`.
+    synced_revision: Option<u64>,
 }
 
 struct Canvas {
@@ -106,7 +109,8 @@ impl Compositor {
             rs: rs.clone(),
             pipeline,
             cache: None,
-            failed: false,
+            failed: None,
+            synced_revision: None,
         })
     }
 
@@ -118,6 +122,7 @@ impl Compositor {
         if let Some(cache) = self.cache.take() {
             self.rs.renderer.write().free_texture(&cache.id);
         }
+        self.synced_revision = None;
     }
 
     /// A missing previous revision means a tab switch, resize or explicit
@@ -130,13 +135,17 @@ impl Compositor {
         dirty: Option<DirtyRect>,
         filter: TextureFilter,
     ) -> bool {
-        if self.failed {
-            return false;
-        }
         let Some(size) = supported_size(&state.doc, &self.rs.device.limits()) else {
             self.release();
             return false;
         };
+        let size_key = (size.width, size.height, size.depth_or_array_layers);
+        if let Some(failed) = self.failed {
+            if failed == size_key {
+                return false;
+            }
+            self.failed = None;
+        }
         let filter = match filter {
             TextureFilter::Nearest => wgpu::FilterMode::Nearest,
             TextureFilter::Linear => wgpu::FilterMode::Linear,
@@ -148,7 +157,7 @@ impl Compositor {
             previous = None;
         }
         let Some(cache) = &mut self.cache else {
-            self.failed = true;
+            self.failed = Some(size_key);
             return false;
         };
         if cache.filter != filter {
@@ -164,18 +173,35 @@ impl Compositor {
             cache.filter = filter;
         }
 
-        let change = match previous {
-            Some(old) if old == state.document_visual_revision => None,
-            Some(old) => Some(state.change_since(old)),
-            None => Some(VisualChange::Full),
-        };
+        let revision = state.document_visual_revision;
+        let change = sync_change(previous, self.synced_revision, revision, |old| {
+            state.change_since(old)
+        });
         let full = (0, 0, size.width as i32, size.height as i32);
+        let dirty = dirty.and_then(|rect| clip_dirty_rect(full.2, full.3, rect));
+        let upload_rect = upload_rect_for_change(
+            change,
+            dirty,
+            full.2,
+            full.3,
+            state.brush_stroke_in_progress,
+        );
         let region = match change {
             Some(VisualChange::Full | VisualChange::LayerProperties) => full,
-            // A brush release may advance the revision with no new samples.
-            _ => match dirty {
+            Some(VisualChange::Pixels { .. }) => match upload_rect {
                 Some(rect) => rect,
-                None => return true,
+                None => {
+                    self.synced_revision = Some(revision);
+                    return true;
+                }
+            },
+            // A brush release may advance the revision with no new samples.
+            None => match dirty {
+                Some(rect) => rect,
+                None => {
+                    self.synced_revision = Some(revision);
+                    return true;
+                }
             },
         };
         let ok = checked(&self.rs.device, || {
@@ -192,30 +218,85 @@ impl Compositor {
                         cache.upload(&self.rs.queue, i, (0, y as i32, full.2, h as i32), bytes);
                     }
                 }
-            } else if let Some(rect @ (x, y, w, h)) = dirty {
-                let i = match change {
-                    Some(VisualChange::Pixels { layer, .. }) => layer,
-                    _ => state.doc.active_layer,
-                };
-                let patch = copy_rect(&state.doc.layers[i], x, y, w, h);
-                cache.upload(&self.rs.queue, i, rect, &patch);
-                // A shortcut can undo a different layer in the same frame as
-                // pointer-down. The dirty rectangle then covers both changes.
-                if state.brush_stroke_in_progress && i != state.doc.active_layer {
-                    let active = state.doc.active_layer;
-                    let patch = copy_rect(&state.doc.layers[active], x, y, w, h);
-                    cache.upload(&self.rs.queue, active, rect, &patch);
+            } else if let Some(rect @ (x, y, w, h)) = upload_rect {
+                let active = state.doc.active_layer;
+                match change {
+                    Some(VisualChange::Pixels { layer, .. }) => {
+                        let patch = copy_rect(&state.doc.layers[layer], x, y, w, h);
+                        cache.upload(&self.rs.queue, layer, rect, &patch);
+                        // A shortcut can commit another layer mid-stroke; upload the
+                        // active layer's live samples over the same union rectangle too.
+                        if state.brush_stroke_in_progress && layer != active {
+                            let patch = copy_rect(&state.doc.layers[active], x, y, w, h);
+                            cache.upload(&self.rs.queue, active, rect, &patch);
+                        }
+                    }
+                    _ => {
+                        let patch = copy_rect(&state.doc.layers[active], x, y, w, h);
+                        cache.upload(&self.rs.queue, active, rect, &patch);
+                    }
                 }
             }
             cache.dispatch(&self.rs, &self.pipeline, &state.doc, region);
         });
         if ok.is_none() {
             self.release();
-            self.failed = true;
+            self.failed = Some(size_key);
             return false;
         }
+        self.synced_revision = Some(revision);
         true
     }
+}
+
+
+fn clip_dirty_rect(w: i32, h: i32, rect: DirtyRect) -> Option<DirtyRect> {
+    let (x, y, rw, rh) = rect;
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + rw).min(w);
+    let y1 = (y + rh).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some((x0, y0, x1 - x0, y1 - y0))
+    }
+}
+
+fn upload_rect_for_change(
+    change: Option<VisualChange>,
+    dirty: Option<DirtyRect>,
+    doc_w: i32,
+    doc_h: i32,
+    include_bounds: bool,
+) -> Option<DirtyRect> {
+    let dirty = dirty.and_then(|rect| clip_dirty_rect(doc_w, doc_h, rect));
+    let bounds = match change {
+        Some(VisualChange::Pixels { bounds, .. }) if include_bounds => {
+            clip_dirty_rect(doc_w, doc_h, bounds)
+        }
+        _ => None,
+    };
+    union_dirty(bounds, dirty)
+}
+
+fn sync_change(
+    previous: Option<u64>,
+    synced_revision: Option<u64>,
+    revision: u64,
+    change_since: impl FnOnce(u64) -> VisualChange,
+) -> Option<VisualChange> {
+    let Some(previous) = previous else {
+        // Tab switch, resize or explicit invalidation: never reuse another tab's texture.
+        return Some(VisualChange::Full);
+    };
+    if previous == revision && synced_revision == Some(revision) {
+        return None;
+    }
+    if previous == revision.wrapping_sub(1) && synced_revision == Some(previous) {
+        return Some(change_since(previous));
+    }
+    Some(VisualChange::Full)
 }
 
 impl Drop for Compositor {
@@ -429,4 +510,85 @@ fn unsupported_stacks_stay_on_cpu() {
     limits.max_texture_dimension_2d = 128;
     limits.max_texture_array_layers = 1;
     assert!(supported_size(&doc, &limits).is_none());
+}
+
+#[test]
+fn shader_params_layout_matches_wgsl() {
+    // composite.wgsl: origin vec2u + extent vec2u + opacity array<vec4u, 64>.
+    assert_eq!(MAX_LAYERS, 64 * 4);
+    assert_eq!(PARAM_BYTES, 16 + 64 * 16);
+}
+
+#[test]
+fn sync_change_requires_contiguous_synced_revision() {
+    let pixels = VisualChange::Pixels {
+        layer: 1,
+        bounds: (2, 3, 4, 5),
+    };
+    assert_eq!(sync_change(Some(10), Some(10), 10, |_| pixels), None);
+    assert_eq!(
+        sync_change(Some(9), Some(9), 10, |_| pixels),
+        Some(pixels)
+    );
+    // A tab switch with the same revision number must still refresh fully.
+    assert_eq!(
+        sync_change(None, Some(10), 10, |_| pixels),
+        Some(VisualChange::Full)
+    );
+    // The GPU skipped a revision (in-stack float bypass): force a full refresh.
+    assert_eq!(
+        sync_change(Some(10), Some(9), 10, |_| pixels),
+        Some(VisualChange::Full)
+    );
+    assert_eq!(
+        sync_change(Some(9), Some(8), 10, |_| pixels),
+        Some(VisualChange::Full)
+    );
+    assert_eq!(
+        sync_change(None, Some(9), 10, |_| pixels),
+        Some(VisualChange::Full)
+    );
+    assert_eq!(
+        sync_change(Some(8), Some(8), 10, |_| pixels),
+        Some(VisualChange::Full)
+    );
+}
+
+#[test]
+fn upload_rect_unions_pixel_bounds_and_dirty_rect() {
+    let pixels = |bounds| {
+        Some(VisualChange::Pixels {
+            layer: 0,
+            bounds,
+        })
+    };
+    assert_eq!(
+        upload_rect_for_change(pixels((10, 10, 5, 5)), None, 64, 64, true),
+        Some((10, 10, 5, 5))
+    );
+    assert_eq!(
+        upload_rect_for_change(pixels((10, 10, 5, 5)), Some((12, 12, 5, 5)), 64, 64, true),
+        Some((10, 10, 7, 7))
+    );
+    assert_eq!(
+        upload_rect_for_change(pixels((70, 70, 5, 5)), None, 64, 64, true),
+        None
+    );
+    assert_eq!(
+        upload_rect_for_change(pixels((0, 0, 2, 2)), Some((100, 100, 5, 5)), 64, 64, true),
+        Some((0, 0, 2, 2))
+    );
+    assert_eq!(
+        upload_rect_for_change(None, Some((100, 100, 5, 5)), 64, 64, true),
+        None
+    );
+    assert_eq!(
+        upload_rect_for_change(None, Some((4, 4, 3, 3)), 64, 64, true),
+        Some((4, 4, 3, 3))
+    );
+    // Outside a stroke the tail dirty rect is enough; bounds would re-upload the whole stroke.
+    assert_eq!(
+        upload_rect_for_change(pixels((10, 10, 5, 5)), Some((12, 12, 2, 2)), 64, 64, false),
+        Some((12, 12, 2, 2))
+    );
 }
