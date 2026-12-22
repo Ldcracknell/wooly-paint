@@ -247,7 +247,8 @@ pub fn write_recovery_entry_with_token(
     let session = session_id();
     let file_name = format!("tab_{session}_{tab_id}.ora");
     let file_path = dir.join(&file_name);
-    doc.save_ora(&file_path)?;
+    // Recovery archives are only read by load_ora, which ignores merged image and thumbnail.
+    doc.save_ora_recovery(&file_path)?;
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !recovery_token_is_current(dir, tab_id, token) {
         let _ = std::fs::remove_file(&file_path);
@@ -693,6 +694,160 @@ mod tests {
             assert!(std::fs::symlink_metadata(d.join("manifest.json")).is_err());
         }
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn recovery_write_roundtrips_layers_without_preview_entries() {
+        let d = dir();
+        let mut doc = Document::new(9, 7);
+        let raw0: Vec<u8> = (0..9 * 7)
+            .flat_map(|i| {
+                [
+                    ((i * 7) & 0xff) as u8,
+                    ((i * 3) & 0xff) as u8,
+                    ((i * 5) & 0xff) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        doc.layers[0].pixels.copy_from_slice(&raw0);
+        doc.layers[0].name = "Bg & <0>".into();
+        doc.add_layer();
+        let mut raw1 = vec![0u8; 9 * 7 * 4];
+        for i in 0..9 * 7 {
+            let straight = [
+                ((i * 17) & 0xff) as u8,
+                ((i * 9) & 0xff) as u8,
+                ((i * 5) & 0xff) as u8,
+                128,
+            ];
+            let p = crate::document::straight_to_premul(&straight);
+            raw1[i * 4..i * 4 + 4].copy_from_slice(&p);
+        }
+        doc.layers[1].pixels.copy_from_slice(&raw1);
+        doc.layers[1].name = "Top".into();
+        doc.layers[1].opacity = 0.6;
+        doc.layers[1].blend = crate::document::BlendMode::Multiply;
+        doc.layers[1].alpha_lock = true;
+        doc.layers[1].locked = true;
+        doc.layers[1].visible = false;
+        doc.path = Some(PathBuf::from("original.ora"));
+
+        write_recovery_entry(&d, 7, &doc, "Draft".into()).unwrap();
+        let entry = load_recovery_manifest(&d).remove(0);
+        let recovery_path = d.join(&entry.file_name);
+        {
+            let file = std::fs::File::open(&recovery_path).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            for name in [
+                "mimetype",
+                "data/layer0.png",
+                "data/layer1.png",
+                "stack.xml",
+            ] {
+                assert!(zip.by_name(name).is_ok(), "missing {name}");
+            }
+            assert!(zip.by_name("mergedimage.png").is_err());
+            assert!(zip.by_name("Thumbnails/thumbnail.png").is_err());
+        }
+        let full_path = d.join("full.ora");
+        doc.save_ora(&full_path).unwrap();
+        assert!(
+            std::fs::metadata(&recovery_path).unwrap().len()
+                < std::fs::metadata(&full_path).unwrap().len()
+        );
+
+        let recovered = load_recovery_document(&d, &entry).unwrap();
+        assert_eq!((recovered.width, recovered.height), (9, 7));
+        assert_eq!(recovered.path, doc.path);
+        assert_eq!(recovered.layers.len(), 2);
+        assert_eq!(recovered.layers[0].name, "Bg & <0>");
+        assert_eq!(recovered.layers[1].name, "Top");
+        assert!((recovered.layers[1].opacity - 0.6).abs() < 1e-6);
+        assert_eq!(
+            recovered.layers[1].blend,
+            crate::document::BlendMode::Multiply
+        );
+        assert!(recovered.layers[1].alpha_lock && recovered.layers[1].locked);
+        assert!(!recovered.layers[1].visible);
+        let mut actual0 = vec![0u8; raw0.len()];
+        recovered.layers[0].pixels.read_into(0, &mut actual0);
+        assert_eq!(actual0, raw0);
+        let mut actual1 = vec![0u8; raw1.len()];
+        recovered.layers[1].pixels.read_into(0, &mut actual1);
+        assert_eq!(actual1, raw1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    fn bench_pattern_rgba(w: u32, h: u32) -> Vec<u8> {
+        let mut raw = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                let a = if (x / 37 + y / 41) % 5 == 0 { 0 } else { 255 };
+                raw[i] = ((x * 7 + y * 3) & 0xff) as u8;
+                raw[i + 1] = ((x * 3 + y * 11) & 0xff) as u8;
+                raw[i + 2] = ((x ^ y) & 0xff) as u8;
+                raw[i + 3] = a;
+            }
+        }
+        raw
+    }
+
+    #[test]
+    #[ignore = "timing harness; run with cargo test --release -- --ignored --nocapture bench_recovery"]
+    fn bench_recovery_write_4096() {
+        for layers in [1usize, 2] {
+            let d = dir();
+            std::fs::create_dir_all(&d).unwrap();
+            let mut doc = Document::new(4096, 4096);
+            doc.layers[0]
+                .pixels
+                .copy_from_slice(&bench_pattern_rgba(4096, 4096));
+            if layers == 2 {
+                doc.add_layer();
+                doc.layers[1].pixels.fill_color([10, 120, 200, 255]);
+            }
+            let full_path = d.join("full.ora");
+            let mut full_times = Vec::new();
+            let mut full_size = 0;
+            for run in 0..3 {
+                let t = std::time::Instant::now();
+                doc.save_ora(&full_path).unwrap();
+                let elapsed = t.elapsed();
+                full_times.push(elapsed);
+                full_size = std::fs::metadata(&full_path).unwrap().len();
+                println!(
+                    "bench full ora save 4096 {layers} layer(s) run {run}: {elapsed:?} size={full_size}"
+                );
+            }
+            full_times.sort();
+            println!(
+                "bench full ora save 4096 {layers} layer(s) median: {:?} size={full_size}",
+                full_times[1]
+            );
+            let mut times = Vec::new();
+            let mut size = 0;
+            for run in 0..3 {
+                let token = recovery_token(&d, 1);
+                let t = std::time::Instant::now();
+                write_recovery_entry_with_token(&d, 1, &doc, "Bench".into(), token).unwrap();
+                let elapsed = t.elapsed();
+                times.push(elapsed);
+                size = std::fs::metadata(d.join(format!("tab_{}_1.ora", session_id())))
+                    .unwrap()
+                    .len();
+                println!(
+                    "bench recovery write 4096 {layers} layer(s) run {run}: {elapsed:?} size={size}"
+                );
+            }
+            times.sort();
+            println!(
+                "bench recovery write 4096 {layers} layer(s) median: {:?} size={size}",
+                times[1]
+            );
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[test]
