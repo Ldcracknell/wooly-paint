@@ -9,8 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const BUILTIN_SANS: &str = "Adwaita Sans";
 const BUILTIN_MONO: &str = "Adwaita Mono";
-const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/AdwaitaSans-Regular.ttf");
-const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/AdwaitaMono-Regular.ttf");
+use crate::assets_embed::{FONT_SANS, FONT_MONO};
 const MAX_TEXT_DIM: i32 = 8192;
 const MAX_TEXT_PIXELS: u64 = 16 * 1024 * 1024;
 

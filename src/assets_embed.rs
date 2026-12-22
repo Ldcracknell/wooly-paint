@@ -4,14 +4,13 @@ use crate::tools::ToolKind;
 use egui::{Color32, ColorImage, Context, IconData, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 
-#[allow(dead_code)]
 mod cursor_hotspots {
     include!(concat!(env!("OUT_DIR"), "/cursor_hotspots.rs"));
 }
 use cursor_hotspots::*;
 
-const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/AdwaitaSans-Regular.ttf");
-const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/AdwaitaMono-Regular.ttf");
+pub(crate) const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/AdwaitaSans-Regular.ttf");
+pub(crate) const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/AdwaitaMono-Regular.ttf");
 const APP_ICON_PNG: &[u8] = include_bytes!("assets/icon.png");
 
 /// Install Adwaita Sans / Mono as the primary proportional and monospace faces.
@@ -40,7 +39,9 @@ pub fn install_fonts(ctx: &Context) {
 
 /// Decode `src/assets/icon.png` into window icon data.
 pub fn load_app_icon() -> Option<IconData> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
+    let img = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
     let (width, height) = img.dimensions();
     Some(IconData {
         rgba: img.into_raw(),
@@ -50,52 +51,24 @@ pub fn load_app_icon() -> Option<IconData> {
 }
 
 /// Monochrome UI icons rasterized as white 48×48 PNGs and tinted at draw time.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiIcon {
     File,
-    New,
-    Open,
-    Recent,
-    Save,
-    SaveAs,
     Close,
-    Canvas,
     Resize,
-    FlipX,
-    FlipY,
-    Rotate,
     Grid,
-    Settings,
-    Keybinds,
-    Updates,
-    Theme,
-    ThemeDefault,
-    ThemeLight,
-    ThemeDark,
-    Palettes,
-    ImportHex,
-    ExportHex,
     ManagePalettes,
-    Image,
     Menu,
     PanelLeft,
     Layers,
-    ZoomIn,
-    ZoomOut,
     Plus,
     Minus,
     Eye,
     EyeOff,
     Trash,
-    ChevronDown,
-    ChevronUp,
     Undo,
     Redo,
     Copy,
-    Scissors,
-    Clipboard,
-    Check,
     ArrowUp,
     ArrowDown,
     Merge,
@@ -103,61 +76,30 @@ pub enum UiIcon {
     Lock,
     Unlock,
     AlphaLock,
-    Sliders,
-    LayersFlatten,
-    EraserClear,
-    Export,
     Tool(ToolKind),
 }
 
 impl UiIcon {
-    pub fn png_bytes(self) -> &'static [u8] {
+    fn png_bytes(self) -> &'static [u8] {
         match self {
             Self::File => include_bytes!(concat!(env!("OUT_DIR"), "/ui/file.png")),
-            Self::New => include_bytes!(concat!(env!("OUT_DIR"), "/ui/new.png")),
-            Self::Open => include_bytes!(concat!(env!("OUT_DIR"), "/ui/open.png")),
-            Self::Recent => include_bytes!(concat!(env!("OUT_DIR"), "/ui/recent.png")),
-            Self::Save => include_bytes!(concat!(env!("OUT_DIR"), "/ui/save.png")),
-            Self::SaveAs => include_bytes!(concat!(env!("OUT_DIR"), "/ui/save_as.png")),
             Self::Close => include_bytes!(concat!(env!("OUT_DIR"), "/ui/close.png")),
-            Self::Canvas => include_bytes!(concat!(env!("OUT_DIR"), "/ui/canvas.png")),
             Self::Resize => include_bytes!(concat!(env!("OUT_DIR"), "/ui/resize.png")),
-            Self::FlipX => include_bytes!(concat!(env!("OUT_DIR"), "/ui/flip_x.png")),
-            Self::FlipY => include_bytes!(concat!(env!("OUT_DIR"), "/ui/flip_y.png")),
-            Self::Rotate => include_bytes!(concat!(env!("OUT_DIR"), "/ui/rotate.png")),
             Self::Grid => include_bytes!(concat!(env!("OUT_DIR"), "/ui/grid.png")),
-            Self::Settings => include_bytes!(concat!(env!("OUT_DIR"), "/ui/settings.png")),
-            Self::Keybinds => include_bytes!(concat!(env!("OUT_DIR"), "/ui/keybinds.png")),
-            Self::Updates => include_bytes!(concat!(env!("OUT_DIR"), "/ui/updates.png")),
-            Self::Theme => include_bytes!(concat!(env!("OUT_DIR"), "/ui/theme.png")),
-            Self::ThemeDefault => include_bytes!(concat!(env!("OUT_DIR"), "/ui/theme_default.png")),
-            Self::ThemeLight => include_bytes!(concat!(env!("OUT_DIR"), "/ui/theme_light.png")),
-            Self::ThemeDark => include_bytes!(concat!(env!("OUT_DIR"), "/ui/theme_dark.png")),
-            Self::Palettes => include_bytes!(concat!(env!("OUT_DIR"), "/ui/palettes.png")),
-            Self::ImportHex => include_bytes!(concat!(env!("OUT_DIR"), "/ui/import_hex.png")),
-            Self::ExportHex => include_bytes!(concat!(env!("OUT_DIR"), "/ui/export_hex.png")),
             Self::ManagePalettes => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/ui/manage_palettes.png"))
             }
-            Self::Image => include_bytes!(concat!(env!("OUT_DIR"), "/ui/image.png")),
             Self::Menu => include_bytes!(concat!(env!("OUT_DIR"), "/ui/menu.png")),
             Self::PanelLeft => include_bytes!(concat!(env!("OUT_DIR"), "/ui/panel_left.png")),
             Self::Layers => include_bytes!(concat!(env!("OUT_DIR"), "/ui/layers.png")),
-            Self::ZoomIn => include_bytes!(concat!(env!("OUT_DIR"), "/ui/zoom_in.png")),
-            Self::ZoomOut => include_bytes!(concat!(env!("OUT_DIR"), "/ui/zoom_out.png")),
             Self::Plus => include_bytes!(concat!(env!("OUT_DIR"), "/ui/plus.png")),
             Self::Minus => include_bytes!(concat!(env!("OUT_DIR"), "/ui/minus.png")),
             Self::Eye => include_bytes!(concat!(env!("OUT_DIR"), "/ui/eye.png")),
             Self::EyeOff => include_bytes!(concat!(env!("OUT_DIR"), "/ui/eye_off.png")),
             Self::Trash => include_bytes!(concat!(env!("OUT_DIR"), "/ui/trash.png")),
-            Self::ChevronDown => include_bytes!(concat!(env!("OUT_DIR"), "/ui/chevron_down.png")),
-            Self::ChevronUp => include_bytes!(concat!(env!("OUT_DIR"), "/ui/chevron_up.png")),
             Self::Undo => include_bytes!(concat!(env!("OUT_DIR"), "/ui/undo.png")),
             Self::Redo => include_bytes!(concat!(env!("OUT_DIR"), "/ui/redo.png")),
             Self::Copy => include_bytes!(concat!(env!("OUT_DIR"), "/ui/copy.png")),
-            Self::Scissors => include_bytes!(concat!(env!("OUT_DIR"), "/ui/scissors.png")),
-            Self::Clipboard => include_bytes!(concat!(env!("OUT_DIR"), "/ui/clipboard.png")),
-            Self::Check => include_bytes!(concat!(env!("OUT_DIR"), "/ui/check.png")),
             Self::ArrowUp => include_bytes!(concat!(env!("OUT_DIR"), "/ui/arrow_up.png")),
             Self::ArrowDown => include_bytes!(concat!(env!("OUT_DIR"), "/ui/arrow_down.png")),
             Self::Merge => include_bytes!(concat!(env!("OUT_DIR"), "/ui/merge.png")),
@@ -165,12 +107,6 @@ impl UiIcon {
             Self::Lock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/lock.png")),
             Self::Unlock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/unlock.png")),
             Self::AlphaLock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/alpha_lock.png")),
-            Self::Sliders => include_bytes!(concat!(env!("OUT_DIR"), "/ui/sliders.png")),
-            Self::LayersFlatten => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/ui/layers_flatten.png"))
-            }
-            Self::EraserClear => include_bytes!(concat!(env!("OUT_DIR"), "/ui/eraser_clear.png")),
-            Self::Export => include_bytes!(concat!(env!("OUT_DIR"), "/ui/export.png")),
             Self::Tool(ToolKind::Brush) => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/ui/tool_brush.png"))
             }
@@ -246,7 +182,9 @@ impl std::hash::Hash for UiIcon {
 }
 
 fn decode_png_rgba(bytes: &[u8]) -> Option<ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
     let (w, h) = img.dimensions();
     Some(ColorImage::from_rgba_unmultiplied(
         [w as usize, h as usize],
@@ -392,5 +330,81 @@ pub fn tool_cursor_image(tool: ToolKind) -> (&'static [u8], (i32, i32)) {
             include_bytes!(concat!(env!("OUT_DIR"), "/hand.png")),
             HOTSPOT_HAND,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MENU_ICONS: [UiIcon; 23] = [
+        UiIcon::File,
+        UiIcon::Close,
+        UiIcon::Resize,
+        UiIcon::Grid,
+        UiIcon::ManagePalettes,
+        UiIcon::Menu,
+        UiIcon::PanelLeft,
+        UiIcon::Layers,
+        UiIcon::Plus,
+        UiIcon::Minus,
+        UiIcon::Eye,
+        UiIcon::EyeOff,
+        UiIcon::Trash,
+        UiIcon::Undo,
+        UiIcon::Redo,
+        UiIcon::Copy,
+        UiIcon::ArrowUp,
+        UiIcon::ArrowDown,
+        UiIcon::Merge,
+        UiIcon::Swap,
+        UiIcon::Lock,
+        UiIcon::Unlock,
+        UiIcon::AlphaLock,
+    ];
+
+    #[test]
+    fn embedded_fonts_are_valid_sfnt() {
+        for (name, bytes) in [("sans", FONT_SANS), ("mono", FONT_MONO)] {
+            assert!(bytes.len() > 1024, "{name} font too small");
+            let magic = &bytes[..4];
+            assert!(
+                matches!(
+                    magic,
+                    [0, 1, 0, 0]
+                        | [b'O', b'T', b'T', b'O']
+                        | [b't', b'r', b'u', b'e']
+                        | [b't', b't', b'c', b'f']
+                ),
+                "{name} font has unexpected sfnt magic {magic:?}"
+            );
+        }
+        assert_ne!(FONT_SANS.as_ptr(), FONT_MONO.as_ptr());
+    }
+
+    #[test]
+    fn embedded_icon_pngs_decode_at_expected_sizes() {
+        let icon = load_app_icon().expect("app icon decodes");
+        assert_eq!((icon.width, icon.height), (128, 128));
+        let decoded = decode_png_rgba(APP_ICON_PNG).expect("app icon decodes via decode_png_rgba");
+        assert_eq!(decoded.resolution(), [128, 128]);
+        assert_eq!(decoded.as_raw(), icon.rgba.as_slice());
+        for icon in MENU_ICONS {
+            let image =
+                decode_png_rgba(icon.png_bytes()).unwrap_or_else(|| panic!("{icon:?} png decodes"));
+            assert_eq!(image.resolution(), [48, 48], "{icon:?} size");
+        }
+        for tool in ToolKind::ALL {
+            let (bytes, (hx, hy)) = tool_cursor_image(tool);
+            let image = decode_png_rgba(bytes).unwrap_or_else(|| panic!("{tool:?} cursor decodes"));
+            assert_eq!(image.resolution(), [24, 24], "{tool:?} cursor size");
+            assert!(
+                (0..24).contains(&hx) && (0..24).contains(&hy),
+                "{tool:?} hotspot ({hx}, {hy}) out of bounds"
+            );
+            let ui = decode_png_rgba(UiIcon::Tool(tool).png_bytes())
+                .unwrap_or_else(|| panic!("{tool:?} tool icon decodes"));
+            assert_eq!(ui.resolution(), [48, 48], "{tool:?} tool icon size");
+        }
     }
 }
