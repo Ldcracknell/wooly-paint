@@ -332,41 +332,47 @@ fn union_valued_runs(
     a: &[(usize, usize, u8)],
     b: &[(usize, usize, u8)],
 ) -> Vec<(usize, usize, u8)> {
-    let mut events: Vec<(usize, i32, u8)> = Vec::with_capacity((a.len() + b.len()) * 2);
-    for &(s, e, value) in a.iter().chain(b.iter()) {
-        events.push((s, 1, value));
-        events.push((e, -1, value));
-    }
-    events.sort_unstable_by_key(|&(x, _, _)| x);
-    let mut out: Vec<(usize, usize, u8)> = Vec::new();
-    let mut core = 0i32;
-    let mut fringe = 0i32;
-    let mut prev_x = events[0].0;
-    let mut i = 0usize;
-    while i < events.len() {
-        let x = events[i].0;
-        if prev_x < x {
-            let value = if core > 0 {
-                1
-            } else if fringe > 0 {
-                2
-            } else {
-                0
-            };
-            if value != 0 {
-                push_valued_run(&mut out, prev_x, x, value);
-            }
-        }
-        while i < events.len() && events[i].0 == x {
-            let (_, delta, value) = events[i];
-            if value == 1 {
-                core += delta;
-            } else {
-                fringe += delta;
-            }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut active_a: Option<(usize, u8)> = None;
+    let mut active_b: Option<(usize, u8)> = None;
+    let mut x = match (a.first(), b.first()) {
+        (Some(ra), Some(rb)) => ra.0.min(rb.0),
+        (Some(ra), None) => ra.0,
+        (None, Some(rb)) => rb.0,
+        (None, None) => return out,
+    };
+    loop {
+        if active_a.is_none() && i < a.len() && a[i].0 <= x {
+            active_a = Some((a[i].1, a[i].2));
             i += 1;
         }
-        prev_x = x;
+        if active_b.is_none() && j < b.len() && b[j].0 <= x {
+            active_b = Some((b[j].1, b[j].2));
+            j += 1;
+        }
+        let next_a = active_a.map_or_else(|| a.get(i).map(|r| r.0), |(end, _)| Some(end));
+        let next_b = active_b.map_or_else(|| b.get(j).map(|r| r.0), |(end, _)| Some(end));
+        let next = match (next_a, next_b) {
+            (Some(na), Some(nb)) => na.min(nb),
+            (Some(n), None) | (None, Some(n)) => n,
+            (None, None) => break,
+        };
+        let value = match (active_a.map(|(_, v)| v), active_b.map(|(_, v)| v)) {
+            (Some(1), _) | (_, Some(1)) => 1,
+            (Some(2), _) | (_, Some(2)) => 2,
+            _ => 0,
+        };
+        if value != 0 {
+            push_valued_run(&mut out, x, next, value);
+        }
+        if active_a.is_some_and(|(end, _)| end == next) {
+            active_a = None;
+        }
+        if active_b.is_some_and(|(end, _)| end == next) {
+            active_b = None;
+        }
+        x = next;
     }
     out
 }
@@ -832,10 +838,14 @@ pub fn region_mask_outline_segments(
     let mut left = Vec::new();
     let mut right = Vec::new();
     let mut rows = mask.rows.iter().peekable();
-    let mut prev_row: &[Span] = &[];
+    let mut prev: Option<(usize, &[Span])> = None;
     while let Some((&y, row)) = rows.next() {
         let next_row: &[Span] = match rows.peek() {
             Some(&(&ny, nr)) if ny == y + 1 => nr.as_slice(),
+            _ => &[],
+        };
+        let prev_row: &[Span] = match prev {
+            Some((py, prow)) if py + 1 == y => prow,
             _ => &[],
         };
         let mut spans = row.iter().peekable();
@@ -856,7 +866,7 @@ pub fn region_mask_outline_segments(
             left.push((x0 as i32, top_y));
             right.push((x1 as i32, top_y));
         }
-        prev_row = row.as_slice();
+        prev = Some((y, row.as_slice()));
     }
     out.extend(bottom);
     for mut edges in [left, right] {
@@ -1202,6 +1212,75 @@ mod tests {
         let from_none =
             Selection::combine(None, Selection::Rect(1, 1, 2, 2), SelectionOp::Add, 8, 8).unwrap();
         assert!(from_none.contains_point(1.0, 1.0));
+    }
+
+    #[test]
+    fn combine_add_y_disjoint_rects_handles_gap_rows() {
+        let added = Selection::combine(
+            Some(&Selection::Rect(0, 0, 2, 2)),
+            Selection::Rect(0, 5, 2, 2),
+            SelectionOp::Add,
+            8,
+            8,
+        )
+        .unwrap();
+        assert!(added.contains_point(0.0, 0.0));
+        assert!(added.contains_point(1.0, 1.0));
+        assert!(!added.contains_point(0.0, 2.0));
+        assert!(!added.contains_point(0.0, 4.0));
+        assert!(added.contains_point(0.0, 5.0));
+        assert!(added.contains_point(1.0, 6.0));
+        assert!(!added.contains_point(0.0, 7.0));
+        assert_eq!(selected_count(&added), 8);
+    }
+
+    #[test]
+    fn union_valued_runs_handles_empty_inputs() {
+        assert!(union_valued_runs(&[], &[]).is_empty());
+        let runs = [(1, 3, 1), (4, 6, 2)];
+        assert_eq!(union_valued_runs(&runs, &[]), runs.to_vec());
+        assert_eq!(union_valued_runs(&[], &runs), runs.to_vec());
+        assert_eq!(
+            union_valued_runs(&[(0, 4, 2)], &[(1, 2, 1), (3, 5, 1)]),
+            vec![(0, 1, 2), (1, 2, 1), (2, 3, 2), (3, 5, 1)]
+        );
+    }
+
+    #[test]
+    fn outline_emits_top_segments_for_rows_after_gap() {
+        let mut mask = RegionMask::new(4, 3);
+        mask.insert(0, 0, 4, 1);
+        mask.insert(2, 0, 4, 1);
+        let segments = region_mask_outline_segments(&mask, 4, 3);
+        assert_eq!(
+            segments,
+            vec![
+                (0, 0, 4, 0),
+                (0, 2, 4, 2),
+                (0, 1, 4, 1),
+                (0, 3, 4, 3),
+                (0, 0, 0, 1),
+                (0, 2, 0, 3),
+                (4, 0, 4, 1),
+                (4, 2, 4, 3),
+            ]
+        );
+        let loops = chain_outline_loops(&segments);
+        assert_eq!(loops.len(), 2);
+        for lp in &loops {
+            assert_eq!(lp.first(), lp.last());
+            assert_eq!(lp.len(), 5);
+        }
+
+        let inverted = Selection::invert(Some(&Selection::Rect(0, 1, 4, 1)), 4, 3).unwrap();
+        let outline = match &inverted {
+            Selection::Region {
+                outline_segments, ..
+            } => outline_segments.as_slice(),
+            _ => panic!("expected region"),
+        };
+        assert!(outline.contains(&(0, 2, 4, 2)));
+        assert_eq!(chain_outline_loops(outline).len(), 2);
     }
 
     #[test]
