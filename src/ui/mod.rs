@@ -13,13 +13,13 @@ mod widgets;
 pub use theme::{apply_theme, ThemeColors};
 
 use crate::assets_embed::{install_fonts, IconAtlas};
-use crate::document::{straight_to_premul, Document, HistoryRestore, ScaleFilter};
+use crate::document::{Document, ScaleFilter};
 use crate::palette::parse_palette_bytes;
 use crate::recovery::RecoveryEntry;
 use crate::selection::Selection;
 use crate::settings::{self, ColorTheme};
 use crate::state::{AppState, FloatingSelection, LiveFilterBackup};
-use crate::tools::{copy_rect, copy_region_selection, ToolKind};
+use crate::tools::{copy_rect, copy_region_selection, DirtyRect, ToolKind};
 use crate::updater::{self, UpdateApplyResult, UpdateCheckResult};
 use color_panel::{ColorPanelAction, ColorPanelState};
 use dialogs::{
@@ -31,11 +31,12 @@ use io::{
     paste_premul_from_clipboard, IoEvent, IoManager,
 };
 use layers_panel::{execute_delete_layer, LayersAction, LayersPanelState};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use top_bar::TopBarAction;
 
-const TOAST_SECS: f32 = 2.4;
+const TOAST_DURATION: Duration = Duration::from_millis(2400);
 #[cfg(not(test))]
 const AUTOSAVE_SECS: u64 = 30;
 const SIDEBAR_MIN_W: f32 = 196.0;
@@ -49,7 +50,22 @@ struct ClosedTab {
     zoom: f64,
     pan_x: f64,
     pan_y: f64,
+    bytes: usize,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LiveFilterSpec {
+    BrightnessContrast { brightness: f32, contrast: f32 },
+    HueSaturation { hue: f32, saturation: f32, lightness: f32 },
+    GaussianBlur { radius: f32 },
+}
+
+static CSD_BORDER_LAYER_ID: std::sync::LazyLock<egui::LayerId> = std::sync::LazyLock::new(|| {
+    egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("csd_window_border"),
+    )
+});
 
 type PastePayload = Option<(i32, i32, Vec<u8>)>;
 
@@ -79,10 +95,15 @@ pub struct WoolyApp {
     pending_paste: Option<PendingPaste>,
     #[cfg(not(test))]
     last_autosave_check: Instant,
-    toast: Option<(String, Instant)>,
+    #[cfg(not(test))]
+    autosave_repaint_scheduled: bool,
+    live_filter_preview_spec: Option<LiveFilterSpec>,
+    live_filter_preview_bounds: Option<DirtyRect>,
+    live_filter_preview_applied: bool,
+    toast: Option<(Cow<'static, str>, Instant)>,
     allow_close: bool,
     pending_update: Option<crate::updater::UpdateInfo>,
-    closed_tabs: Vec<ClosedTab>,
+    closed_tabs: std::collections::VecDeque<ClosedTab>,
     recent_dirty: bool,
     magic_select_seq: u64,
     theme_applied: bool,
@@ -104,12 +125,8 @@ impl WoolyApp {
         let mut app = Self::from_parts(state, theme, open_paths, true);
         let recovered = crate::recovery::load_recovery_manifest(&crate::recovery::recovery_dir());
         if !recovered.is_empty() {
-            let entries = recovered
-                .iter()
-                .map(|e| (e.tab_id, e.title.clone(), e.original_path.clone()))
-                .collect();
             app.pending_recovery = recovered;
-            app.modal = Some(ModalDialog::CrashRecovery { entries });
+            app.show_crash_recovery_modal();
         }
         if app.modal.is_none() {
             if let Some(log) = take_windows_update_failure_log() {
@@ -128,11 +145,7 @@ impl WoolyApp {
     /// Construct without an eframe window, for `egui_kittest`.
     #[cfg(test)]
     pub fn new_for_test(state: AppState) -> Self {
-        let theme = match state.color_theme {
-            ColorTheme::Light => ThemeColors::light(),
-            _ => ThemeColors::dark(),
-        };
-        Self::from_parts(state, theme, Vec::new(), false)
+        Self::from_parts(state, ThemeColors::dark(), Vec::new(), false)
     }
 
     fn from_parts(
@@ -162,10 +175,15 @@ impl WoolyApp {
             pending_paste: None,
             #[cfg(not(test))]
             last_autosave_check: Instant::now(),
+            #[cfg(not(test))]
+            autosave_repaint_scheduled: false,
+            live_filter_preview_spec: None,
+            live_filter_preview_bounds: None,
+            live_filter_preview_applied: false,
             toast: None,
             allow_close: false,
             pending_update: None,
-            closed_tabs: Vec::new(),
+            closed_tabs: std::collections::VecDeque::new(),
             recent_dirty: false,
             magic_select_seq: 0,
             theme_applied,
@@ -175,24 +193,21 @@ impl WoolyApp {
 
     fn sync_theme(&mut self, ctx: &egui::Context) {
         let next = resolve_theme(ctx, self.state.color_theme);
-        if !self.theme_applied
-            || next.dark != self.theme.dark
-            || next.bg_base != self.theme.bg_base
-        {
+        if !self.theme_applied || next.dark != self.theme.dark {
             self.theme = next;
             apply_theme(ctx, &self.theme);
             self.theme_applied = true;
         }
     }
 
-    fn show_toast(&mut self, message: impl Into<String>) {
+    fn show_toast(&mut self, message: impl Into<Cow<'static, str>>) {
         self.toast = Some((message.into(), Instant::now()));
     }
 
     fn active_toast(&self) -> Option<&str> {
         self.toast.as_ref().and_then(|(msg, at)| {
-            if at.elapsed() < Duration::from_secs_f32(TOAST_SECS) {
-                Some(msg.as_str())
+            if at.elapsed() < TOAST_DURATION {
+                Some(msg.as_ref())
             } else {
                 None
             }
@@ -206,17 +221,13 @@ impl WoolyApp {
         self.modal = Some(modal);
     }
 
-    fn crash_recovery_entries(&self) -> Vec<(u64, String, Option<PathBuf>)> {
-        self.pending_recovery
+    fn show_crash_recovery_modal(&mut self) {
+        let entries = self
+            .pending_recovery
             .iter()
             .map(|e| (e.tab_id, e.title.clone(), e.original_path.clone()))
-            .collect()
-    }
-
-    fn show_crash_recovery_modal(&mut self) {
-        self.cancel_live_filter();
-        let entries = self.crash_recovery_entries();
-        self.modal = Some(ModalDialog::CrashRecovery { entries });
+            .collect();
+        self.replace_modal(ModalDialog::CrashRecovery { entries });
     }
 
     fn begin_unsaved_queue(&mut self, queue: Vec<u64>, quit_after: bool) {
@@ -226,12 +237,12 @@ impl WoolyApp {
     }
 
     fn show_unsaved_modal(&mut self) {
-        self.cancel_live_filter();
         if self.unsaved_queue.is_empty() {
+            self.cancel_live_filter();
             self.modal = None;
             return;
         }
-        self.modal = Some(ModalDialog::UnsavedChanges {
+        self.replace_modal(ModalDialog::UnsavedChanges {
             tab_queue: self.unsaved_queue.clone(),
             quit_after: self.unsaved_quit_after,
         });
@@ -340,27 +351,42 @@ impl WoolyApp {
         self.handle_dropped_files(&ctx);
         self.handle_window_close(&ctx);
         self.poll_io(&ctx);
-        self.poll_pending_paste(&ctx);
+        self.poll_pending_paste();
         #[cfg(not(test))]
         self.tick_autosave(&ctx);
 
         if self.modal.is_none() {
-            let prev_tab = consume_key_logical_or_physical(
-                &ctx,
-                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                egui::Key::Tab,
-            );
-            let next_tab = !prev_tab
-                && consume_key_logical_or_physical(
+            let tab_shortcut_pressed = ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key: egui::Key::Tab,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.command || modifiers.ctrl || modifiers.mac_cmd
+                    )
+                })
+            });
+            if tab_shortcut_pressed {
+                let prev_tab = consume_key_logical_or_physical(
                     &ctx,
-                    egui::Modifiers::COMMAND,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                     egui::Key::Tab,
                 );
-            if prev_tab || next_tab {
-                if let Some(focused) = ctx.memory(|m| m.focused()) {
-                    ctx.memory_mut(|m| m.surrender_focus(focused));
+                let next_tab = !prev_tab
+                    && consume_key_logical_or_physical(
+                        &ctx,
+                        egui::Modifiers::COMMAND,
+                        egui::Key::Tab,
+                    );
+                if prev_tab || next_tab {
+                    if let Some(focused) = ctx.memory(|m| m.focused()) {
+                        ctx.memory_mut(|m| m.surrender_focus(focused));
+                    }
+                    self.cycle_tab(if prev_tab { -1 } else { 1 });
                 }
-                self.cycle_tab(if prev_tab { -1 } else { 1 });
             }
         }
 
@@ -369,18 +395,32 @@ impl WoolyApp {
         if !shortcuts_blocked {
             self.handle_shortcuts(&ctx);
         }
-        self.handle_csd_resize(&ctx, self.modal.is_some());
+        let (maximized, hover_pos, primary_pressed) = ctx.input(|i| {
+            (
+                i.viewport().maximized.unwrap_or(false),
+                i.pointer.hover_pos(),
+                i.pointer.primary_pressed(),
+            )
+        });
+        let content_rect = ctx.content_rect();
+        self.handle_csd_resize(
+            &ctx,
+            self.modal.is_some(),
+            maximized,
+            content_rect,
+            hover_pos,
+            primary_pressed,
+        );
 
         let theme = self.theme;
         let mut actions = Vec::new();
 
         egui::Panel::top("tab_strip")
             .exact_size(38.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.bg_base)
-                    .inner_margin(egui::Margin::symmetric(8, 5)),
-            )
+            .frame(widgets::panel_frame(
+                &theme,
+                egui::Margin::symmetric(8, 5),
+            ))
             .show(ui, |ui| {
                 top_bar::show_tab_strip(
                     ui,
@@ -397,11 +437,7 @@ impl WoolyApp {
             let resp = egui::Panel::left("sidebar")
                 .resizable(false)
                 .exact_size(left_w)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme.bg_base)
-                        .inner_margin(egui::Margin::same(8)),
-                )
+                .frame(widgets::panel_frame(&theme, egui::Margin::same(8)))
                 .show(ui, |ui| {
                     match self.color_panel.show_color_panel(
                         ui,
@@ -448,11 +484,7 @@ impl WoolyApp {
             let resp = egui::Panel::right("layers")
                 .resizable(false)
                 .exact_size(right_w)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme.bg_base)
-                        .inner_margin(egui::Margin::same(8)),
-                )
+                .frame(widgets::panel_frame(&theme, egui::Margin::same(8)))
                 .show(ui, |ui| {
                     layers_action = self.layers_panel.show_layers_panel(
                         ui,
@@ -482,11 +514,7 @@ impl WoolyApp {
         }
 
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.bg_base)
-                    .inner_margin(egui::Margin::same(8)),
-            )
+            .frame(widgets::panel_frame(&theme, egui::Margin::same(8)))
             .show(ui, |ui| {
                 widgets::workspace_card_frame(&theme).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
@@ -602,14 +630,13 @@ impl WoolyApp {
                         egui::UiBuilder::new().max_rect(hud_rect.shrink2(egui::vec2(8.0, 2.0))),
                         |ui| {
                             ui.horizontal_centered(|ui| {
-                                let toast = self.active_toast().map(str::to_owned);
                                 top_bar::show_status_hud(
                                     ui,
                                     &self.state,
                                     &self.io,
                                     &theme,
                                     self.cursor_doc_pos,
-                                    toast.as_deref(),
+                                    self.active_toast(),
                                 );
                             });
                         },
@@ -633,37 +660,40 @@ impl WoolyApp {
         }
 
         if let Some((_, at)) = self.toast.as_ref() {
-            ctx.request_repaint_after(Duration::from_secs_f32(TOAST_SECS).saturating_sub(at.elapsed()));
+            ctx.request_repaint_after(TOAST_DURATION.saturating_sub(at.elapsed()));
         }
-        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-            let border = ctx.content_rect();
-            ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::unique("csd_window_border"),
-            ))
-            .rect_stroke(
-                border,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(1.0, theme.border_subtle),
-                egui::StrokeKind::Inside,
-            );
+        if !maximized {
+            ctx.layer_painter(*CSD_BORDER_LAYER_ID)
+                .rect_stroke(
+                    content_rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(1.0, theme.border_subtle),
+                    egui::StrokeKind::Inside,
+                );
         }
 
     }
 
-    fn handle_csd_resize(&self, ctx: &egui::Context, modal_open: bool) {
+    fn handle_csd_resize(
+        &self,
+        ctx: &egui::Context,
+        modal_open: bool,
+        maximized: bool,
+        rect: egui::Rect,
+        hover_pos: Option<egui::Pos2>,
+        primary_pressed: bool,
+    ) {
         if modal_open
-            || ctx.input(|i| i.viewport().maximized.unwrap_or(false))
+            || maximized
             || self.state.brush_stroke_in_progress
             || self.state.active_drag_tool.is_some()
             || canvas::CanvasViewState::has_active_draft(&self.state)
         {
             return;
         }
-        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        let Some(pos) = hover_pos else {
             return;
         };
-        let rect = ctx.content_rect();
         if !rect.is_positive() {
             return;
         }
@@ -688,7 +718,7 @@ impl WoolyApp {
         if let Some((resize_dir, cursor)) = dir {
             if !ctx.egui_is_using_pointer() {
                 ctx.set_cursor_icon(cursor);
-                if ctx.input(|i| i.pointer.primary_pressed()) {
+                if primary_pressed {
                     ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
                 }
             }
@@ -697,7 +727,7 @@ impl WoolyApp {
 
     fn expire_toast(&mut self) {
         if let Some((_, at)) = &self.toast {
-            if at.elapsed() >= Duration::from_secs_f32(TOAST_SECS) {
+            if at.elapsed() >= TOAST_DURATION {
                 self.toast = None;
             }
         }
@@ -709,18 +739,45 @@ impl WoolyApp {
         }
         let paths = std::mem::take(&mut self.pending_open_paths);
         for path in paths {
-            self.io.spawn_load_file(ctx.clone(), path);
+            self.open_path_or_focus_existing(ctx, path);
+        }
+    }
+
+    fn find_open_tab_by_exact_path(&self, path: &std::path::Path) -> Option<u64> {
+        self.state.tabs.iter().find_map(|slot| {
+            let tab_path = match slot.inactive.as_ref() {
+                Some(d) => d.doc.path.as_deref(),
+                None => self.state.doc.path.as_deref(),
+            };
+            (tab_path == Some(path)).then_some(slot.id)
+        })
+    }
+
+    fn open_path_or_focus_existing(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if let Some(existing) = self.find_open_tab_by_exact_path(&path) {
+            self.cancel_live_filter();
+            self.layers_panel.flush_pending_edits(&mut self.state);
+            self.switch_to_tab(existing);
+            return;
+        }
+        self.io.spawn_load_file(ctx.clone(), path);
+    }
+
+    fn switch_to_tab(&mut self, id: u64) {
+        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        if self.state.switch_to_tab(id) {
+            self.canvas.invalidate_textures();
         }
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
         for file in dropped {
             let path = egui::DroppedFile::path(file.as_ref()).to_path_buf();
             if path.as_os_str().is_empty() {
                 continue;
             }
-            self.io.spawn_load_file(ctx.clone(), path);
+            self.open_path_or_focus_existing(ctx, path);
         }
     }
 
@@ -752,35 +809,42 @@ impl WoolyApp {
             self.begin_unsaved_queue(dirty, true);
             return;
         }
-        self.cancel_live_filter();
         self.allow_close = true;
-        #[cfg(not(test))]
-        crate::recovery::clear_recovery_dir(&crate::recovery::recovery_dir());
-        settings::persist(&self.state);
     }
 
     #[cfg(not(test))]
     fn tick_autosave(&mut self, ctx: &egui::Context) {
-        let any_dirty = self
-            .state
-            .tab_ids()
-            .into_iter()
-            .any(|id| self.state.tab_needs_save_prompt(id));
-        if any_dirty {
-            ctx.request_repaint_after(Duration::from_secs(AUTOSAVE_SECS));
-        }
         if self.last_autosave_check.elapsed() < Duration::from_secs(AUTOSAVE_SECS) {
+            if !self.autosave_repaint_scheduled
+                && self
+                    .state
+                    .tabs
+                    .iter()
+                    .any(|slot| tab_slot_needs_save_prompt(&self.state, slot))
+            {
+                ctx.request_repaint_after(Duration::from_secs(AUTOSAVE_SECS));
+                self.autosave_repaint_scheduled = true;
+            }
             return;
         }
         self.last_autosave_check = Instant::now();
+        self.autosave_repaint_scheduled = false;
         let dir = crate::recovery::recovery_dir();
-        for tab_id in self.state.tab_ids() {
-            if !self.state.tab_needs_save_prompt(tab_id) {
+        let mut still_dirty = false;
+        for slot in &self.state.tabs {
+            let (modified, floating, rev) = match slot.inactive.as_ref() {
+                Some(d) => (d.modified, d.floating.is_some(), d.save_revision),
+                None => (
+                    self.state.modified,
+                    self.state.floating.is_some(),
+                    self.state.save_revision,
+                ),
+            };
+            if !modified && !floating {
                 continue;
             }
-            let Some(rev) = self.state.tab_save_revision(tab_id) else {
-                continue;
-            };
+            still_dirty = true;
+            let tab_id = slot.id;
             if self.state.autosaved_revisions.get(&tab_id) == Some(&rev) {
                 continue;
             }
@@ -791,9 +855,16 @@ impl WoolyApp {
             self.io
                 .spawn_recovery_write(ctx.clone(), dir.clone(), tab_id, rev, doc, title);
         }
+        if still_dirty {
+            ctx.request_repaint_after(Duration::from_secs(AUTOSAVE_SECS));
+            self.autosave_repaint_scheduled = true;
+        }
     }
 
     fn cancel_live_filter(&mut self) {
+        self.live_filter_preview_spec = None;
+        self.live_filter_preview_bounds = None;
+        self.live_filter_preview_applied = false;
         if let Some(backup) = self.state.live_filter_backup.take() {
             if backup.tab_id == self.state.active_tab_id {
                 if let Some(layer) = self.state.doc.layers.get_mut(backup.layer_index) {
@@ -817,11 +888,15 @@ impl WoolyApp {
             return;
         }
         self.cancel_live_filter();
+        self.dispatch_layers_action(action);
+    }
+
+    fn dispatch_layers_action(&mut self, action: LayersAction) {
         match action {
             LayersAction::None => {}
             LayersAction::CommitFloatingFirst(next) => {
                 if self.commit_floating_or_warn() {
-                    self.handle_layers_action(*next);
+                    self.dispatch_layers_action(*next);
                 }
             }
             LayersAction::AddLayer => {
@@ -858,9 +933,7 @@ impl WoolyApp {
             LayersAction::MergeDownAt(idx) => {
                 if self.commit_floating_or_warn() && idx < self.state.doc.layers.len() {
                     self.state.doc.active_layer = idx;
-                    if self.state.merge_down_undoable(idx) {
-                        self.canvas.invalidate_textures();
-                    }
+                    self.state.merge_down_undoable(idx);
                 }
             }
             LayersAction::MoveLayer { from, to } => {
@@ -880,38 +953,49 @@ impl WoolyApp {
                 });
             }
             LayersAction::ClearLayer(idx) => {
-                if self.commit_floating_or_warn() {
-                    if self.state.doc.layers.get(idx).is_some_and(|l| l.locked) {
-                        self.show_toast("Layer is locked");
-                    } else {
-                        self.state.clear_layer_undoable(idx);
-                    }
+                if self.commit_floating_or_warn() && !self.layer_locked_warn(idx) {
+                    self.state.clear_layer_undoable(idx);
                 }
             }
             LayersAction::MergeVisible => {
-                if self.commit_floating_or_warn() && self.state.merge_visible_undoable() {
-                    self.canvas.invalidate_textures();
+                if self.commit_floating_or_warn() {
+                    self.state.merge_visible_undoable();
                 }
             }
             LayersAction::FlattenImage => {
-                if self.commit_floating_or_warn() && self.state.flatten_visible_undoable() {
-                    self.canvas.invalidate_textures();
+                if self.commit_floating_or_warn() {
+                    self.state.flatten_visible_undoable();
                 }
             }
-            LayersAction::FlipLayerX(idx) => self.run_layer_transform(idx, |s, i| s.flip_layer_x_undoable(i)),
-            LayersAction::FlipLayerY(idx) => self.run_layer_transform(idx, |s, i| s.flip_layer_y_undoable(i)),
-            LayersAction::RotateLayerCw(idx) => self.run_layer_transform(idx, |s, i| s.rotate_layer_90_cw_undoable(i)),
-            LayersAction::RotateLayerCcw(idx) => self.run_layer_transform(idx, |s, i| s.rotate_layer_90_ccw_undoable(i)),
-            LayersAction::RotateLayer180(idx) => self.run_layer_transform(idx, |s, i| s.rotate_layer_180_undoable(i)),
+            LayersAction::FlipLayerX(idx) => {
+                self.run_layer_transform(idx, |s, i| s.flip_layer_x_undoable(i))
+            }
+            LayersAction::FlipLayerY(idx) => {
+                self.run_layer_transform(idx, |s, i| s.flip_layer_y_undoable(i))
+            }
+            LayersAction::RotateLayerCw(idx) => {
+                self.run_layer_transform(idx, |s, i| s.rotate_layer_90_cw_undoable(i))
+            }
+            LayersAction::RotateLayerCcw(idx) => {
+                self.run_layer_transform(idx, |s, i| s.rotate_layer_90_ccw_undoable(i))
+            }
+            LayersAction::RotateLayer180(idx) => {
+                self.run_layer_transform(idx, |s, i| s.rotate_layer_180_undoable(i))
+            }
+        }
+    }
+
+    fn layer_locked_warn(&mut self, idx: usize) -> bool {
+        if self.state.doc.layers.get(idx).is_some_and(|l| l.locked) {
+            self.show_toast("Layer is locked");
+            true
+        } else {
+            false
         }
     }
 
     fn run_layer_transform(&mut self, idx: usize, op: impl FnOnce(&mut AppState, usize) -> bool) {
-        if !self.commit_floating_or_warn() {
-            return;
-        }
-        if self.state.doc.layers.get(idx).is_some_and(|l| l.locked) {
-            self.show_toast("Layer is locked");
+        if !self.commit_floating_or_warn() || self.layer_locked_warn(idx) {
             return;
         }
         op(&mut self.state, idx);
@@ -919,9 +1003,10 @@ impl WoolyApp {
 
     fn dirty_tab_ids(&self) -> Vec<u64> {
         self.state
-            .tab_ids()
-            .into_iter()
-            .filter(|id| self.state.tab_needs_save_prompt(*id))
+            .tabs
+            .iter()
+            .filter(|slot| tab_slot_needs_save_prompt(&self.state, slot))
+            .map(|slot| slot.id)
             .collect()
     }
 
@@ -931,7 +1016,7 @@ impl WoolyApp {
             match event {
                 IoEvent::OpenPicked(paths) => {
                     for path in paths {
-                        self.io.spawn_load_file(ctx.clone(), path);
+                        self.open_path_or_focus_existing(ctx, path);
                     }
                 }
                 IoEvent::DocumentLoaded {
@@ -1009,26 +1094,14 @@ impl WoolyApp {
                                 }
                                 self.show_unsaved_modal();
                             } else {
-                                self.close_tab_now(tab_id);
-                                self.unsaved_queue.retain(|&id| id != tab_id);
-                                if quit_after || self.unsaved_quit_after {
-                                    self.try_quit(ctx);
-                                } else {
-                                    self.continue_unsaved_queue(ctx);
-                                }
+                                self.finish_saved_close(ctx, tab_id, quit_after, !unchanged);
                             }
                         } else if quit_after {
                             self.try_quit(ctx);
                         } else if self.unsaved_queue.first() == Some(&tab_id)
                             && !self.state.tab_needs_save_prompt(tab_id)
                         {
-                            self.close_tab_now(tab_id);
-                            self.unsaved_queue.retain(|&id| id != tab_id);
-                            if self.unsaved_quit_after {
-                                self.try_quit(ctx);
-                            } else {
-                                self.continue_unsaved_queue(ctx);
-                            }
+                            self.finish_saved_close(ctx, tab_id, false, !unchanged);
                         } else if self.pending_update.is_some()
                             && !self.io.has_in_flight_saves()
                             && self.modal.is_none()
@@ -1052,8 +1125,8 @@ impl WoolyApp {
                         });
                     }
                 },
-                IoEvent::PaletteImportPicked { path, bytes } => match bytes {
-                    Ok(raw) => match parse_palette_bytes(&raw) {
+                IoEvent::PaletteImportPicked { path, bytes } => {
+                    match bytes.and_then(|raw| parse_palette_bytes(&raw)) {
                         Ok(colors) => {
                             let name = path
                                 .file_stem()
@@ -1069,14 +1142,8 @@ impl WoolyApp {
                                 message: err,
                             });
                         }
-                    },
-                    Err(err) => {
-                        self.replace_modal(ModalDialog::Alert {
-                            title: "Could not import palette".into(),
-                            message: err,
-                        });
                     }
-                },
+                }
                 IoEvent::PaletteExportPathPicked {
                     path,
                     suggested_name,
@@ -1114,31 +1181,21 @@ impl WoolyApp {
                                 jpeg_quality,
                             },
                         });
-                    } else if let Some(doc) =
-                        clone_tab_doc_with_floating_committed(&self.state, tab_id)
-                    {
-                        self.io
-                            .spawn_export_document(ctx.clone(), doc, path, jpeg_quality);
+                    } else {
+                        self.spawn_export_for_tab(ctx, tab_id, path, jpeg_quality);
                     }
                 }
-                IoEvent::DocumentExported { path, result } => match result {
-                    Ok(()) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("image");
-                        self.show_toast(format!("Exported ({name})"));
-                    }
-                    Err(err) => {
-                        self.pending_quit = false;
-                        self.replace_modal(ModalDialog::Alert {
-                            title: "Could not export image".into(),
-                            message: err,
-                        });
-                    }
-                },
+                IoEvent::DocumentExported { path, result } => {
+                    self.finish_export_event(
+                        &path,
+                        result,
+                        "Exported",
+                        "image",
+                        "Could not export image",
+                    );
+                }
                 IoEvent::RecoverySaved { tab_id, revision } => {
-                    self.state.autosaved_revisions.insert(tab_id, revision);
+                    self.record_recovery_saved(tab_id, revision);
                 }
                 IoEvent::MagicSelectDone {
                     seq,
@@ -1175,22 +1232,15 @@ impl WoolyApp {
                         }
                     }
                 }
-                IoEvent::PaletteExportDone { path, result } => match result {
-                    Ok(()) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("palette");
-                        self.show_toast(format!("Palette exported ({name})"));
-                    }
-                    Err(err) => {
-                        self.pending_quit = false;
-                        self.replace_modal(ModalDialog::Alert {
-                            title: "Could not export palette".into(),
-                            message: err,
-                        });
-                    }
-                },
+                IoEvent::PaletteExportDone { path, result } => {
+                    self.finish_export_event(
+                        &path,
+                        result,
+                        "Palette exported",
+                        "palette",
+                        "Could not export palette",
+                    );
+                }
                 IoEvent::UpdateCheckDone { result, silent } => {
                     if silent {
                         if let Ok(UpdateCheckResult::UpdateAvailable(info)) = result {
@@ -1217,24 +1267,18 @@ impl WoolyApp {
                 }
                 IoEvent::UpdateApplyDone(result) => match result {
                     Ok(UpdateApplyResult::ReadyToRelaunch { exe, args }) => {
-                        settings::persist(&self.state);
                         if let Err(err) = updater::spawn_relaunch_helper(&exe, &args) {
-                            self.replace_modal(ModalDialog::Update(UpdateDialogState::Error(
-                                err.to_string(),
-                            )));
+                            self.show_update_error(err.to_string());
                         } else {
                             self.pending_relaunch = true;
                             self.try_quit(ctx);
                         }
                     }
                     Ok(UpdateApplyResult::ExitForWindowsReplace) => {
-                        settings::persist(&self.state);
                         self.pending_relaunch = true;
                         self.try_quit(ctx);
                     }
-                    Err(err) => {
-                        self.replace_modal(ModalDialog::Update(UpdateDialogState::Error(err)));
-                    }
+                    Err(err) => self.show_update_error(err),
                 },
             }
         }
@@ -1243,7 +1287,6 @@ impl WoolyApp {
             && self.modal.is_none()
             && self.unsaved_queue.is_empty()
         {
-            self.pending_quit = false;
             self.try_quit(ctx);
         }
         if self.recent_dirty && self.io.pending_load_count() == 0 {
@@ -1252,12 +1295,23 @@ impl WoolyApp {
         }
     }
 
-    fn poll_pending_paste(&mut self, ctx: &egui::Context) {
+    fn record_recovery_saved(&mut self, tab_id: u64, revision: u64) {
+        if self.state.tabs.iter().any(|slot| slot.id == tab_id) {
+            self.state.autosaved_revisions.insert(tab_id, revision);
+        }
+    }
+
+    fn poll_pending_paste(&mut self) {
         let Some(pending) = self.pending_paste.as_ref() else {
             return;
         };
-        let Ok((fallback, result)) = pending.rx.try_recv() else {
-            return;
+        let (fallback, result) = match pending.rx.try_recv() {
+            Ok(value) => value,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_paste = None;
+                return;
+            }
         };
         let as_new_layer = pending.as_new_layer;
         self.pending_paste = None;
@@ -1272,31 +1326,27 @@ impl WoolyApp {
         } else {
             self.finish_paste(w, h, premul);
         }
-        ctx.request_repaint();
     }
 
     fn adopt_loaded_document(&mut self, doc: Document) {
-        if let Some(path) = doc.path.as_deref() {
-            if let Some(existing) = self.state.find_tab_by_path(path) {
-                self.cancel_live_filter();
-                self.layers_panel.flush_pending_edits(&mut self.state);
-                canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
-                if self.state.switch_to_tab(existing) {
-                    self.canvas.invalidate_textures();
-                }
-                return;
-            }
-        }
         self.cancel_live_filter();
         self.layers_panel.flush_pending_edits(&mut self.state);
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        if let Some(path) = doc.path.as_deref() {
+            let existing = self
+                .find_open_tab_by_exact_path(path)
+                .or_else(|| self.state.find_tab_by_path(path));
+            if let Some(existing) = existing {
+                self.switch_to_tab(existing);
+                return;
+            }
+        }
         if self.state.can_reuse_active_pristine_tab() {
             self.state.replace_active_tab_document(doc, false, false);
         } else {
             self.state.add_tab(doc, false, false, true);
         }
         self.canvas.invalidate_textures();
-        self.state.active_tab_needs_fit = true;
     }
 
     fn should_warn_flatten_save(&self, tab_id: u64, path: &std::path::Path) -> bool {
@@ -1414,32 +1464,109 @@ impl WoolyApp {
         );
     }
 
+    fn spawn_export_for_tab(
+        &mut self,
+        ctx: &egui::Context,
+        tab_id: u64,
+        path: PathBuf,
+        jpeg_quality: u8,
+    ) {
+        if let Some(doc) = clone_tab_doc_with_floating_committed(&self.state, tab_id) {
+            self.io
+                .spawn_export_document(ctx.clone(), doc, path, jpeg_quality);
+        }
+    }
+
+    fn finish_export_event(
+        &mut self,
+        path: &std::path::Path,
+        result: Result<(), String>,
+        verb: &str,
+        fallback_name: &str,
+        error_title: &str,
+    ) {
+        match result {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(fallback_name);
+                self.show_toast(format!("{verb} ({name})"));
+            }
+            Err(err) => {
+                self.pending_quit = false;
+                self.replace_modal(ModalDialog::Alert {
+                    title: error_title.into(),
+                    message: err,
+                });
+            }
+        }
+    }
+
+    fn show_update_error(&mut self, message: String) {
+        self.replace_modal(ModalDialog::Update(UpdateDialogState::Error(message)));
+    }
+
+    fn begin_update_download(&mut self, ctx: &egui::Context, info: crate::updater::UpdateInfo) {
+        self.replace_modal(ModalDialog::Update(UpdateDialogState::Downloading {
+            version: info.version.to_string(),
+        }));
+        self.io.spawn_download_and_apply_update(ctx.clone(), info);
+    }
+
+    fn finish_saved_close(
+        &mut self,
+        ctx: &egui::Context,
+        tab_id: u64,
+        quit_after: bool,
+        remove_recovery: bool,
+    ) {
+        self.close_tab_now_inner(tab_id, remove_recovery);
+        self.unsaved_queue.retain(|&id| id != tab_id);
+        if quit_after || self.unsaved_quit_after {
+            self.try_quit(ctx);
+        } else {
+            self.continue_unsaved_queue(ctx);
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let (shift, alt, command_or_ctrl) = ctx.input(|i| {
+        let shortcuts_blocked = self.state.brush_stroke_in_progress
+            || self.state.floating_drag.is_some()
+            || !self.state.lasso_points.is_empty()
+            || self.state.shape_drag_preview.is_some();
+        if shortcuts_blocked {
+            return;
+        }
+        let (shift, alt, command_or_ctrl, has_key_or_text) = ctx.input(|i| {
             (
                 i.modifiers.shift,
                 i.modifiers.alt,
                 i.modifiers.command || i.modifiers.ctrl,
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)
+                    )
+                }),
             )
         });
-        let _ = (alt, command_or_ctrl);
-
-        let shortcuts_blocked = self.modal.is_some()
-            || self.state.brush_stroke_in_progress
-            || self.state.floating_drag.is_some()
-            || self.state.crop_draft.is_some()
-            || self.state.text_draft.is_some()
-            || self.state.curve_draft.is_some()
-            || self.state.polygon_draft.is_some()
-            || !self.state.lasso_points.is_empty()
-            || self.state.shape_drag_preview.is_some();
-        if shortcuts_blocked {
+        if !has_key_or_text {
             return;
         }
 
         let consume = |key: egui::Key, modifiers: egui::Modifiers| {
             consume_key_logical_or_physical(ctx, modifiers, key)
         };
+
+        if canvas::CanvasViewState::has_active_draft(&self.state) {
+            if consume(egui::Key::Enter, egui::Modifiers::NONE) {
+                self.commit_active_draft();
+            } else if consume(egui::Key::Escape, egui::Modifiers::NONE) {
+                self.cancel_active_draft();
+            }
+            return;
+        }
 
         if consume(egui::Key::N, egui::Modifiers::COMMAND) && !shift {
             self.handle_top_bar_action(ctx, TopBarAction::NewTab);
@@ -1500,40 +1627,17 @@ impl WoolyApp {
         {
             self.handle_top_bar_action(ctx, TopBarAction::Delete);
         }
-        if consume(egui::Key::Enter, egui::Modifiers::NONE) {
-            if self.state.floating.is_some() {
-                if !canvas::CanvasViewState::commit_floating(&mut self.state)
-                    && self.state.active_layer_locked()
-                {
-                    self.show_toast("Layer is locked");
-                }
-            } else if self.state.curve_draft.is_some() {
-                if !canvas::CanvasViewState::commit_curve_draft(&mut self.state)
-                    && self.state.active_layer_locked()
-                {
-                    self.show_toast("Layer is locked");
-                }
-            } else if self.state.polygon_draft.is_some() {
-                if !canvas::CanvasViewState::commit_polygon_draft(&mut self.state)
-                    && self.state.active_layer_locked()
-                {
-                    self.show_toast("Layer is locked");
-                }
-            } else if self.state.crop_draft.is_some()
-                && canvas::CanvasViewState::apply_crop_draft(&mut self.state)
-            {
-                self.canvas.invalidate_textures();
-            }
+        if consume(egui::Key::Enter, egui::Modifiers::NONE)
+            && self.state.floating.is_some()
+            && !canvas::CanvasViewState::commit_floating(&mut self.state)
+            && self.state.active_layer_locked()
+        {
+            self.show_toast("Layer is locked");
         }
-        if consume(egui::Key::Escape, egui::Modifiers::NONE) {
-            if !canvas::CanvasViewState::cancel_text_draft(&mut self.state)
-                && !canvas::CanvasViewState::cancel_curve_draft(&mut self.state)
-                && !canvas::CanvasViewState::cancel_polygon_draft(&mut self.state)
-                && !canvas::CanvasViewState::cancel_crop_draft(&mut self.state)
-                && !canvas::CanvasViewState::cancel_floating(&mut self.state)
-            {
-                canvas::CanvasViewState::deselect(&mut self.state);
-            }
+        if consume(egui::Key::Escape, egui::Modifiers::NONE)
+            && !canvas::CanvasViewState::cancel_floating(&mut self.state)
+        {
+            canvas::CanvasViewState::deselect(&mut self.state);
         }
 
         if consume(egui::Key::Equals, egui::Modifiers::COMMAND)
@@ -1584,32 +1688,82 @@ impl WoolyApp {
         }
     }
 
+    fn commit_active_draft(&mut self) {
+        if self.state.floating.is_some() {
+            if !canvas::CanvasViewState::commit_floating(&mut self.state)
+                && self.state.active_layer_locked()
+            {
+                self.show_toast("Layer is locked");
+            }
+        } else if self.state.curve_draft.is_some() {
+            if !canvas::CanvasViewState::commit_curve_draft(&mut self.state)
+                && self.state.active_layer_locked()
+            {
+                self.show_toast("Layer is locked");
+            }
+        } else if self.state.polygon_draft.is_some() {
+            if !canvas::CanvasViewState::commit_polygon_draft(&mut self.state)
+                && self.state.active_layer_locked()
+            {
+                self.show_toast("Layer is locked");
+            }
+        } else if self.state.text_draft.is_some() {
+            if !canvas::CanvasViewState::commit_text_draft(&mut self.state)
+                && self.state.active_layer_locked()
+            {
+                self.show_toast("Layer is locked");
+            }
+        } else if self.state.crop_draft.is_some()
+            && canvas::CanvasViewState::apply_crop_draft(&mut self.state)
+        {
+            self.canvas.invalidate_textures();
+        }
+    }
+
+    fn cancel_active_draft(&mut self) {
+        if !canvas::CanvasViewState::cancel_text_draft(&mut self.state)
+            && !canvas::CanvasViewState::cancel_curve_draft(&mut self.state)
+            && !canvas::CanvasViewState::cancel_polygon_draft(&mut self.state)
+            && !canvas::CanvasViewState::cancel_crop_draft(&mut self.state)
+        {
+            canvas::CanvasViewState::cancel_floating(&mut self.state);
+        }
+    }
+
     fn handle_tool_keybinds(&mut self, ctx: &egui::Context) -> bool {
-        let binds = self.state.tool_keybinds.clone();
-        for (tool, bound) in binds {
-            let Some(ch) = bound else {
-                continue;
-            };
-            let key_matched = char_to_egui_key(ch).is_some_and(|key| {
-                consume_key_logical_or_physical(ctx, egui::Modifiers::NONE, key)
-            });
-            let text_matched = ctx.input_mut(|i| {
-                let before = i.events.len();
+        let mut matched: Option<ToolKind> = None;
+        let binds = &self.state.tool_keybinds;
+        ctx.input_mut(|i| {
+            for &(tool, bound) in binds {
+                let Some(ch) = bound else {
+                    continue;
+                };
+                let key_matched = char_to_egui_key(ch)
+                    .is_some_and(|key| i.consume_key(egui::Modifiers::NONE, key));
+                let mut text_matched = false;
                 i.events.retain(|e| match e {
-                    egui::Event::Text(t) => !t
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.eq_ignore_ascii_case(&ch)),
+                    egui::Event::Text(t)
+                        if t.chars()
+                            .next()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(&ch)) =>
+                    {
+                        text_matched = true;
+                        false
+                    }
                     _ => true,
                 });
-                i.events.len() != before
-            });
-            if key_matched || text_matched {
-                canvas::CanvasViewState::switch_tool(&mut self.state, tool);
-                return true;
+                if key_matched || text_matched {
+                    matched = Some(tool);
+                    break;
+                }
             }
+        });
+        if let Some(tool) = matched {
+            canvas::CanvasViewState::switch_tool(&mut self.state, tool);
+            true
+        } else {
+            false
         }
-        false
     }
 
     fn nudge_brush_size(&mut self, grow: bool) {
@@ -1636,9 +1790,14 @@ impl WoolyApp {
         self.layers_panel.flush_pending_edits(&mut self.state);
         let idx = self.state.active_tab_index() as i32;
         let next = (idx + delta).rem_euclid(ids.len() as i32) as usize;
-        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
-        if self.state.switch_to_tab(ids[next]) {
-            self.canvas.invalidate_textures();
+        self.switch_to_tab(ids[next]);
+    }
+
+    fn mutate_floating(&mut self, f: impl FnOnce(&mut FloatingSelection)) {
+        if let Some(floating) = self.state.floating.as_mut() {
+            f(floating);
+            self.state.modified = true;
+            self.state.bump_floating_revision();
         }
     }
 
@@ -1651,7 +1810,17 @@ impl WoolyApp {
         {
             self.cancel_live_filter();
         }
-        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        if matches!(
+            &action,
+            TopBarAction::CommitActiveDraft
+                | TopBarAction::CancelActiveDraft
+                | TopBarAction::SwitchTool(_)
+                | TopBarAction::SelectTab(_)
+        ) {
+            canvas::finish_active_drag_only(&mut self.state);
+        } else {
+            canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
+        }
         match action {
             TopBarAction::NewTab => self.open_new_document_dialog(),
             TopBarAction::QuickNewTab => {
@@ -1662,7 +1831,7 @@ impl WoolyApp {
                     .spawn_open_dialog(ctx.clone(), initial_dialog_dir(&self.state));
             }
             TopBarAction::OpenRecent(path) => {
-                self.io.spawn_load_file(ctx.clone(), path);
+                self.open_path_or_focus_existing(ctx, path);
             }
             TopBarAction::ClearRecent => {
                 self.state.recent_files.clear();
@@ -1691,7 +1860,9 @@ impl WoolyApp {
             TopBarAction::SelectAll => canvas::CanvasViewState::select_all(&mut self.state),
             TopBarAction::Deselect => canvas::CanvasViewState::deselect(&mut self.state),
             TopBarAction::InvertSelection => {
-                canvas::CanvasViewState::invert_selection(&mut self.state);
+                if !canvas::CanvasViewState::invert_selection(&mut self.state) {
+                    self.show_toast("Layer is locked");
+                }
             }
             TopBarAction::Delete => {
                 if self.state.active_layer_locked() && self.state.floating.is_none() {
@@ -1709,14 +1880,10 @@ impl WoolyApp {
             TopBarAction::RotateCcw => self.transform_canvas(|doc| doc.rotate_90_ccw()),
             TopBarAction::Rotate180 => self.transform_canvas(|doc| doc.rotate_180()),
             TopBarAction::LayerAdd => {
-                if self.commit_floating_or_warn() {
-                    self.state.add_layer_above_active_undoable();
-                }
+                self.handle_layers_action(LayersAction::AddLayer);
             }
             TopBarAction::LayerDuplicate => {
-                if self.commit_floating_or_warn() {
-                    self.state.duplicate_active_layer_undoable();
-                }
+                self.handle_layers_action(LayersAction::DuplicateActive);
             }
             TopBarAction::LayerDelete => {
                 if self.state.active_layer_locked() {
@@ -1736,8 +1903,8 @@ impl WoolyApp {
                             }
                         })
                         .unwrap_or_default();
-                    self.replace_modal(ModalDialog::DeleteLayerConfirm {
-                        owner_tab_id: self.state.active_tab_id,
+                    self.handle_layers_action(LayersAction::RequestDeleteLayer {
+                        tab_id: self.state.active_tab_id,
                         layer_idx: idx,
                         layer_name: name,
                     });
@@ -1748,12 +1915,8 @@ impl WoolyApp {
                 self.handle_layers_action(LayersAction::ClearLayer(idx));
             }
             TopBarAction::LayerMergeDown => {
-                if self.commit_floating_or_warn() {
-                    let idx = self.state.doc.active_layer;
-                    if self.state.merge_down_undoable(idx) {
-                        self.canvas.invalidate_textures();
-                    }
-                }
+                let idx = self.state.doc.active_layer;
+                self.handle_layers_action(LayersAction::MergeDownAt(idx));
             }
             TopBarAction::LayerMergeVisible => {
                 self.handle_layers_action(LayersAction::MergeVisible);
@@ -1880,11 +2043,15 @@ impl WoolyApp {
                     initial_dialog_dir(&self.state),
                 );
             }
-            TopBarAction::ExportPalette => self.export_active_palette(ctx),
+            TopBarAction::ExportPalette => {
+                self.export_palette(ctx, self.state.palette_book.active);
+            }
             TopBarAction::SetTheme(theme) => {
-                self.state.color_theme = theme;
-                self.theme_applied = false;
-                settings::persist(&self.state);
+                if self.state.color_theme != theme {
+                    self.state.color_theme = theme;
+                    self.theme_applied = false;
+                    settings::persist(&self.state);
+                }
             }
             TopBarAction::SetGpuCompositing(enabled) => {
                 self.state.gpu_compositing_override = None;
@@ -1915,82 +2082,19 @@ impl WoolyApp {
                 self.replace_modal(ModalDialog::Update(UpdateDialogState::Checking));
                 self.io.spawn_check_updates(ctx.clone(), false);
             }
-            TopBarAction::SelectTab(id) => {
-                canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
-                if self.state.switch_to_tab(id) {
-                    self.canvas.invalidate_textures();
-                }
-            }
+            TopBarAction::SelectTab(id) => self.switch_to_tab(id),
             TopBarAction::SwitchTool(tool) => {
                 canvas::CanvasViewState::switch_tool(&mut self.state, tool);
             }
-            TopBarAction::CommitActiveDraft => {
-                if self.state.floating.is_some() {
-                    if !canvas::CanvasViewState::commit_floating(&mut self.state)
-                        && self.state.active_layer_locked()
-                    {
-                        self.show_toast("Layer is locked");
-                    }
-                } else if self.state.curve_draft.is_some() {
-                    if !canvas::CanvasViewState::commit_curve_draft(&mut self.state)
-                        && self.state.active_layer_locked()
-                    {
-                        self.show_toast("Layer is locked");
-                    }
-                } else if self.state.polygon_draft.is_some() {
-                    if !canvas::CanvasViewState::commit_polygon_draft(&mut self.state)
-                        && self.state.active_layer_locked()
-                    {
-                        self.show_toast("Layer is locked");
-                    }
-                } else if self.state.text_draft.is_some() {
-                    if !canvas::CanvasViewState::commit_text_draft(&mut self.state)
-                        && self.state.active_layer_locked()
-                    {
-                        self.show_toast("Layer is locked");
-                    }
-                } else if self.state.crop_draft.is_some()
-                    && canvas::CanvasViewState::apply_crop_draft(&mut self.state)
-                {
-                    self.canvas.invalidate_textures();
-                }
-            }
-            TopBarAction::CancelActiveDraft => {
-                if !canvas::CanvasViewState::cancel_text_draft(&mut self.state)
-                    && !canvas::CanvasViewState::cancel_curve_draft(&mut self.state)
-                    && !canvas::CanvasViewState::cancel_polygon_draft(&mut self.state)
-                    && !canvas::CanvasViewState::cancel_crop_draft(&mut self.state)
-                {
-                    canvas::CanvasViewState::cancel_floating(&mut self.state);
-                }
-            }
-            TopBarAction::FloatFlipH => {
-                if let Some(f) = self.state.floating.as_mut() {
-                    f.flip_h = !f.flip_h;
-                    self.state.modified = true;
-                    self.state.bump_floating_revision();
-                }
-            }
-            TopBarAction::FloatFlipV => {
-                if let Some(f) = self.state.floating.as_mut() {
-                    f.flip_v = !f.flip_v;
-                    self.state.modified = true;
-                    self.state.bump_floating_revision();
-                }
-            }
+            TopBarAction::CommitActiveDraft => self.commit_active_draft(),
+            TopBarAction::CancelActiveDraft => self.cancel_active_draft(),
+            TopBarAction::FloatFlipH => self.mutate_floating(|f| f.flip_h = !f.flip_h),
+            TopBarAction::FloatFlipV => self.mutate_floating(|f| f.flip_v = !f.flip_v),
             TopBarAction::FloatRotateCw => {
-                if let Some(f) = self.state.floating.as_mut() {
-                    f.angle_deg = (f.angle_deg + 90.0).rem_euclid(360.0);
-                    self.state.modified = true;
-                    self.state.bump_floating_revision();
-                }
+                self.mutate_floating(|f| f.angle_deg = (f.angle_deg + 90.0).rem_euclid(360.0));
             }
             TopBarAction::FloatRotateCcw => {
-                if let Some(f) = self.state.floating.as_mut() {
-                    f.angle_deg = (f.angle_deg - 90.0).rem_euclid(360.0);
-                    self.state.modified = true;
-                    self.state.bump_floating_revision();
-                }
+                self.mutate_floating(|f| f.angle_deg = (f.angle_deg - 90.0).rem_euclid(360.0));
             }
         }
     }
@@ -2041,6 +2145,9 @@ impl WoolyApp {
         }
         let w = (x1 - x0) as u32;
         let h = (y1 - y0) as u32;
+        if x0 == 0 && y0 == 0 && w == self.state.doc.width && h == self.state.doc.height {
+            return;
+        }
         if self
             .state
             .push_document_snapshot_and_apply(true, |doc| doc.crop(x0, y0, w, h))
@@ -2102,28 +2209,43 @@ impl WoolyApp {
 
     fn preview_live_filter(
         &mut self,
-        f: impl FnOnce(&mut crate::document::Layer, Option<&Selection>) -> Option<crate::tools::DirtyRect>,
+        spec: LiveFilterSpec,
+        f: impl FnOnce(&mut crate::document::Layer, Option<&Selection>) -> Option<DirtyRect>,
     ) {
         let Some(backup) = self.state.live_filter_backup.as_ref() else {
             return;
         };
         let idx = backup.layer_index;
         let before = backup.before.clone();
+        let prev_bounds = self.live_filter_preview_bounds;
         let clip = self.state.selection.as_ref();
         let Some(layer) = self.state.doc.layers.get_mut(idx) else {
             return;
         };
         layer.pixels = before;
-        let _ = f(layer, clip);
+        let bounds = f(layer, clip);
         self.state.modified = true;
-        self.state.bump_layer_pixels(idx);
+        self.live_filter_preview_spec = Some(spec);
+        self.live_filter_preview_applied = true;
+        self.live_filter_preview_bounds = bounds;
+        let union = crate::tools::union_dirty(prev_bounds, bounds);
+        if let Some(union) = union {
+            self.state.bump_layer_pixels_bounds(idx, union);
+            self.state.add_stroke_dirty_rect(Some(union));
+        }
     }
 
     fn commit_live_filter(
         &mut self,
-        f: impl FnOnce(&mut crate::document::Layer, Option<&Selection>) -> Option<crate::tools::DirtyRect>,
+        spec: LiveFilterSpec,
+        f: impl FnOnce(&mut crate::document::Layer, Option<&Selection>) -> Option<DirtyRect>,
     ) {
         self.modal = None;
+        let reuse = self.live_filter_preview_applied
+            && self.live_filter_preview_spec == Some(spec);
+        self.live_filter_preview_spec = None;
+        self.live_filter_preview_bounds = None;
+        self.live_filter_preview_applied = false;
         let Some(backup) = self.state.live_filter_backup.take() else {
             return;
         };
@@ -2132,8 +2254,10 @@ impl WoolyApp {
         let Some(layer) = self.state.doc.layers.get_mut(idx) else {
             return;
         };
-        layer.pixels = backup.before.clone();
-        let _ = f(layer, clip);
+        if !reuse {
+            layer.pixels = backup.before.clone();
+            let _ = f(layer, clip);
+        }
         if let Some(bounds) = self
             .state
             .history
@@ -2185,10 +2309,6 @@ impl WoolyApp {
         });
     }
 
-    fn export_active_palette(&self, ctx: &egui::Context) {
-        self.export_palette(ctx, self.state.palette_book.active);
-    }
-
     fn export_palette(&self, ctx: &egui::Context, index: usize) {
         let Some(palette) = self.state.palette_book.entries.get(index) else {
             return;
@@ -2202,33 +2322,29 @@ impl WoolyApp {
     }
 
     fn undo(&mut self) {
-        self.cancel_live_filter();
-        canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
-        if canvas::CanvasViewState::cancel_floating(&mut self.state) {
-            return;
-        }
-        if matches!(
-            self.state.undo_restore(),
-            Some(HistoryRestore::GeometryChanged | HistoryRestore::StackChanged)
-        ) {
-            self.canvas.invalidate_textures();
-        }
+        self.restore_history_action(false);
     }
 
     fn redo(&mut self) {
+        self.restore_history_action(true);
+    }
+
+    fn restore_history_action(&mut self, redo: bool) {
         self.cancel_live_filter();
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
-        if self.state.floating.is_some() {
-            if !self.state.history.can_redo() {
+        if redo {
+            if self.state.floating.is_some() {
+                if !self.state.history.can_redo() {
+                    return;
+                }
+                canvas::CanvasViewState::cancel_floating(&mut self.state);
+            }
+            self.state.redo_restore();
+        } else {
+            if canvas::CanvasViewState::cancel_floating(&mut self.state) {
                 return;
             }
-            canvas::CanvasViewState::cancel_floating(&mut self.state);
-        }
-        if matches!(
-            self.state.redo_restore(),
-            Some(HistoryRestore::GeometryChanged | HistoryRestore::StackChanged)
-        ) {
-            self.canvas.invalidate_textures();
+            self.state.undo_restore();
         }
     }
 
@@ -2240,26 +2356,35 @@ impl WoolyApp {
     }
 
     fn copy_merged(&mut self) {
-        let Some(doc) =
-            clone_tab_doc_with_floating_committed(&self.state, self.state.active_tab_id)
-        else {
-            return;
+        let (merged, width, height) = if self.state.floating.is_some() {
+            let Some(doc) =
+                clone_tab_doc_with_floating_committed(&self.state, self.state.active_tab_id)
+            else {
+                return;
+            };
+            let merged = doc.composite();
+            (merged, doc.width, doc.height)
+        } else {
+            (
+                self.state.doc.composite(),
+                self.state.doc.width,
+                self.state.doc.height,
+            )
         };
-        let merged = doc.composite();
-        let mut temp = crate::document::Layer::new(doc.width, doc.height, "Merged");
-        temp.pixels.copy_from_slice(&merged);
-        if let Some((w, h, data)) = copy_from_layer_and_selection(&temp, &self.state.selection, doc.width, doc.height) {
+        if let Some((w, h, data)) =
+            copy_from_flat_and_selection(merged, width, height, &self.state.selection)
+        {
             copy_premul_to_clipboard(w, h, data, &mut self.state.clipboard);
             self.show_toast("Copied merged");
         }
     }
 
     fn cut(&mut self) {
-        self.copy();
         if self.state.active_layer_locked() && self.state.floating.is_none() {
             self.show_toast("Layer is locked");
             return;
         }
+        self.copy();
         canvas::CanvasViewState::delete_selection_or_floating(&mut self.state);
     }
 
@@ -2295,10 +2420,11 @@ impl WoolyApp {
         }
         let fallback = self.state.clipboard.take();
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker_fallback = fallback.clone();
+        let worker_ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = paste_premul_from_clipboard(&worker_fallback);
-            let _ = tx.send((worker_fallback, result));
+            let result = paste_premul_from_clipboard(&fallback);
+            let _ = tx.send((fallback, result));
+            worker_ctx.request_repaint();
         });
         self.pending_paste = Some(PendingPaste { as_new_layer, rx });
         ctx.request_repaint();
@@ -2320,12 +2446,10 @@ impl WoolyApp {
         if !self.commit_floating_or_warn() {
             return;
         }
-        let (cx, cy) = self.viewport_center_doc();
-        let x = (cx - w as f64 * 0.5).round() as i32;
-        let y = (cy - h as f64 * 0.5).round() as i32;
+        let (x, y) = self.paste_origin(w, h);
         if self
             .state
-            .paste_as_new_layer_undoable(w, h, &premul, x, y)
+            .paste_as_new_layer_undoable(w, h, &premul, x as i32, y as i32)
             .is_some()
         {
             self.canvas.invalidate_textures();
@@ -2336,10 +2460,8 @@ impl WoolyApp {
     fn viewport_center_doc(&self) -> (f64, f64) {
         let viewport = self.canvas.last_viewport_rect;
         if viewport.is_positive() {
-            let center = viewport.center();
-            let lx = (center.x - viewport.min.x) as f64;
-            let ly = (center.y - viewport.min.y) as f64;
-            self.state.widget_to_doc(lx, ly)
+            self.state
+                .widget_to_doc(viewport.width() as f64 * 0.5, viewport.height() as f64 * 0.5)
         } else {
             (
                 self.state.doc.width as f64 * 0.5,
@@ -2348,21 +2470,26 @@ impl WoolyApp {
         }
     }
 
+    fn paste_origin(&self, w: i32, h: i32) -> (f64, f64) {
+        let (cx, cy) = self.viewport_center_doc();
+        (
+            (cx - w as f64 * 0.5).round(),
+            (cy - h as f64 * 0.5).round(),
+        )
+    }
+
     fn place_pasted_float(&mut self, w: i32, h: i32, premul: Vec<u8>) {
         if !self.commit_floating_or_warn() {
             return;
         }
         let was_clean = !self.state.modified;
         canvas::CanvasViewState::switch_tool(&mut self.state, ToolKind::Move);
-        let (cx, cy) = self.viewport_center_doc();
-        let x = (cx - w as f64 * 0.5).round();
-        let y = (cy - h as f64 * 0.5).round();
+        let (x, y) = self.paste_origin(w, h);
         let mut f = FloatingSelection::new_pasted(w, h, premul, x, y);
         f.was_clean_before_paste = was_clean;
         self.state.floating = Some(f);
         self.state.modified = true;
-        self.state.bump_document_revision();
-        self.canvas.invalidate_textures();
+        self.state.bump_floating_revision();
     }
 
     fn transform_canvas(&mut self, op: impl FnOnce(&mut Document)) {
@@ -2393,40 +2520,30 @@ impl WoolyApp {
     }
 
     fn request_close_others(&mut self, keep: u64) {
-        let others: Vec<u64> = self
-            .state
-            .tab_ids()
-            .into_iter()
-            .filter(|id| *id != keep)
-            .collect();
-        let dirty: Vec<u64> = others
-            .iter()
-            .copied()
-            .filter(|id| self.state.tab_needs_save_prompt(*id))
-            .collect();
+        let (to_close, dirty) = split_close_candidates(
+            &self.state,
+            self.state.tabs.iter().filter(|slot| slot.id != keep),
+        );
         if !dirty.is_empty() {
             self.begin_unsaved_queue(dirty, false);
             return;
         }
-        for id in others {
+        for id in to_close {
             self.close_tab_now(id);
         }
     }
 
     fn request_close_tabs_to_right(&mut self, anchor: u64) {
-        let ids = self.state.tab_ids();
-        let Some(pos) = ids.iter().position(|id| *id == anchor) else {
+        let Some(pos) = self.state.tabs.iter().position(|slot| slot.id == anchor) else {
             return;
         };
-        let to_close: Vec<u64> = ids.into_iter().skip(pos + 1).collect();
-        if to_close.is_empty() {
+        if pos + 1 >= self.state.tabs.len() {
             return;
         }
-        let dirty: Vec<u64> = to_close
-            .iter()
-            .copied()
-            .filter(|id| self.state.tab_needs_save_prompt(*id))
-            .collect();
+        let (to_close, dirty) = split_close_candidates(
+            &self.state,
+            self.state.tabs.iter().skip(pos + 1),
+        );
         if !dirty.is_empty() {
             self.begin_unsaved_queue(dirty, false);
             return;
@@ -2440,44 +2557,52 @@ impl WoolyApp {
         let Some(slot) = self.state.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
+        let modified = tab_slot_needs_save_prompt(&self.state, slot);
+        let has_path = match slot.inactive.as_ref() {
+            Some(d) => d.doc.path.is_some(),
+            None => self.state.doc.path.is_some(),
+        };
+        if slot.pristine_initial && !has_path && !modified {
+            return;
+        }
+        let (zoom, pan_x, pan_y) = match slot.inactive.as_ref() {
+            Some(d) => (d.zoom, d.pan_x, d.pan_y),
+            None => (self.state.zoom, self.state.pan_x, self.state.pan_y),
+        };
         let Some(doc) = clone_tab_doc_with_floating_committed(&self.state, tab_id) else {
             return;
         };
-        let modified = self.state.tab_modified(tab_id).unwrap_or(false)
-            || self.state.tab_has_floating(tab_id);
-        if slot.pristine_initial && doc.path.is_none() && !modified {
-            return;
-        }
-        let (zoom, pan_x, pan_y) = if tab_id == self.state.active_tab_id {
-            (self.state.zoom, self.state.pan_x, self.state.pan_y)
-        } else if let Some(d) = slot.inactive.as_ref() {
-            (d.zoom, d.pan_x, d.pan_y)
-        } else {
-            (1.0, 0.0, 0.0)
-        };
-        self.closed_tabs.push(ClosedTab {
+        let bytes = doc
+            .layers
+            .iter()
+            .map(|l| l.pixels.heap_bytes().saturating_add(l.name.capacity()))
+            .fold(0usize, usize::saturating_add);
+        self.closed_tabs.push_back(ClosedTab {
             doc,
             modified,
             zoom,
             pan_x,
             pan_y,
+            bytes,
         });
         while self.closed_tabs.len() > MAX_CLOSED_TABS {
-            self.closed_tabs.remove(0);
+            self.closed_tabs.pop_front();
         }
         let mut total_bytes: usize = self
             .closed_tabs
             .iter()
-            .map(|c| doc_pixel_bytes(&c.doc))
+            .map(|c| c.bytes)
             .fold(0usize, usize::saturating_add);
         while total_bytes > MAX_CLOSED_TAB_BYTES && self.closed_tabs.len() > 1 {
-            let evicted = self.closed_tabs.remove(0);
-            total_bytes = total_bytes.saturating_sub(doc_pixel_bytes(&evicted.doc));
+            let Some(evicted) = self.closed_tabs.pop_front() else {
+                break;
+            };
+            total_bytes = total_bytes.saturating_sub(evicted.bytes);
         }
     }
 
     fn reopen_closed_tab(&mut self) {
-        let Some(closed) = self.closed_tabs.pop() else {
+        let Some(closed) = self.closed_tabs.pop_back() else {
             return;
         };
         self.cancel_live_filter();
@@ -2498,21 +2623,29 @@ impl WoolyApp {
     }
 
     fn close_tab_now(&mut self, tab_id: u64) {
+        self.close_tab_now_inner(tab_id, true);
+    }
+
+    fn close_tab_now_inner(&mut self, tab_id: u64, remove_recovery: bool) {
         self.cancel_live_filter();
         self.layers_panel.flush_pending_edits(&mut self.state);
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
         self.record_closed_tab(tab_id);
         self.state.autosaved_revisions.remove(&tab_id);
+        let _ = remove_recovery;
         #[cfg(not(test))]
-        crate::recovery::remove_recovery_entry(&crate::recovery::recovery_dir(), tab_id);
+        if remove_recovery {
+            crate::recovery::remove_recovery_entry(&crate::recovery::recovery_dir(), tab_id);
+        }
+        let was_active = tab_id == self.state.active_tab_id;
         if self.state.tab_count() <= 1 {
-            if tab_id == self.state.active_tab_id {
+            if was_active {
                 self.state.reset_active_tab_to_pristine_untitled();
                 self.canvas.invalidate_textures();
             }
             return;
         }
-        if self.state.close_tab(tab_id, None).is_some() {
+        if self.state.close_tab(tab_id, None).is_some() && was_active {
             self.canvas.invalidate_textures();
         }
     }
@@ -2530,18 +2663,7 @@ impl WoolyApp {
     fn request_quit(&mut self, ctx: &egui::Context) {
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
         self.cancel_live_filter();
-        if !self.pending_recovery.is_empty() {
-            self.show_crash_recovery_modal();
-            return;
-        }
-        if self.io.has_in_flight_saves() {
-            self.pending_quit = true;
-            self.show_toast("Waiting for save to finish…");
-            return;
-        }
-        let dirty = self.dirty_tab_ids();
-        if !dirty.is_empty() {
-            self.begin_unsaved_queue(dirty, true);
+        if self.quit_blocked_checks() {
             return;
         }
         self.finish_quit(ctx);
@@ -2550,38 +2672,36 @@ impl WoolyApp {
     fn try_quit(&mut self, ctx: &egui::Context) {
         self.pending_quit = false;
         self.cancel_live_filter();
-        if !self.pending_recovery.is_empty() {
-            self.show_crash_recovery_modal();
-            return;
-        }
-        if self.io.has_in_flight_saves() {
-            self.pending_quit = true;
-            self.show_toast("Waiting for save to finish…");
-            return;
-        }
-        let dirty = self.dirty_tab_ids();
-        if !dirty.is_empty() {
-            self.begin_unsaved_queue(dirty, true);
+        if self.quit_blocked_checks() {
             return;
         }
         if let Some(info) = self.pending_update.take() {
-            self.modal = Some(ModalDialog::Update(UpdateDialogState::Downloading {
-                version: info.version.to_string(),
-            }));
-            self.io.spawn_download_and_apply_update(ctx.clone(), info);
+            self.begin_update_download(ctx, info);
             return;
         }
         self.finish_quit(ctx);
     }
 
-    fn finish_quit(&mut self, ctx: &egui::Context) {
-        self.cancel_live_filter();
-        self.allow_close = true;
-        #[cfg(not(test))]
-        if self.pending_recovery.is_empty() {
-            crate::recovery::clear_recovery_dir(&crate::recovery::recovery_dir());
+    fn quit_blocked_checks(&mut self) -> bool {
+        if !self.pending_recovery.is_empty() {
+            self.show_crash_recovery_modal();
+            return true;
         }
-        settings::persist(&self.state);
+        if self.io.has_in_flight_saves() {
+            self.pending_quit = true;
+            self.show_toast("Waiting for save to finish…");
+            return true;
+        }
+        let dirty = self.dirty_tab_ids();
+        if !dirty.is_empty() {
+            self.begin_unsaved_queue(dirty, true);
+            return true;
+        }
+        false
+    }
+
+    fn finish_quit(&mut self, ctx: &egui::Context) {
+        self.allow_close = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -2600,10 +2720,6 @@ impl WoolyApp {
         match outcome {
             DialogOutcome::KeepOpen => {}
             DialogOutcome::Closed => {
-                if matches!(self.modal, Some(ModalDialog::CrashRecovery { .. })) {
-                    self.show_crash_recovery_modal();
-                    return;
-                }
                 if matches!(self.modal, Some(ModalDialog::ManagePalettes { .. })) {
                     settings::persist(&self.state);
                 }
@@ -2664,14 +2780,7 @@ impl WoolyApp {
                 self.close_tab_now(tab_id);
                 self.unsaved_queue = remaining_queue;
                 self.unsaved_quit_after = quit_after;
-                if self.unsaved_queue.is_empty() {
-                    self.modal = None;
-                    if quit_after {
-                        self.try_quit(ctx);
-                    }
-                } else {
-                    self.show_unsaved_modal();
-                }
+                self.continue_unsaved_queue(ctx);
             }
             DialogOutcome::OversizePasteApply {
                 w,
@@ -2750,10 +2859,7 @@ impl WoolyApp {
                     self.modal = None;
                     self.show_toast("Waiting for save to finish…");
                 } else {
-                    self.modal = Some(ModalDialog::Update(UpdateDialogState::Downloading {
-                        version: info.version.to_string(),
-                    }));
-                    self.io.spawn_download_and_apply_update(ctx.clone(), info);
+                    self.begin_update_download(ctx, info);
                 }
             }
             DialogOutcome::OpenUrl(url) => {
@@ -2765,12 +2871,13 @@ impl WoolyApp {
                 filter,
             } => {
                 self.modal = None;
+                let max_dim = crate::document::MAX_CANVAS_DIMENSION;
+                let nw = width.clamp(1, max_dim);
+                let nh = height.clamp(1, max_dim);
+                if (nw, nh) == (self.state.doc.width, self.state.doc.height) {
+                    return;
+                }
                 if self.state.push_document_snapshot_and_apply(true, |doc| {
-                    let nw = width.clamp(1, 16384);
-                    let nh = height.clamp(1, 16384);
-                    if (nw, nh) == (doc.width, doc.height) {
-                        return false;
-                    }
                     doc.scale_image(nw, nh, filter);
                     true
                 }) {
@@ -2822,9 +2929,7 @@ impl WoolyApp {
             }
             DialogOutcome::FlattenWarningExportCopy { tab_id, path, .. } => {
                 self.modal = None;
-                if let Some(doc) = clone_tab_doc_with_floating_committed(&self.state, tab_id) {
-                    self.io.spawn_export_document(ctx.clone(), doc, path, 92);
-                }
+                self.spawn_export_for_tab(ctx, tab_id, path, 92);
             }
             DialogOutcome::FlattenWarningFlattenAndSave {
                 tab_id,
@@ -2839,47 +2944,77 @@ impl WoolyApp {
                 brightness,
                 contrast,
             } => {
-                self.preview_live_filter(|layer, clip| {
-                    crate::document::filters::adjust_brightness_contrast(
-                        layer, brightness, contrast, clip,
-                    )
-                });
+                self.preview_live_filter(
+                    LiveFilterSpec::BrightnessContrast {
+                        brightness,
+                        contrast,
+                    },
+                    |layer, clip| {
+                        crate::document::filters::adjust_brightness_contrast(
+                            layer, brightness, contrast, clip,
+                        )
+                    },
+                );
             }
             DialogOutcome::ApplyBrightnessContrast {
                 brightness,
                 contrast,
             } => {
-                self.commit_live_filter(|layer, clip| {
-                    crate::document::filters::adjust_brightness_contrast(
-                        layer, brightness, contrast, clip,
-                    )
-                });
+                self.commit_live_filter(
+                    LiveFilterSpec::BrightnessContrast {
+                        brightness,
+                        contrast,
+                    },
+                    |layer, clip| {
+                        crate::document::filters::adjust_brightness_contrast(
+                            layer, brightness, contrast, clip,
+                        )
+                    },
+                );
             }
             DialogOutcome::PreviewHueSaturation {
                 hue,
                 saturation,
                 lightness,
             } => {
-                self.preview_live_filter(|layer, clip| {
-                    crate::document::filters::adjust_hsl(layer, hue, saturation, lightness, clip)
-                });
+                self.preview_live_filter(
+                    LiveFilterSpec::HueSaturation {
+                        hue,
+                        saturation,
+                        lightness,
+                    },
+                    |layer, clip| {
+                        crate::document::filters::adjust_hsl(
+                            layer, hue, saturation, lightness, clip,
+                        )
+                    },
+                );
             }
             DialogOutcome::ApplyHueSaturation {
                 hue,
                 saturation,
                 lightness,
             } => {
-                self.commit_live_filter(|layer, clip| {
-                    crate::document::filters::adjust_hsl(layer, hue, saturation, lightness, clip)
-                });
+                self.commit_live_filter(
+                    LiveFilterSpec::HueSaturation {
+                        hue,
+                        saturation,
+                        lightness,
+                    },
+                    |layer, clip| {
+                        crate::document::filters::adjust_hsl(
+                            layer, hue, saturation, lightness, clip,
+                        )
+                    },
+                );
             }
             DialogOutcome::PreviewGaussianBlur { radius } => {
-                self.preview_live_filter(|layer, clip| {
+                self.preview_live_filter(LiveFilterSpec::GaussianBlur { radius }, |layer, clip| {
                     crate::document::filters::gaussian_blur(layer, radius, clip)
                 });
             }
             DialogOutcome::ApplyGaussianBlur { radius } => {
-                self.commit_live_filter(|layer, clip| {
+                self.commit_live_filter(LiveFilterSpec::GaussianBlur { radius }, |layer, clip| {
                     crate::document::filters::gaussian_blur(layer, radius, clip)
                 });
             }
@@ -2901,7 +3036,6 @@ impl WoolyApp {
                     } else {
                         self.state.add_tab(doc, true, false, true);
                     }
-                    self.state.active_tab_needs_fit = true;
                 }
                 self.canvas.invalidate_textures();
                 if failed.is_empty() {
@@ -2941,12 +3075,7 @@ impl WoolyApp {
                         tab_id,
                         jpeg_quality,
                     } => {
-                        if let Some(doc) =
-                            clone_tab_doc_with_floating_committed(&self.state, tab_id)
-                        {
-                            self.io
-                                .spawn_export_document(ctx.clone(), doc, path, jpeg_quality);
-                        }
+                        self.spawn_export_for_tab(ctx, tab_id, path, jpeg_quality);
                     }
                     PendingOverwrite::Palette {
                         suggested_name,
@@ -2963,14 +3092,15 @@ impl WoolyApp {
     fn create_new_document(&mut self, width: u32, height: u32, fill: CanvasFillMode) {
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
         let mut doc = Document::new(width.max(1), height.max(1));
-        apply_canvas_fill(&mut doc, fill, self.state.bg);
+        if fill != CanvasFillMode::White {
+            apply_canvas_fill(&mut doc, fill, self.state.bg);
+        }
         if self.state.can_reuse_active_pristine_tab() {
             self.state.replace_active_tab_document(doc, false, false);
         } else {
             self.state.add_tab(doc, false, false, true);
         }
         self.canvas.invalidate_textures();
-        self.state.active_tab_needs_fit = true;
     }
 }
 
@@ -3048,25 +3178,253 @@ fn copy_from_layer_and_selection(
     }
 }
 
+fn copy_from_flat_and_selection(
+    pixels: Vec<u8>,
+    doc_w: u32,
+    doc_h: u32,
+    selection: &Option<Selection>,
+) -> Option<(i32, i32, Vec<u8>)> {
+    match selection {
+        None => Some((doc_w as i32, doc_h as i32, pixels)),
+        Some(Selection::Rect(x, y, w, h)) => Some((
+            *w,
+            *h,
+            copy_flat_rect(&pixels, doc_w, doc_h, *x, *y, *w, *h),
+        )),
+        Some(Selection::Region {
+            mask,
+            tight_bbox,
+            width,
+            height,
+            seed_color,
+            ..
+        }) => {
+            let bbox = tight_bbox
+                .or_else(|| crate::tools::region_tight_bbox(mask, *width, *height))?;
+            let (x, y, w, h) = bbox;
+            Some((
+                w,
+                h,
+                copy_flat_region(
+                    &pixels, doc_w, doc_h, mask, x, y, w, h, *seed_color,
+                ),
+            ))
+        }
+    }
+}
+
+fn copy_flat_rect(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    rw: i32,
+    rh: i32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; (rw.max(0) * rh.max(0) * 4) as usize];
+    if rw <= 0 || rh <= 0 {
+        return out;
+    }
+    let lw = width as i32;
+    let lh = height as i32;
+    let col_start = (-x).max(0);
+    let col_end = (lw - x).min(rw);
+    let row_start = (-y).max(0);
+    let row_end = (lh - y).min(rh);
+    if col_end <= col_start || row_end <= row_start {
+        return out;
+    }
+    let span_bytes = ((col_end - col_start) * 4) as usize;
+    let stride = width as usize * 4;
+    for row in row_start..row_end {
+        let start = (y + row) as usize * stride + (x + col_start) as usize * 4;
+        let oi = ((row * rw + col_start) * 4) as usize;
+        out[oi..oi + span_bytes].copy_from_slice(&pixels[start..start + span_bytes]);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_flat_region(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    mask: &crate::selection::RegionMask,
+    bx: i32,
+    by: i32,
+    bw: i32,
+    bh: i32,
+    seed_color: Option<[u8; 4]>,
+) -> Vec<u8> {
+    let mut out = vec![0u8; bw.max(0) as usize * bh.max(0) as usize * 4];
+    if bw <= 0 || bh <= 0 {
+        return out;
+    }
+    let x0 = bx.max(0);
+    let y0 = by.max(0);
+    let x1 = (bx + bw).min(width as i32);
+    let y1 = (by + bh).min(height as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return out;
+    }
+    let stride = width as usize * 4;
+    let bw_usize = bw as usize;
+    for sy in y0..y1 {
+        for (a, b, _) in mask.spans(sy as usize, x0 as usize, x1 as usize) {
+            let src = sy as usize * stride + a * 4;
+            let dst = ((sy - by) as usize * bw_usize + (a as i32 - bx) as usize) * 4;
+            let len = (b - a) * 4;
+            out[dst..dst + len].copy_from_slice(&pixels[src..src + len]);
+        }
+    }
+    let Some(start) = seed_color.filter(|s| s[3] == 255) else {
+        return out;
+    };
+    for sy in y0..y1 {
+        for (a, b, value) in mask.spans(sy as usize, x0 as usize, x1 as usize) {
+            if value != 2 {
+                continue;
+            }
+            for sx in a..b {
+                if let Some((_, t)) = estimate_opaque_boundary_coverage_flat(
+                    pixels,
+                    width as usize,
+                    height as usize,
+                    |nx, ny| mask.get(nx, ny) == 1,
+                    sx,
+                    sy as usize,
+                    start,
+                ) {
+                    let alpha = ((1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let px = premul_pixel(start[0], start[1], start[2], alpha);
+                    let oi =
+                        ((sy - by) as usize * bw_usize + (sx as i32 - bx) as usize) * 4;
+                    out[oi..oi + 4].copy_from_slice(&px);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_flat_pixel(pixels: &[u8], idx: usize) -> [u8; 4] {
+    pixels[idx * 4..idx * 4 + 4].try_into().unwrap()
+}
+
+fn estimate_opaque_boundary_coverage_flat(
+    pixels: &[u8],
+    w: usize,
+    h: usize,
+    is_core: impl Fn(usize, usize) -> bool,
+    x: usize,
+    y: usize,
+    start: [u8; 4],
+) -> Option<([u8; 4], f32)> {
+    let orig = read_flat_pixel(pixels, y * w + x);
+    if orig[3] != 255 {
+        return None;
+    }
+    let x0 = x.saturating_sub(2);
+    let y0 = y.saturating_sub(2);
+    let x1 = (x + 2).min(w - 1);
+    let y1 = (y + 2).min(h - 1);
+    let mut best_l = orig;
+    let mut best_dist2: i32 = -1;
+    for ny in y0..=y1 {
+        for nx in x0..=x1 {
+            let px = read_flat_pixel(pixels, ny * w + nx);
+            if px[3] != 255 || is_core(nx, ny) {
+                continue;
+            }
+            let dr = px[0] as i32 - start[0] as i32;
+            let dg = px[1] as i32 - start[1] as i32;
+            let db = px[2] as i32 - start[2] as i32;
+            let d2 = dr * dr + dg * dg + db * db;
+            if d2 > best_dist2 {
+                best_dist2 = d2;
+                best_l = px;
+            }
+        }
+    }
+    if best_dist2 < 16 * 16 {
+        return None;
+    }
+    let dr = best_l[0] as f32 - start[0] as f32;
+    let dg = best_l[1] as f32 - start[1] as f32;
+    let db = best_l[2] as f32 - start[2] as f32;
+    let vr = orig[0] as f32 - start[0] as f32;
+    let vg = orig[1] as f32 - start[1] as f32;
+    let vb = orig[2] as f32 - start[2] as f32;
+    let denom = dr * dr + dg * dg + db * db;
+    if denom < 1.0 {
+        return None;
+    }
+    let t = ((vr * dr + vg * dg + vb * db) / denom).clamp(0.0, 1.0);
+    if t >= 0.98 {
+        return None;
+    }
+    let pr = start[0] as f32 + t * dr;
+    let pg = start[1] as f32 + t * dg;
+    let pb = start[2] as f32 + t * db;
+    let residual = (orig[0] as f32 - pr)
+        .abs()
+        .max((orig[1] as f32 - pg).abs())
+        .max((orig[2] as f32 - pb).abs());
+    if residual > 24.0 {
+        return None;
+    }
+    Some((best_l, t))
+}
+
+fn premul_pixel(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
+    if a == 255 {
+        return [r, g, b, 255];
+    }
+    if a == 0 {
+        return [0, 0, 0, 0];
+    }
+    let a32 = a as u32;
+    [
+        crate::document::composite::div255(r as u32 * a32) as u8,
+        crate::document::composite::div255(g as u32 * a32) as u8,
+        crate::document::composite::div255(b as u32 * a32) as u8,
+        a,
+    ]
+}
+
 fn apply_canvas_fill(doc: &mut Document, fill: CanvasFillMode, bg: [u8; 4]) {
     let px = match fill {
         CanvasFillMode::White => [255, 255, 255, 255],
         CanvasFillMode::Transparent => [0, 0, 0, 0],
-        CanvasFillMode::BgColor => {
-            let p = straight_to_premul(&bg);
-            [p[0], p[1], p[2], p[3]]
-        }
+        CanvasFillMode::BgColor => premul_pixel(bg[0], bg[1], bg[2], bg[3]),
     };
     if let Some(layer) = doc.layers.get_mut(0) {
         layer.pixels.fill_color(px);
     }
 }
 
-fn doc_pixel_bytes(doc: &Document) -> usize {
-    doc.layers
-        .iter()
-        .map(|l| l.pixels.len())
-        .fold(0usize, usize::saturating_add)
+fn tab_slot_needs_save_prompt(state: &AppState, slot: &crate::state::TabSlot) -> bool {
+    match slot.inactive.as_ref() {
+        Some(d) => d.modified || d.floating.is_some(),
+        None => state.modified || state.floating.is_some(),
+    }
+}
+
+fn split_close_candidates<'a>(
+    state: &AppState,
+    candidates: impl Iterator<Item = &'a crate::state::TabSlot>,
+) -> (Vec<u64>, Vec<u64>) {
+    let mut to_close = Vec::new();
+    let mut dirty = Vec::new();
+    for slot in candidates {
+        if tab_slot_needs_save_prompt(state, slot) {
+            dirty.push(slot.id);
+        } else {
+            to_close.push(slot.id);
+        }
+    }
+    (to_close, dirty)
 }
 
 fn consume_key_logical_or_physical(
@@ -3074,76 +3432,15 @@ fn consume_key_logical_or_physical(
     modifiers: egui::Modifiers,
     target: egui::Key,
 ) -> bool {
-    ctx.input_mut(|i| {
-        if i.consume_key(modifiers, target) {
-            return true;
-        }
-        let pos = i.events.iter().position(|e| match e {
-            egui::Event::Key {
-                key,
-                physical_key: Some(pk),
-                pressed: true,
-                modifiers: m,
-                ..
-            } if *pk == target && *key == target => {
-                let cmd_ok = if modifiers.command {
-                    m.command || m.ctrl
-                } else {
-                    !m.command && !m.ctrl && !m.mac_cmd
-                };
-                cmd_ok && m.shift == modifiers.shift && m.alt == modifiers.alt
-            }
-            _ => false,
-        });
-        if let Some(idx) = pos {
-            i.events.remove(idx);
-            true
-        } else {
-            false
-        }
-    })
+    ctx.input_mut(|i| i.consume_key(modifiers, target))
 }
 
 fn char_to_egui_key(ch: char) -> Option<egui::Key> {
-    Some(match ch.to_ascii_lowercase() {
-        'a' => egui::Key::A,
-        'b' => egui::Key::B,
-        'c' => egui::Key::C,
-        'd' => egui::Key::D,
-        'e' => egui::Key::E,
-        'f' => egui::Key::F,
-        'g' => egui::Key::G,
-        'h' => egui::Key::H,
-        'i' => egui::Key::I,
-        'j' => egui::Key::J,
-        'k' => egui::Key::K,
-        'l' => egui::Key::L,
-        'm' => egui::Key::M,
-        'n' => egui::Key::N,
-        'o' => egui::Key::O,
-        'p' => egui::Key::P,
-        'q' => egui::Key::Q,
-        'r' => egui::Key::R,
-        's' => egui::Key::S,
-        't' => egui::Key::T,
-        'u' => egui::Key::U,
-        'v' => egui::Key::V,
-        'w' => egui::Key::W,
-        'x' => egui::Key::X,
-        'y' => egui::Key::Y,
-        'z' => egui::Key::Z,
-        '0' => egui::Key::Num0,
-        '1' => egui::Key::Num1,
-        '2' => egui::Key::Num2,
-        '3' => egui::Key::Num3,
-        '4' => egui::Key::Num4,
-        '5' => egui::Key::Num5,
-        '6' => egui::Key::Num6,
-        '7' => egui::Key::Num7,
-        '8' => egui::Key::Num8,
-        '9' => egui::Key::Num9,
-        _ => return None,
-    })
+    if !ch.is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut buf = [0u8; 4];
+    egui::Key::from_name(ch.encode_utf8(&mut buf))
 }
 
 fn brush_size_step(size: f64) -> f64 {
@@ -3162,23 +3459,33 @@ fn allowed_external_url(url: &str) -> bool {
     url.starts_with("https://") && url.len() > "https://".len()
 }
 
+fn reap_child(spawn: std::io::Result<std::process::Child>) {
+    if let Ok(mut child) = spawn {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 fn open_url(url: &str) {
     if !allowed_external_url(url) {
         return;
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        reap_child(std::process::Command::new("xdg-open").arg(url).spawn());
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        reap_child(std::process::Command::new("open").arg(url).spawn());
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn();
+        reap_child(
+            std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", url])
+                .spawn(),
+        );
     }
 }
 
@@ -3203,13 +3510,13 @@ fn take_windows_update_failure_log() -> Option<String> {
 
 fn resolve_theme(ctx: &egui::Context, pref: ColorTheme) -> ThemeColors {
     match pref {
-        ColorTheme::Light => ThemeColors::light(),
-        ColorTheme::Dark => ThemeColors::dark(),
+        ColorTheme::Light => ThemeColors::LIGHT,
+        ColorTheme::Dark => ThemeColors::DARK,
         ColorTheme::System => {
             if ctx.system_theme() == Some(egui::Theme::Light) {
-                ThemeColors::light()
+                ThemeColors::LIGHT
             } else {
-                ThemeColors::dark()
+                ThemeColors::DARK
             }
         }
     }
@@ -4351,7 +4658,7 @@ mod visual_tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.pending_paste.is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            app.poll_pending_paste(&ctx);
+            app.poll_pending_paste();
         }
         assert!(app.pending_paste.is_none(), "async paste should complete");
         assert_eq!(app.state.doc.layers.len(), before_layers + 1);
@@ -4939,7 +5246,7 @@ mod visual_tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.pending_paste.is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
-            app.poll_pending_paste(&ctx);
+            app.poll_pending_paste();
         }
         assert!(app.pending_paste.is_none());
 
@@ -4950,7 +5257,7 @@ mod visual_tests {
             as_new_layer: false,
             rx,
         });
-        app.poll_pending_paste(&ctx);
+        app.poll_pending_paste();
         assert!(app.state.floating.is_some());
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4959,7 +5266,7 @@ mod visual_tests {
             as_new_layer: false,
             rx,
         });
-        app.poll_pending_paste(&ctx);
+        app.poll_pending_paste();
         assert!(matches!(app.modal, Some(ModalDialog::OversizePaste { .. })));
     }
 
@@ -5042,5 +5349,1524 @@ mod visual_tests {
     #[test]
     fn windows_update_failure_log_is_none_off_windows() {
         assert!(take_windows_update_failure_log().is_none());
+    }
+
+
+    fn run_ui_frame(ctx: &egui::Context, app: &mut WoolyApp) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            max_texture_side: Some(16384),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.show(ui));
+        out.textures_delta.clear();
+    }
+
+    fn press_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_texts(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn output_texts(out: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn live_filter_preview_tracks_bounds_and_commit_reuses_preview() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        state.doc.layers[0].pixels.fill_color([100, 110, 120, 255]);
+        state.selection = Some(Selection::Rect(4, 4, 8, 8));
+        let before = state.doc.layers[0].pixels.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::FilterBrightnessContrast);
+        assert!(app.state.live_filter_backup.is_some());
+
+        let rev0 = app.state.document_visual_revision;
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::PreviewBrightnessContrast {
+                brightness: 20.0,
+                contrast: 0.0,
+            },
+        );
+        assert_eq!(
+            app.state.change_since(rev0),
+            crate::state::VisualChange::Pixels {
+                layer: 0,
+                bounds: (4, 4, 8, 8)
+            }
+        );
+        assert_eq!(app.state.stroke_dirty_rect, Some((4, 4, 8, 8)));
+        assert!(app.state.modified);
+        assert_eq!(
+            app.live_filter_preview_bounds,
+            Some((4, 4, 8, 8))
+        );
+        assert!(app.live_filter_preview_applied);
+        let after_preview = app.state.doc.layers[0].pixels.clone();
+
+        app.state.take_stroke_dirty_rect();
+        let rev1 = app.state.document_visual_revision;
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::PreviewBrightnessContrast {
+                brightness: 40.0,
+                contrast: 0.0,
+            },
+        );
+        assert_eq!(
+            app.state.change_since(rev1),
+            crate::state::VisualChange::Pixels {
+                layer: 0,
+                bounds: (4, 4, 8, 8)
+            }
+        );
+        assert_eq!(app.state.stroke_dirty_rect, Some((4, 4, 8, 8)));
+
+        let mut reference = crate::document::Layer::new(32, 32, "ref");
+        reference.pixels = before.clone();
+        crate::document::filters::adjust_brightness_contrast(
+            &mut reference,
+            40.0,
+            0.0,
+            Some(&Selection::Rect(4, 4, 8, 8)),
+        );
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::ApplyBrightnessContrast {
+                brightness: 40.0,
+                contrast: 0.0,
+            },
+        );
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+        assert_ne!(app.state.doc.layers[0].pixels, after_preview);
+        assert!(app.state.live_filter_backup.is_none());
+        assert!(app.modal.is_none());
+        assert!(!app.live_filter_preview_applied);
+        assert!(app.live_filter_preview_spec.is_none());
+        assert!(app.state.history.can_undo());
+        assert_eq!(
+            app.state.change_since(app.state.document_visual_revision - 1),
+            crate::state::VisualChange::Pixels {
+                layer: 0,
+                bounds: (0, 0, 32, 32)
+            }
+        );
+        assert_eq!(app.state.stroke_dirty_rect, Some((0, 0, 32, 32)));
+    }
+
+    #[test]
+    fn live_filter_commit_reuses_preview_without_rerunning_filter() {
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.doc.layers[0].pixels.fill_color([80, 100, 120, 255]);
+        let before = state.doc.layers[0].pixels.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        app.open_live_filter(ModalDialog::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            last_applied: (0.0, 0.0),
+        });
+        let spec = LiveFilterSpec::BrightnessContrast {
+            brightness: 25.0,
+            contrast: 10.0,
+        };
+        app.preview_live_filter(spec, |layer, clip| {
+            crate::document::filters::adjust_brightness_contrast(layer, 25.0, 10.0, clip)
+        });
+        let mut reference = crate::document::Layer::new(16, 16, "ref");
+        reference.pixels = before;
+        crate::document::filters::adjust_brightness_contrast(&mut reference, 25.0, 10.0, None);
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+        app.commit_live_filter(spec, |_, _| panic!("commit must reuse the previewed pixels"));
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+        assert!(app.state.history.can_undo());
+    }
+
+    #[test]
+    fn live_filter_preview_cancel_restores_pixels_and_state() {
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.doc.layers[0].pixels.fill_color([80, 100, 120, 255]);
+        let before = state.doc.layers[0].pixels.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        app.open_live_filter(ModalDialog::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            last_applied: (0.0, 0.0),
+        });
+        app.preview_live_filter(
+            LiveFilterSpec::BrightnessContrast {
+                brightness: 30.0,
+                contrast: 0.0,
+            },
+            |layer, clip| crate::document::filters::adjust_brightness_contrast(layer, 30.0, 0.0, clip),
+        );
+        assert_ne!(app.state.doc.layers[0].pixels, before);
+        assert!(app.state.modified);
+        app.cancel_live_filter();
+        assert_eq!(app.state.doc.layers[0].pixels, before);
+        assert!(!app.state.modified);
+        assert!(app.state.live_filter_backup.is_none());
+        assert!(!app.live_filter_preview_applied);
+        assert!(app.live_filter_preview_bounds.is_none());
+        assert!(!app.state.history.can_undo());
+    }
+
+    #[test]
+    fn live_filter_commit_without_preview_or_mismatched_spec_runs_filter() {
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.doc.layers[0].pixels.fill_color([80, 100, 120, 255]);
+        let before = state.doc.layers[0].pixels.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        app.open_live_filter(ModalDialog::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            last_applied: (0.0, 0.0),
+        });
+        let mut calls = 0;
+        let spec = LiveFilterSpec::BrightnessContrast {
+            brightness: 15.0,
+            contrast: 0.0,
+        };
+        app.commit_live_filter(spec, |layer, clip| {
+            calls += 1;
+            crate::document::filters::adjust_brightness_contrast(layer, 15.0, 0.0, clip)
+        });
+        assert_eq!(calls, 1);
+        let mut reference = crate::document::Layer::new(16, 16, "ref");
+        reference.pixels = before.clone();
+        crate::document::filters::adjust_brightness_contrast(&mut reference, 15.0, 0.0, None);
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+
+        app.cancel_live_filter();
+        app.state.doc.layers[0].pixels = before.clone();
+        app.open_live_filter(ModalDialog::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            last_applied: (0.0, 0.0),
+        });
+        app.preview_live_filter(
+            LiveFilterSpec::BrightnessContrast {
+                brightness: 10.0,
+                contrast: 0.0,
+            },
+            |layer, clip| crate::document::filters::adjust_brightness_contrast(layer, 10.0, 0.0, clip),
+        );
+        let mut calls = 0;
+        app.commit_live_filter(
+            LiveFilterSpec::BrightnessContrast {
+                brightness: 20.0,
+                contrast: 0.0,
+            },
+            |layer, clip| {
+                calls += 1;
+                crate::document::filters::adjust_brightness_contrast(layer, 20.0, 0.0, clip)
+            },
+        );
+        assert_eq!(calls, 1);
+        let mut reference = crate::document::Layer::new(16, 16, "ref");
+        reference.pixels = before;
+        crate::document::filters::adjust_brightness_contrast(&mut reference, 20.0, 0.0, None);
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+    }
+
+    #[test]
+    fn live_filter_open_locked_layer_warns_without_backup() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        state.doc.layers[0].locked = true;
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::FilterBrightnessContrast);
+        assert!(app.modal.is_none());
+        assert!(app.state.live_filter_backup.is_none());
+        assert_eq!(app.active_toast(), Some("Layer is locked"));
+    }
+
+    #[test]
+    fn live_filter_preview_unions_bounds_and_skips_bump_when_none() {
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.doc.layers[0].pixels.fill_color([50, 60, 70, 255]);
+        let mut app = WoolyApp::new_for_test(state);
+        app.open_live_filter(ModalDialog::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            last_applied: (0.0, 0.0),
+        });
+        let spec = LiveFilterSpec::BrightnessContrast {
+            brightness: 1.0,
+            contrast: 0.0,
+        };
+        app.preview_live_filter(spec, |_, _| Some((0, 0, 4, 4)));
+        assert_eq!(app.state.stroke_dirty_rect, Some((0, 0, 4, 4)));
+        app.state.take_stroke_dirty_rect();
+        let rev = app.state.document_visual_revision;
+        app.preview_live_filter(spec, |_, _| Some((10, 10, 4, 4)));
+        assert_eq!(
+            app.state.change_since(rev),
+            crate::state::VisualChange::Pixels {
+                layer: 0,
+                bounds: (0, 0, 14, 14)
+            }
+        );
+        assert_eq!(app.state.stroke_dirty_rect, Some((0, 0, 14, 14)));
+        app.state.take_stroke_dirty_rect();
+
+        let rev = app.state.document_visual_revision;
+        app.preview_live_filter(spec, |_, _| None);
+        assert_eq!(
+            app.state.change_since(rev),
+            crate::state::VisualChange::Pixels {
+                layer: 0,
+                bounds: (10, 10, 4, 4)
+            }
+        );
+        app.state.take_stroke_dirty_rect();
+        let rev = app.state.document_visual_revision;
+        app.preview_live_filter(spec, |_, _| None);
+        assert_eq!(app.state.document_visual_revision, rev);
+        assert!(app.state.stroke_dirty_rect.is_none());
+        assert!(app.state.modified);
+    }
+
+    #[test]
+    fn shortcuts_draft_enter_commits_escape_cancels_and_blocks_others() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        state.text_draft = Some(crate::state::TextDraft {
+            x: 2.0,
+            y: 2.0,
+            text: "Hi".into(),
+            color: [255, 0, 0, 255],
+            focus_requested: false,
+            dragging: None,
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        let mut raw = egui::RawInput::default();
+        raw.events.push(press_key(egui::Key::Enter, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw, |_| app.handle_shortcuts(&ctx));
+        out.textures_delta.clear();
+        assert!(app.state.text_draft.is_none());
+        assert!(app.state.history.can_undo());
+        assert!(app.state.doc.layers[0].pixels != crate::document::Layer::new(32, 32, "blank").pixels);
+
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        let blank = state.doc.layers[0].pixels.clone();
+        state.text_draft = Some(crate::state::TextDraft {
+            x: 2.0,
+            y: 2.0,
+            text: "Hi".into(),
+            color: [255, 255, 255, 255],
+            focus_requested: false,
+            dragging: None,
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        let mut raw = egui::RawInput::default();
+        raw.events.push(press_key(egui::Key::Escape, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw, |_| app.handle_shortcuts(&ctx));
+        out.textures_delta.clear();
+        assert!(app.state.text_draft.is_none());
+        assert_eq!(app.state.doc.layers[0].pixels, blank);
+        assert!(!app.state.history.can_undo());
+
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.begin_stroke_undo();
+        state.doc.layers[0].pixels[0..4].copy_from_slice(&[1, 2, 3, 255]);
+        assert!(state.commit_stroke_undo());
+        state.text_draft = Some(crate::state::TextDraft {
+            x: 2.0,
+            y: 2.0,
+            text: "Hi".into(),
+            color: [255, 255, 255, 255],
+            focus_requested: false,
+            dragging: None,
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        let mut raw = egui::RawInput::default();
+        raw.events.push(press_key(
+            egui::Key::Z,
+            egui::Modifiers::COMMAND,
+        ));
+        let mut out = ctx.run_ui(raw, |_| app.handle_shortcuts(&ctx));
+        out.textures_delta.clear();
+        assert_eq!(app.state.doc.layers[0].pixel_premul(0, 0), [1, 2, 3, 255]);
+        assert!(app.state.text_draft.is_some());
+    }
+
+    #[test]
+    fn shortcuts_no_key_events_early_out_and_curve_enter_commits() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.selection = Some(Selection::Rect(0, 0, 4, 4));
+        let mut app = WoolyApp::new_for_test(state);
+        let mut raw = egui::RawInput::default();
+        raw.events
+            .push(egui::Event::PointerMoved(egui::pos2(5.0, 5.0)));
+        let mut out = ctx.run_ui(raw, |_| app.handle_shortcuts(&ctx));
+        out.textures_delta.clear();
+        assert!(matches!(
+            app.state.selection,
+            Some(Selection::Rect(0, 0, 4, 4))
+        ));
+
+        let mut state = AppState::new();
+        state.doc = Document::new(24, 24);
+        state.curve_draft = Some(crate::state::CurveDraft {
+            start: (2.0, 2.0),
+            end: (20.0, 20.0),
+            control: (10.0, 2.0),
+            stage: crate::state::CurveStage::AdjustingControl,
+            dragging_control: false,
+            color: [255, 0, 0, 255],
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        let mut raw = egui::RawInput::default();
+        raw.events.push(press_key(egui::Key::Enter, egui::Modifiers::NONE));
+        let mut out = ctx.run_ui(raw, |_| app.handle_shortcuts(&ctx));
+        out.textures_delta.clear();
+        assert!(app.state.curve_draft.is_none());
+        assert!(app.state.history.can_undo());
+    }
+
+    #[test]
+    fn char_to_egui_key_maps_alphanumeric_only() {
+        assert_eq!(char_to_egui_key('a'), Some(egui::Key::A));
+        assert_eq!(char_to_egui_key('Z'), Some(egui::Key::Z));
+        assert_eq!(char_to_egui_key('0'), Some(egui::Key::Num0));
+        assert_eq!(char_to_egui_key('9'), Some(egui::Key::Num9));
+        assert_eq!(char_to_egui_key('-'), None);
+        assert_eq!(char_to_egui_key('['), None);
+        assert_eq!(char_to_egui_key('é'), None);
+    }
+
+    #[test]
+    fn tool_keybind_switches_on_uppercase_text_event_and_keeps_unrelated_text() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        state.tool_keybinds = vec![(ToolKind::Eraser, Some('e')), (ToolKind::Fill, Some('g'))];
+        let mut app = WoolyApp::new_for_test(state);
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Text("E".into()));
+        raw.events.push(egui::Event::Text("q".into()));
+        let mut texts = Vec::new();
+        let mut out = ctx.run_ui(raw, |_| {
+            app.handle_shortcuts(&ctx);
+            texts = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Text(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.state.tool, ToolKind::Eraser);
+        assert_eq!(texts, vec!["q".to_string()]);
+    }
+
+    #[test]
+    fn paste_disconnected_channel_clears_pending_and_empty_keeps_it() {
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        let mut app = WoolyApp::new_for_test(state);
+        let (tx, rx) = std::sync::mpsc::channel::<(PastePayload, PastePayload)>();
+        app.pending_paste = Some(PendingPaste {
+            as_new_layer: false,
+            rx,
+        });
+        app.poll_pending_paste();
+        assert!(app.pending_paste.is_some());
+        drop(tx);
+        app.poll_pending_paste();
+        assert!(app.pending_paste.is_none());
+
+        let sentinel = Some((1, 1, vec![9, 9, 9, 255]));
+        app.state.clipboard = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send((sentinel.clone(), Some((2, 2, vec![255; 16])))).unwrap();
+        app.pending_paste = Some(PendingPaste {
+            as_new_layer: false,
+            rx,
+        });
+        app.poll_pending_paste();
+        assert!(app.pending_paste.is_none());
+        assert_eq!(app.state.clipboard, sentinel);
+        assert!(app.state.floating.is_some());
+    }
+
+    #[test]
+    fn copy_merged_flat_path_matches_layer_path_including_seed_color_boundary() {
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.doc.layers[0].pixels.fill_color([200, 100, 50, 255]);
+        for (x, y, px) in [
+            (5u32, 5u32, [20u8, 20, 20, 255]),
+            (6, 5, [110, 60, 35, 255]),
+            (7, 5, [20, 20, 20, 255]),
+        ] {
+            let i = state.doc.layers[0].idx(x, y);
+            state.doc.layers[0].pixels[i..i + 4].copy_from_slice(&px);
+        }
+        let mut region = crate::selection::RegionMask::new(16, 16);
+        region.insert(5, 5, 6, 1);
+        region.insert(5, 6, 7, 2);
+        let selections = [
+            None,
+            Some(Selection::Rect(2, 3, 5, 4)),
+            Some(Selection::Rect(-2, -1, 6, 6)),
+            Some(Selection::Rect(14, 14, 5, 5)),
+            Some(Selection::Region {
+                width: 16,
+                height: 16,
+                mask: std::sync::Arc::new(region),
+                tight_bbox: None,
+                outline_segments: std::sync::Arc::new(Vec::new()),
+                seed_color: Some([200, 100, 50, 255]),
+            }),
+        ];
+        let merged = state.doc.composite();
+        let mut temp = crate::document::Layer::new(16, 16, "Merged");
+        temp.pixels.copy_from_slice(&merged);
+        for (index, selection) in selections.iter().enumerate() {
+            let flat = copy_from_flat_and_selection(merged.clone(), 16, 16, selection);
+            let layer = copy_from_layer_and_selection(&temp, selection, 16, 16);
+            assert_eq!(flat, layer, "selection index {index}");
+            if let Some(Selection::Region { .. }) = selection {
+                let (_, _, data) = flat.expect("region copy");
+                let boundary = &data[4..8];
+                assert_eq!(boundary, &[100, 50, 25, 128]);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_merged_action_uses_flat_composite_for_selections_and_floating() {
+        let _clip = lock_clipboard_tests();
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        state.doc.layers[0].pixels.fill_color([10, 20, 30, 255]);
+        state.doc.add_layer();
+        state.doc.layers[1].pixels.fill_color([40, 50, 60, 255]);
+        state.selection = Some(Selection::Rect(2, 2, 3, 3));
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::CopyMerged);
+        assert_eq!(app.active_toast(), Some("Copied merged"));
+        let (w, h, data) = app.state.clipboard.as_ref().expect("clipboard").clone();
+        assert_eq!((w, h), (3, 3));
+        let mut expected = crate::document::Layer::new(8, 8, "m");
+        expected.pixels.copy_from_slice(&app.state.doc.composite());
+        assert_eq!(
+            data,
+            copy_rect(&expected, 2, 2, 3, 3)
+        );
+
+        app.state.selection = None;
+        app.handle_top_bar_action(&ctx, TopBarAction::CopyMerged);
+        let (w, h, data) = app.state.clipboard.as_ref().expect("clipboard").clone();
+        assert_eq!((w, h), (8, 8));
+        assert_eq!(data, app.state.doc.composite());
+
+        let mut float_state = AppState::new();
+        float_state.doc = Document::new(8, 8);
+        float_state.doc.layers[0].pixels.fill_color([10, 20, 30, 255]);
+        float_state.floating = Some(FloatingSelection::new_pasted(
+            2,
+            2,
+            [255, 0, 0, 255].repeat(4),
+            1.0,
+            1.0,
+        ));
+        float_state.selection = None;
+        let mut app = WoolyApp::new_for_test(float_state);
+        let expected = clone_tab_doc_with_floating_committed(&app.state, app.state.active_tab_id)
+            .unwrap()
+            .composite();
+        app.handle_top_bar_action(&ctx, TopBarAction::CopyMerged);
+        let (w, h, data) = app.state.clipboard.as_ref().expect("clipboard").clone();
+        assert_eq!((w, h), (8, 8));
+        assert_eq!(data, expected);
+    }
+
+    #[test]
+    fn undo_redo_and_merge_flatten_keep_canvas_texture() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        state.doc.layers[0].pixels.fill_color([90, 40, 20, 255]);
+        state.doc.add_layer();
+        state.doc.layers[1].pixels.fill_color([20, 90, 40, 255]);
+        state.doc.layers[1].opacity = 0.5;
+        state.doc.active_layer = 1;
+        state.bump_stack_revision();
+        let mut app = WoolyApp::new_for_test(state);
+        run_ui_frame(&ctx, &mut app);
+        run_ui_frame(&ctx, &mut app);
+        assert!(app.canvas.canvas_texture.is_some());
+        assert_ne!(app.canvas.uploaded_revision, u64::MAX);
+        assert_eq!(app.canvas.uploaded_revision, app.state.document_visual_revision);
+
+        app.handle_top_bar_action(&ctx, TopBarAction::LayerAdd);
+        run_ui_frame(&ctx, &mut app);
+        let uploaded = app.canvas.uploaded_revision;
+        assert_eq!(app.state.doc.layers.len(), 3);
+        app.undo();
+        assert_eq!(app.state.doc.layers.len(), 2);
+        assert!(app.canvas.canvas_texture.is_some());
+        assert_eq!(app.canvas.uploaded_revision, uploaded);
+        run_ui_frame(&ctx, &mut app);
+        assert_eq!(app.canvas.uploaded_revision, app.state.document_visual_revision);
+        assert_ne!(app.canvas.uploaded_revision, uploaded);
+
+        let uploaded = app.canvas.uploaded_revision;
+        app.handle_top_bar_action(&ctx, TopBarAction::LayerMergeVisible);
+        assert!(app.canvas.canvas_texture.is_some());
+        assert_eq!(app.canvas.uploaded_revision, uploaded);
+        assert_eq!(app.state.doc.layers.len(), 1);
+        run_ui_frame(&ctx, &mut app);
+        assert_eq!(app.canvas.uploaded_revision, app.state.document_visual_revision);
+
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        state.doc.layers[0].pixels.fill_color([90, 40, 20, 255]);
+        state.doc.add_layer();
+        state.doc.layers[1].pixels.fill_color([20, 90, 40, 255]);
+        state.doc.add_layer();
+        state.doc.layers[2].pixels.fill_color([20, 40, 90, 255]);
+        state.bump_stack_revision();
+        let mut app = WoolyApp::new_for_test(state);
+        run_ui_frame(&ctx, &mut app);
+        let uploaded = app.canvas.uploaded_revision;
+        app.handle_layers_action(LayersAction::MergeDownAt(2));
+        assert_eq!(app.state.doc.layers.len(), 2);
+        assert!(app.canvas.canvas_texture.is_some());
+        assert_eq!(app.canvas.uploaded_revision, uploaded);
+        let uploaded = app.canvas.uploaded_revision;
+        app.handle_top_bar_action(&ctx, TopBarAction::LayerFlatten);
+        assert_eq!(app.state.doc.layers.len(), 1);
+        assert!(app.canvas.canvas_texture.is_some());
+        assert_eq!(app.canvas.uploaded_revision, uploaded);
+        run_ui_frame(&ctx, &mut app);
+        assert_eq!(app.canvas.uploaded_revision, app.state.document_visual_revision);
+    }
+
+    #[test]
+    fn place_pasted_float_bumps_floating_revision_only() {
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        let mut app = WoolyApp::new_for_test(state);
+        app.canvas.uploaded_revision = 7;
+        let visual = app.state.document_visual_revision;
+        let save = app.state.save_revision;
+        app.place_pasted_float(2, 2, vec![255; 16]);
+        assert!(app.state.floating.is_some());
+        assert_eq!(app.state.tool, ToolKind::Move);
+        assert!(app.state.modified);
+        assert_eq!(app.state.document_visual_revision, visual);
+        assert_eq!(app.state.save_revision, save + 1);
+        assert_eq!(app.canvas.uploaded_revision, 7);
+    }
+
+    #[test]
+    fn cut_locked_layer_skips_copy_and_keeps_clipboard() {
+        let _clip = lock_clipboard_tests();
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        state.doc.layers[0].pixels.fill_color([10, 20, 30, 255]);
+        state.doc.layers[0].locked = true;
+        state.selection = Some(Selection::Rect(0, 0, 4, 4));
+        state.clipboard = Some((1, 1, vec![9, 9, 9, 255]));
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::Cut);
+        assert_eq!(
+            app.state.clipboard,
+            Some((1, 1, vec![9, 9, 9, 255]))
+        );
+        assert!(matches!(
+            app.state.selection,
+            Some(Selection::Rect(0, 0, 4, 4))
+        ));
+        assert_eq!(app.state.doc.layers[0].pixel_premul(0, 0), [10, 20, 30, 255]);
+        assert_eq!(app.active_toast(), Some("Layer is locked"));
+
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        state.doc.layers[0].pixels.fill_color([10, 20, 30, 255]);
+        state.selection = Some(Selection::Rect(0, 0, 4, 4));
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::Cut);
+        let (w, h, data) = app.state.clipboard.as_ref().expect("clipboard").clone();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(data, [10, 20, 30, 255].repeat(16));
+        assert_eq!(app.state.doc.layers[0].pixel_premul(0, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn crop_to_selection_full_canvas_is_noop() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.selection = Some(Selection::Rect(0, 0, 16, 16));
+        let mut app = WoolyApp::new_for_test(state);
+        app.state.active_tab_needs_fit = false;
+        app.canvas.uploaded_revision = 5;
+        app.handle_top_bar_action(&ctx, TopBarAction::CropToSelection);
+        assert!(!app.state.history.can_undo());
+        assert_eq!((app.state.doc.width, app.state.doc.height), (16, 16));
+        assert_eq!(app.canvas.uploaded_revision, 5);
+        assert!(!app.state.active_tab_needs_fit);
+
+        app.state.selection = Some(Selection::Rect(2, 2, 8, 8));
+        app.handle_top_bar_action(&ctx, TopBarAction::CropToSelection);
+        assert_eq!((app.state.doc.width, app.state.doc.height), (8, 8));
+        assert!(app.state.history.can_undo());
+        assert!(app.state.active_tab_needs_fit);
+        assert_eq!(app.canvas.uploaded_revision, u64::MAX);
+    }
+
+    #[test]
+    fn create_new_document_fills_with_expected_premul_pixels() {
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.create_new_document(4, 4, CanvasFillMode::White);
+        assert_eq!(app.state.doc.layers[0].pixel_premul(0, 0), [255, 255, 255, 255]);
+        app.create_new_document(4, 4, CanvasFillMode::Transparent);
+        assert_eq!(app.state.doc.layers[0].pixel_premul(0, 0), [0, 0, 0, 0]);
+        app.state.bg = [100, 150, 200, 128];
+        app.create_new_document(4, 4, CanvasFillMode::BgColor);
+        assert_eq!(app.state.doc.layers[0].pixel_premul(0, 0), [50, 75, 100, 128]);
+        assert_eq!(app.state.doc.layers[0].pixel_premul(3, 3), [50, 75, 100, 128]);
+    }
+
+    #[test]
+    fn closed_tab_budget_uses_heap_bytes_and_skips_pristine_tabs() {
+        let state = AppState::new();
+        let mut app = WoolyApp::new_for_test(state);
+        let active = app.state.active_tab_id;
+        app.record_closed_tab(active);
+        assert!(app.closed_tabs.is_empty());
+
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let id = app.state.add_tab(Document::new(4096, 4096), false, false, false);
+            ids.push(id);
+        }
+        for id in ids {
+            app.record_closed_tab(id);
+        }
+        assert_eq!(app.closed_tabs.len(), 3);
+        for closed in &app.closed_tabs {
+            assert!(closed.bytes < 1024 * 1024, "bytes {}", closed.bytes);
+        }
+
+        app.closed_tabs.clear();
+        let mut painted = Vec::new();
+        for _ in 0..3 {
+            let mut doc = Document::new(4096, 4096);
+            let pixels = &mut doc.layers[0].pixels;
+            for tile in 0..pixels.tile_count() {
+                pixels.tile_mut(tile)[0] = (tile % 251) as u8;
+            }
+            let id = app.state.add_tab(doc, false, false, false);
+            painted.push(id);
+        }
+        for id in painted {
+            app.record_closed_tab(id);
+        }
+        assert_eq!(app.closed_tabs.len(), 1);
+        assert!(app.closed_tabs[0].bytes > 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn recovery_saved_ignores_closed_tab_ids() {
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        let active = app.state.active_tab_id;
+        app.record_recovery_saved(active, 3);
+        assert_eq!(app.state.autosaved_revisions.get(&active), Some(&3));
+        app.record_recovery_saved(999_999, 7);
+        assert!(!app.state.autosaved_revisions.contains_key(&999_999));
+    }
+
+    #[test]
+    fn open_path_or_focus_existing_and_adopt_switch_without_loading() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        let path = PathBuf::from("/nonexistent/wooly-b1-test.png");
+        let other = state.add_tab(Document::new(12, 12), false, false, false);
+        state
+            .tabs
+            .iter_mut()
+            .find(|slot| slot.id == other)
+            .unwrap()
+            .inactive
+            .as_mut()
+            .unwrap()
+            .doc
+            .path = Some(path.clone());
+        let mut app = WoolyApp::new_for_test(state);
+        app.open_path_or_focus_existing(&ctx, path.clone());
+        assert_eq!(app.state.active_tab_id, other);
+        assert_eq!(app.io.pending_load_count(), 0);
+
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        let path2 = PathBuf::from("/nonexistent/wooly-b1-adopt.png");
+        let other2 = state.add_tab(Document::new(12, 12), false, false, false);
+        state
+            .tabs
+            .iter_mut()
+            .find(|slot| slot.id == other2)
+            .unwrap()
+            .inactive
+            .as_mut()
+            .unwrap()
+            .doc
+            .path = Some(path2.clone());
+        let mut app = WoolyApp::new_for_test(state);
+        let tabs_before = app.state.tabs.len();
+        let mut loaded = Document::new(12, 12);
+        loaded.path = Some(path2);
+        app.adopt_loaded_document(loaded);
+        assert_eq!(app.state.active_tab_id, other2);
+        assert_eq!(app.state.tabs.len(), tabs_before);
+    }
+
+    #[test]
+    fn csd_resize_emits_begin_resize_only_on_window_edges() {
+        let ctx = egui::Context::default();
+        let app = WoolyApp::new_for_test(AppState::new());
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let run = |pos: Option<egui::Pos2>, modal: bool, max: bool| {
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |_| {
+                app.handle_csd_resize(&ctx, modal, max, rect, pos, true);
+            });
+            out.textures_delta.clear();
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.commands.clone())
+                .unwrap_or_default()
+        };
+        let commands = run(Some(egui::pos2(0.0, 300.0)), false, false);
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd,
+            egui::ViewportCommand::BeginResize(egui::ResizeDirection::West)
+        )));
+        let commands = run(Some(egui::pos2(800.0, 600.0)), false, false);
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd,
+            egui::ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast)
+        )));
+        assert!(run(Some(egui::pos2(400.0, 300.0)), false, false).is_empty());
+        assert!(run(Some(egui::pos2(0.0, 300.0)), true, false).is_empty());
+        assert!(run(Some(egui::pos2(0.0, 300.0)), false, true).is_empty());
+    }
+
+    #[test]
+    fn hud_and_toast_reuse_cached_text_without_per_label_allocations() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut state = AppState::new();
+        state.doc = Document::new(64, 48);
+        state.doc.layers[0].name = "Paint".into();
+        state.doc.layers[0].locked = true;
+        state.doc.layers[0].alpha_lock = true;
+        state.selection = Some(Selection::Rect(1, 2, 3, 4));
+        let io = IoManager::new();
+        let theme = ThemeColors::dark();
+        let run_hud = |cursor: Option<(f64, f64)>, toast: Option<&str>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 100.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                top_bar::show_status_hud(ui, &state, &io, &theme, cursor, toast);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let out = run_hud(Some((10.5, 20.25)), Some("Saved"));
+        let texts = output_texts(&out);
+        for expected in [
+            "64 × 48 px",
+            "3 × 4",
+            "Paint",
+            "[Locked]",
+            "[α]",
+            "(10, 20)",
+            "Saved",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "missing {expected} in {texts:?}"
+            );
+        }
+        let ((), empty_allocs, empty_bytes) = measure_allocs(|| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 100.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |_| {});
+            out.textures_delta.clear();
+        });
+        let doc_cache_id = egui::Id::unique(("hud_doc", theme.dark));
+        let cached_before = ctx
+            .data(|d| {
+                d.get_temp::<((u32, u32), std::sync::Arc<egui::Galley>)>(doc_cache_id)
+            })
+            .map(|(_, galley)| galley)
+            .expect("doc galley cached");
+        let ((), allocs, bytes) = measure_allocs(|| {
+            let _ = run_hud(Some((10.5, 20.25)), Some("Saved"));
+        });
+        let cached_after = ctx
+            .data(|d| {
+                d.get_temp::<((u32, u32), std::sync::Arc<egui::Galley>)>(doc_cache_id)
+            })
+            .map(|(_, galley)| galley)
+            .expect("doc galley cached");
+        assert!(
+            std::sync::Arc::ptr_eq(&cached_before, &cached_after),
+            "HUD text galley was rebuilt on a steady frame"
+        );
+        assert!(
+            allocs <= empty_allocs + 8,
+            "HUD steady frame allocated {allocs} vs empty frame {empty_allocs} ({bytes} vs {empty_bytes} bytes)"
+        );
+        assert!(
+            bytes <= empty_bytes + 4096,
+            "HUD steady frame allocated {bytes} bytes vs empty frame {empty_bytes}"
+        );
+
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.show_toast("Saved");
+        assert!(matches!(
+            app.toast.as_ref().map(|(m, _)| m),
+            Some(Cow::Borrowed("Saved"))
+        ));
+        assert_eq!(app.active_toast(), Some("Saved"));
+        app.toast.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(3);
+        assert_eq!(app.active_toast(), None);
+        app.expire_toast();
+        assert!(app.toast.is_none());
+        app.show_toast(format!("Exported ({})", "x.png"));
+        assert!(matches!(
+            app.toast.as_ref().map(|(m, _)| m),
+            Some(Cow::Owned(_))
+        ));
+    }
+
+    #[test]
+    fn lazy_widget_tooltips_only_format_when_hovered() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let mut calls = 0usize;
+        let mut rect = egui::Rect::NOTHING;
+        let run = |pos: Option<egui::Pos2>, time: f64, calls: &mut usize, rect: &mut egui::Rect| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 100.0),
+                )),
+                time: Some(time),
+                events: pos.into_iter().map(egui::Event::PointerMoved).collect(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(
+                    egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(80.0, 30.0)),
+                    egui::Sense::click(),
+                );
+                *rect = resp.rect;
+                let _ = widgets::hover_tooltip_lazy(resp, || {
+                    *calls += 1;
+                    "Lazy tip".to_owned()
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let _ = run(Some(egui::pos2(250.0, 80.0)), 0.0, &mut calls, &mut rect);
+        assert_eq!(calls, 0);
+        let center = rect.center();
+        let mut saw_tip = false;
+        for step in 0..8 {
+            let out = run(Some(center), 1.0 + step as f64 * 0.1, &mut calls, &mut rect);
+            if calls > 0 && output_texts(&out).iter().any(|t| t == "Lazy tip") {
+                saw_tip = true;
+                break;
+            }
+        }
+        assert!(calls > 0, "lazy tooltip closure never ran on hover");
+        assert!(saw_tip, "lazy tooltip text never painted");
+    }
+
+    #[test]
+    fn tab_pill_lazy_tooltip_and_static_tooltip_accessibility() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let theme = ThemeColors::dark();
+        let mut atlas = IconAtlas::new();
+        let mut calls = 0usize;
+        let mut rect = egui::Rect::NOTHING;
+        let mut run = |pos: Option<egui::Pos2>, time: f64, calls: &mut usize, rect: &mut egui::Rect| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 80.0),
+                )),
+                time: Some(time),
+                events: pos.into_iter().map(egui::Event::PointerMoved).collect(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let (resp, _) = widgets::tab_pill_with_tooltip(
+                    ui,
+                    &mut atlas,
+                    &theme,
+                    String::from("Tab A"),
+                    || {
+                        *calls += 1;
+                        "Tab tip".to_owned()
+                    },
+                    false,
+                    false,
+                );
+                *rect = resp.rect;
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let _ = run(Some(egui::pos2(350.0, 60.0)), 0.0, &mut calls, &mut rect);
+        assert_eq!(calls, 0);
+        let center = rect.center();
+        let mut saw_tip = false;
+        for step in 0..8 {
+            let out = run(Some(center), 1.0 + step as f64 * 0.1, &mut calls, &mut rect);
+            if calls > 0 && output_texts(&out).iter().any(|t| t == "Tab tip") {
+                saw_tip = true;
+                break;
+            }
+        }
+        assert!(calls > 0);
+        assert!(saw_tip, "tab tooltip text never painted");
+
+        let a11y_ctx = egui::Context::default();
+        a11y_ctx.enable_accesskit();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(200.0, 80.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = a11y_ctx.run_ui(raw, |ui| {
+            let resp = ui.button("Go");
+            let _ = widgets::hover_tooltip(resp, "Static tip");
+        });
+        out.textures_delta.clear();
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("accesskit update");
+        let mut found = false;
+        for (_, node) in &update.nodes {
+            let label = node.label().unwrap_or("");
+            let description = node.description().unwrap_or("");
+            if label == "Go" && description == "Static tip" {
+                found = true;
+            }
+        }
+        assert!(found, "button node missing tooltip description");
+    }
+
+    #[test]
+    fn segmented_control_click_updates_selection() {
+        let ctx = egui::Context::default();
+        let theme = ThemeColors::dark();
+        let mut selected = 0usize;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 80.0),
+            )),
+            ..Default::default()
+        };
+        let mut click = None;
+        let mut control_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(raw, |ui| {
+            let resp = widgets::segmented_control(ui, &theme, &["One", "Two", "Three"], &mut selected);
+            control_rect = resp.rect;
+            if resp.changed() {
+                click = Some(selected);
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(click, None);
+        // Click the middle segment.
+        let click_pos = control_rect.center();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 80.0),
+            )),
+            time: Some(1.0),
+            events: vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let resp = widgets::segmented_control(ui, &theme, &["One", "Two", "Three"], &mut selected);
+            if resp.changed() {
+                click = Some(selected);
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(selected, 1);
+        assert_eq!(click, Some(1));
+    }
+
+    #[test]
+    fn top_bar_draft_commit_cancel_switch_and_select_tab() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        let blank = state.doc.layers[0].pixels.clone();
+        state.text_draft = Some(crate::state::TextDraft {
+            x: 2.0,
+            y: 2.0,
+            text: "Hi".into(),
+            color: [255, 0, 0, 255],
+            focus_requested: false,
+            dragging: None,
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::CommitActiveDraft);
+        assert!(app.state.text_draft.is_none());
+        assert!(app.state.history.can_undo());
+        assert_ne!(app.state.doc.layers[0].pixels, blank);
+
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        let blank = state.doc.layers[0].pixels.clone();
+        state.text_draft = Some(crate::state::TextDraft {
+            x: 2.0,
+            y: 2.0,
+            text: "Hi".into(),
+            color: [255, 255, 255, 255],
+            focus_requested: false,
+            dragging: None,
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::CancelActiveDraft);
+        assert!(app.state.text_draft.is_none());
+        assert!(!app.state.history.can_undo());
+        assert_eq!(app.state.doc.layers[0].pixels, blank);
+
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        state.curve_draft = Some(crate::state::CurveDraft {
+            start: (2.0, 2.0),
+            end: (20.0, 20.0),
+            control: (10.0, 2.0),
+            stage: crate::state::CurveStage::AdjustingControl,
+            dragging_control: false,
+            color: [255, 0, 0, 255],
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::CommitActiveDraft);
+        assert!(app.state.curve_draft.is_none());
+        assert!(app.state.history.can_undo());
+
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        state.crop_draft = Some(crate::state::CropDraft {
+            x: 2,
+            y: 2,
+            w: 8,
+            h: 8,
+            drag: None,
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::CommitActiveDraft);
+        assert!(app.state.crop_draft.is_none());
+        assert_eq!((app.state.doc.width, app.state.doc.height), (8, 8));
+        assert!(app.state.history.can_undo());
+
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        state.crop_draft = Some(crate::state::CropDraft {
+            x: 2,
+            y: 2,
+            w: 8,
+            h: 8,
+            drag: None,
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::CancelActiveDraft);
+        assert!(app.state.crop_draft.is_none());
+        assert_eq!((app.state.doc.width, app.state.doc.height), (32, 32));
+        assert!(!app.state.history.can_undo());
+
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        state.tool = ToolKind::Text;
+        state.text_draft = Some(crate::state::TextDraft {
+            x: 2.0,
+            y: 2.0,
+            text: "Switch".into(),
+            color: [255, 0, 0, 255],
+            focus_requested: false,
+            dragging: None,
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::SwitchTool(ToolKind::Brush));
+        assert_eq!(app.state.tool, ToolKind::Brush);
+        assert!(app.state.text_draft.is_none());
+        assert!(app.state.history.can_undo());
+
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        state.tool = ToolKind::Text;
+        state.text_draft = Some(crate::state::TextDraft {
+            x: 2.0,
+            y: 2.0,
+            text: "  ".into(),
+            color: [255, 255, 255, 255],
+            focus_requested: false,
+            dragging: None,
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::SwitchTool(ToolKind::Brush));
+        assert_eq!(app.state.tool, ToolKind::Brush);
+        assert!(app.state.text_draft.is_none());
+        assert!(!app.state.history.can_undo());
+
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        let active = state.active_tab_id;
+        let other = state.add_tab(Document::new(16, 16), false, false, false);
+        state.text_draft = Some(crate::state::TextDraft {
+            x: 2.0,
+            y: 2.0,
+            text: "Hi".into(),
+            color: [255, 255, 255, 255],
+            focus_requested: false,
+            dragging: None,
+        });
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::SelectTab(other));
+        assert_eq!(app.state.active_tab_id, other);
+        assert!(app.state.text_draft.is_none());
+
+        app.state.active_tab_id = other;
+        app.state.text_draft = Some(crate::state::TextDraft {
+            x: 2.0,
+            y: 2.0,
+            text: "Same".into(),
+            color: [255, 255, 255, 255],
+            focus_requested: false,
+            dragging: None,
+        });
+        app.handle_top_bar_action(&ctx, TopBarAction::SelectTab(other));
+        assert_eq!(app.state.active_tab_id, other);
+        assert!(app.state.text_draft.is_none());
+        let _ = active;
+    }
+
+    #[test]
+    fn invert_selection_locked_float_warns_and_keeps_selection() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.doc.layers[0].locked = true;
+        state.selection = Some(Selection::Rect(0, 0, 4, 4));
+        state.floating = Some(FloatingSelection::new_pasted(
+            2,
+            2,
+            [255, 0, 0, 255].repeat(4),
+            0.0,
+            0.0,
+        ));
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::InvertSelection);
+        assert!(matches!(
+            app.state.selection,
+            Some(Selection::Rect(0, 0, 4, 4))
+        ));
+        assert!(app.state.floating.is_some());
+        assert_eq!(app.active_toast(), Some("Layer is locked"));
+
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        state.selection = Some(Selection::Rect(0, 0, 4, 4));
+        state.floating = Some(FloatingSelection::new_pasted(
+            2,
+            2,
+            [255, 0, 0, 255].repeat(4),
+            0.0,
+            0.0,
+        ));
+        assert!(canvas::CanvasViewState::invert_selection(&mut state));
+        assert!(state.floating.is_none());
+        assert!(state.history.can_undo());
+        let inverted = state.selection.clone().expect("selection after invert");
+        assert!(!inverted.contains_point(0.5, 0.5));
+        assert!(!inverted.contains_point(3.5, 3.5));
+        assert!(inverted.contains_point(10.5, 10.5));
+        let again = Selection::invert(Some(&Selection::Rect(0, 0, 4, 4)), 16, 16)
+            .expect("inverted selection");
+        assert!(!again.contains_point(0.5, 0.5));
+        assert!(again.contains_point(10.5, 10.5));
+
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        let mut app = WoolyApp::new_for_test(state);
+        app.handle_top_bar_action(&ctx, TopBarAction::InvertSelection);
+        assert!(app.state.selection.is_some());
+    }
+
+    #[test]
+    fn scale_image_noop_skips_history_and_invalidation() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        let mut app = WoolyApp::new_for_test(state);
+        app.state.active_tab_needs_fit = false;
+        app.canvas.uploaded_revision = 9;
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::ScaleImage {
+                width: 16,
+                height: 16,
+                filter: ScaleFilter::Lanczos3,
+            },
+        );
+        assert!(!app.state.history.can_undo());
+        assert_eq!((app.state.doc.width, app.state.doc.height), (16, 16));
+        assert_eq!(app.canvas.uploaded_revision, 9);
+        assert!(!app.state.active_tab_needs_fit);
+
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::ScaleImage {
+                width: 8,
+                height: 8,
+                filter: ScaleFilter::Lanczos3,
+            },
+        );
+        assert_eq!((app.state.doc.width, app.state.doc.height), (8, 8));
+        assert!(app.state.history.can_undo());
+        assert!(app.state.active_tab_needs_fit);
+        assert_eq!(app.canvas.uploaded_revision, u64::MAX);
+    }
+
+    #[test]
+    fn save_prompt_split_and_tab_helpers_match_flags() {
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        let active = state.active_tab_id;
+        let dirty = state.add_tab(Document::new(8, 8), true, false, false);
+        let clean = state.add_tab(Document::new(8, 8), false, false, false);
+        let floating = state.add_tab(Document::new(8, 8), false, false, false);
+        state
+            .tabs
+            .iter_mut()
+            .find(|s| s.id == floating)
+            .unwrap()
+            .inactive
+            .as_mut()
+            .unwrap()
+            .floating = Some(FloatingSelection::new_pasted(1, 1, vec![255; 4], 0.0, 0.0));
+        let (to_close, dirty_ids) = split_close_candidates(&state, state.tabs.iter());
+        assert_eq!(to_close, vec![active, clean]);
+        assert_eq!(dirty_ids, vec![dirty, floating]);
+        let app = WoolyApp::new_for_test(state);
+        assert_eq!(app.dirty_tab_ids(), vec![dirty, floating]);
+    }
+
+
+    fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+        crate::ui::canvas::alloc_counter::start();
+        let result = f();
+        let (allocs, bytes) = crate::ui::canvas::alloc_counter::stop();
+        (result, allocs, bytes)
+    }
+
+    fn bench_app_4096() -> (egui::Context, WoolyApp) {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut state = AppState::new();
+        state.doc = Document::new(4096, 4096);
+        state.doc.layers[0].pixels.fill_color([200, 80, 60, 255]);
+        state.doc.add_layer();
+        state.doc.layers[1].pixels.fill_color([60, 120, 200, 160]);
+        state.doc.add_layer();
+        state.doc.layers[2].pixels.fill_color([250, 220, 40, 255]);
+        state.doc.add_layer();
+        state.doc.layers[3].pixels.fill_color([20, 20, 20, 255]);
+        state.doc.active_layer = 1;
+        state.bump_stack_revision();
+        (ctx, WoolyApp::new_for_test(state))
+    }
+
+    fn run_bench_frame(ctx: &egui::Context, app: &mut WoolyApp) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            max_texture_side: Some(16384),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.show(ui));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with --ignored --nocapture bench_"]
+    fn bench_live_filter_preview_4096() {
+        let (ctx, mut app) = bench_app_4096();
+        app.state.selection = Some(Selection::Rect(1024, 1024, 512, 512));
+        run_bench_frame(&ctx, &mut app);
+        run_bench_frame(&ctx, &mut app);
+        app.handle_top_bar_action(&ctx, TopBarAction::FilterBrightnessContrast);
+        let mut preview_ms = Vec::new();
+        let mut frame_ms = Vec::new();
+        let mut frame_allocs = Vec::new();
+        for tick in 1..=6 {
+            let brightness = tick as f32 * 8.0;
+            let rev_before = app.state.document_visual_revision;
+            let preview_start = std::time::Instant::now();
+            app.handle_dialog_outcome(
+                &ctx,
+                DialogOutcome::PreviewBrightnessContrast {
+                    brightness,
+                    contrast: 0.0,
+                },
+            );
+            preview_ms.push(preview_start.elapsed().as_secs_f64() * 1000.0);
+            let change = app.state.change_since(rev_before);
+            let ((), alloc_count, alloc_bytes) = measure_allocs(|| {
+                let start = std::time::Instant::now();
+                run_bench_frame(&ctx, &mut app);
+                frame_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            });
+            frame_allocs.push((alloc_count, alloc_bytes));
+            println!(
+                "BENCH tick {tick}: preview={:.2}ms frame={:.2}ms allocs={} alloc_mb={:.1} change={change:?} dirty={:?}",
+                preview_ms.last().unwrap(),
+                frame_ms.last().unwrap(),
+                alloc_count,
+                alloc_bytes as f64 / (1024.0 * 1024.0),
+                app.state.stroke_dirty_rect,
+            );
+        }
+        let apply_start = std::time::Instant::now();
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::ApplyBrightnessContrast {
+                brightness: 48.0,
+                contrast: 0.0,
+            },
+        );
+        let apply_ms = apply_start.elapsed().as_secs_f64() * 1000.0;
+        run_bench_frame(&ctx, &mut app);
+        preview_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        frame_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median_preview = preview_ms[preview_ms.len() / 2];
+        let median_frame = frame_ms[frame_ms.len() / 2];
+        let median_alloc = frame_allocs[frame_allocs.len() / 2].0;
+        println!(
+            "BENCH live_filter_preview_4096 median_preview_ms={median_preview:.2} median_frame_ms={median_frame:.2} median_frame_allocs={median_alloc} apply_ms={apply_ms:.2}"
+        );
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with --ignored --nocapture bench_"]
+    fn bench_copy_merged_4096() {
+        for (label, selection) in [
+            ("none", None),
+            ("rect", Some(Selection::Rect(1024, 1024, 512, 512))),
+        ] {
+            let (_ctx, mut app) = bench_app_4096();
+            app.state.selection = selection;
+            let mut ms = 0.0;
+            let ((), alloc_count, alloc_bytes) = measure_allocs(|| {
+                let start = std::time::Instant::now();
+                app.handle_top_bar_action(&_ctx, TopBarAction::CopyMerged);
+                ms = start.elapsed().as_secs_f64() * 1000.0;
+            });
+            println!(
+                "BENCH copy_merged_4096[{label}] ms={ms:.2} allocs={alloc_count} alloc_mb={:.1} clipboard_mb={:.1}",
+                alloc_bytes as f64 / (1024.0 * 1024.0),
+                app.state
+                    .clipboard
+                    .as_ref()
+                    .map(|(_, _, b)| b.len() as f64 / (1024.0 * 1024.0))
+                    .unwrap_or(0.0),
+            );
+            app.state.clipboard = None;
+        }
     }
 }

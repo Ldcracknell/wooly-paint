@@ -2,6 +2,7 @@
 
 use super::theme::ThemeColors;
 use crate::assets_embed::{IconAtlas, UiIcon};
+use egui::emath::GuiRounding as _;
 use egui::{Color32, CornerRadius, Frame, Response, Sense, Stroke, Ui, Vec2};
 
 const ICON_BTN: f32 = 28.0;
@@ -41,6 +42,26 @@ pub fn icon_button_compact(
     )
 }
 
+pub fn icon_button_compact_lazy(
+    ui: &mut Ui,
+    atlas: &mut IconAtlas,
+    theme: &ThemeColors,
+    icon: UiIcon,
+    active: bool,
+    tooltip: impl FnOnce() -> String,
+) -> Response {
+    let response = icon_button_paint(
+        ui,
+        atlas,
+        theme,
+        icon,
+        active,
+        ICON_BTN_COMPACT,
+        ICON_PX_COMPACT,
+    );
+    hover_tooltip_lazy(response, tooltip)
+}
+
 fn icon_button_sized(
     ui: &mut Ui,
     atlas: &mut IconAtlas,
@@ -48,6 +69,19 @@ fn icon_button_sized(
     icon: UiIcon,
     active: bool,
     tooltip: &str,
+    btn: f32,
+    icon_px: f32,
+) -> Response {
+    let response = icon_button_paint(ui, atlas, theme, icon, active, btn, icon_px);
+    hover_tooltip(response, tooltip)
+}
+
+fn icon_button_paint(
+    ui: &mut Ui,
+    atlas: &mut IconAtlas,
+    theme: &ThemeColors,
+    icon: UiIcon,
+    active: bool,
     btn: f32,
     icon_px: f32,
 ) -> Response {
@@ -96,10 +130,59 @@ fn icon_button_sized(
     } else {
         theme.text_secondary
     };
-    let image = atlas.image(ui.ctx(), icon, icon_px, tint);
-    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_px));
-    image.paint_at(ui, icon_rect);
-    response.on_hover_text(tooltip)
+    let handle = atlas.texture(ui.ctx(), icon);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_px))
+        .round_to_pixels(ui.pixels_per_point());
+    ui.painter().image(
+        handle.id(),
+        icon_rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        tint,
+    );
+    response
+}
+
+fn describe_for_accessibility(ctx: &egui::Context, id: egui::Id, text: &str) {
+    if ctx.has_accesskit_node(id) {
+        ctx.accesskit_node_builder(id, |node| {
+            if node.description().is_none() {
+                node.set_description(text);
+            }
+            if node.role() != egui::accesskit::Role::Label
+                && node.labelled_by().is_empty()
+                && node.label().is_none_or(str::is_empty)
+            {
+                node.set_label(text);
+            }
+        });
+    }
+}
+
+/// Hover tooltip that mirrors egui's `on_hover_text` accessibility metadata without
+/// converting the `&str` into an owned `WidgetText` on every frame.
+pub fn hover_tooltip(response: Response, text: &str) -> Response {
+    describe_for_accessibility(&response.ctx, response.id, text);
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text));
+    })
+}
+
+/// Hover tooltip whose text is only formatted when hovered (or when an accessibility
+/// node needs a description).
+pub fn hover_tooltip_lazy(response: Response, text: impl FnOnce() -> String) -> Response {
+    if response.ctx.has_accesskit_node(response.id) {
+        let text = text();
+        describe_for_accessibility(&response.ctx, response.id, &text);
+        return response.on_hover_ui(move |ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.add(egui::Label::new(text));
+        });
+    }
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text()));
+    })
 }
 
 pub fn segmented_control(
@@ -110,15 +193,16 @@ pub fn segmented_control(
 ) -> Response {
     let height = 26.0;
     let mut total_w = 4.0;
-    let mut widths = Vec::with_capacity(labels.len());
+    let font_id = egui::FontId::proportional(12.0);
+    let mut laid_out = Vec::with_capacity(labels.len());
     for label in labels {
         let g = ui.painter().layout_no_wrap(
             (*label).to_owned(),
-            egui::FontId::proportional(12.0),
+            font_id.clone(),
             theme.text_primary,
         );
         let w = (g.size().x + 16.0).max(36.0);
-        widths.push(w);
+        laid_out.push((g, w));
         total_w += w;
     }
     let (rect, mut response) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
@@ -131,10 +215,11 @@ pub fn segmented_control(
         egui::StrokeKind::Inside,
     );
     let mut x = rect.left() + 2.0;
-    for (i, label) in labels.iter().enumerate() {
+    for (i, _label) in labels.iter().enumerate() {
+        let (galley, width) = &laid_out[i];
         let pill = egui::Rect::from_min_size(
             egui::pos2(x, rect.top() + 2.0),
-            Vec2::new(widths[i], height - 4.0),
+            Vec2::new(*width, height - 4.0),
         );
         let id = response.id.with(i);
         let pill_resp = ui.interact(pill, id, Sense::click());
@@ -154,14 +239,12 @@ pub fn segmented_control(
         } else {
             theme.text_secondary
         };
-        ui.painter().text(
-            pill.center(),
-            egui::Align2::CENTER_CENTER,
-            *label,
-            egui::FontId::proportional(12.0),
+        ui.painter().galley_with_override_text_color(
+            pill.center() - galley.size() * 0.5,
+            galley.clone(),
             color,
         );
-        x += widths[i];
+        x += *width;
     }
     response
 }
@@ -184,9 +267,20 @@ pub fn segmented_control_full_width(
         Stroke::new(1.0, theme.border_subtle),
         egui::StrokeKind::Inside,
     );
+    let font_id = egui::FontId::proportional(12.0);
+    let galleys: Vec<std::sync::Arc<egui::Galley>> = labels
+        .iter()
+        .map(|label| {
+            ui.painter().layout_no_wrap(
+                (*label).to_owned(),
+                font_id.clone(),
+                theme.text_primary,
+            )
+        })
+        .collect();
     let inner_w = (rect.width() - 4.0).max(0.0);
     let seg_w = inner_w / count as f32;
-    for (i, label) in labels.iter().enumerate() {
+    for (i, galley) in galleys.iter().enumerate() {
         let x0 = rect.left() + 2.0 + seg_w * i as f32;
         let x1 = if i + 1 == count {
             rect.right() - 2.0
@@ -221,11 +315,9 @@ pub fn segmented_control_full_width(
         } else {
             theme.text_secondary
         };
-        ui.painter().text(
-            pill.center(),
-            egui::Align2::CENTER_CENTER,
-            *label,
-            egui::FontId::proportional(12.0),
+        ui.painter().galley_with_override_text_color(
+            pill.center() - galley.size() * 0.5,
+            galley.clone(),
             color,
         );
     }
@@ -365,15 +457,28 @@ pub fn window_control_button(
         }
         WindowControlKind::Close => "Close",
     };
-    response.on_hover_text(tooltip)
+    hover_tooltip(response, tooltip)
 }
 
+#[cfg(test)]
 pub fn tab_pill(
     ui: &mut Ui,
     atlas: &mut IconAtlas,
     theme: &ThemeColors,
-    title: &str,
+    title: impl Into<String>,
     tooltip: &str,
+    active: bool,
+    modified: bool,
+) -> (Response, bool) {
+    tab_pill_with_tooltip(ui, atlas, theme, title, || tooltip.to_owned(), active, modified)
+}
+
+pub fn tab_pill_with_tooltip(
+    ui: &mut Ui,
+    atlas: &mut IconAtlas,
+    theme: &ThemeColors,
+    title: impl Into<String>,
+    tooltip: impl FnOnce() -> String,
     active: bool,
     modified: bool,
 ) -> (Response, bool) {
@@ -383,7 +488,7 @@ pub fn tab_pill(
         theme.text_secondary
     };
     let galley = ui.painter().layout_no_wrap(
-        title.to_owned(),
+        title.into(),
         egui::FontId::proportional(12.0),
         text_color,
     );
@@ -399,19 +504,24 @@ pub fn tab_pill(
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(6), fill);
+    if fill != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), fill);
+    }
+    let icon_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    let ppp = ui.pixels_per_point();
     let icon_tint = if active || response.hovered() {
         theme.text_secondary
     } else {
         theme.text_muted
     };
-    let icon = atlas.image(ui.ctx(), UiIcon::File, icon_px, icon_tint);
+    let handle = atlas.texture(ui.ctx(), UiIcon::File);
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 8.0 + icon_px * 0.5, rect.center().y),
         Vec2::splat(icon_px),
-    );
-    icon.paint_at(ui, icon_rect);
+    )
+    .round_to_pixels(ppp);
+    ui.painter().image(handle.id(), icon_rect, icon_uv, icon_tint);
     let text_x = icon_rect.right() + 6.0;
     ui.painter().galley(
         egui::pos2(text_x, rect.center().y - galley.size().y * 0.5),
@@ -444,12 +554,13 @@ pub fn tab_pill(
         } else {
             theme.text_muted
         };
-        let close = atlas.image(ui.ctx(), UiIcon::Close, 10.0, close_tint);
-        let paint_rect = egui::Rect::from_center_size(close_rect.center(), Vec2::splat(10.0));
-        close.paint_at(ui, paint_rect);
+        let close = atlas.texture(ui.ctx(), UiIcon::Close);
+        let paint_rect =
+            egui::Rect::from_center_size(close_rect.center(), Vec2::splat(10.0)).round_to_pixels(ppp);
+        ui.painter().image(close.id(), paint_rect, icon_uv, close_tint);
     }
     let close_clicked = close_resp.clicked();
-    (response.on_hover_text(tooltip), close_clicked)
+    (hover_tooltip_lazy(response, tooltip), close_clicked)
 }
 
 pub fn workspace_card_frame(theme: &ThemeColors) -> Frame {
@@ -458,6 +569,12 @@ pub fn workspace_card_frame(theme: &ThemeColors) -> Frame {
         .stroke(Stroke::new(1.0, theme.border_strong))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::ZERO)
+}
+
+pub fn panel_frame(theme: &ThemeColors, inner_margin: egui::Margin) -> Frame {
+    Frame::new()
+        .fill(theme.bg_base)
+        .inner_margin(inner_margin)
 }
 
 pub fn subtle_divider(ui: &mut Ui, theme: &ThemeColors) {

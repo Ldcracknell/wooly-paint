@@ -1,4 +1,4 @@
-pub use super::pixels::LayerPixels;
+use super::pixels::LayerPixels;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlendMode {
@@ -54,21 +54,14 @@ impl BlendMode {
     }
 
     pub fn from_ora(s: &str) -> Self {
-        match s {
-            "svg:multiply" => BlendMode::Multiply,
-            "svg:screen" => BlendMode::Screen,
-            "svg:overlay" => BlendMode::Overlay,
-            "svg:darken" => BlendMode::Darken,
-            "svg:lighten" => BlendMode::Lighten,
-            "svg:soft-light" => BlendMode::SoftLight,
-            "svg:difference" => BlendMode::Difference,
-            "svg:plus" => BlendMode::Add,
-            _ => BlendMode::Normal,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|m| m.ora_composite_op() == s)
+            .unwrap_or(Self::Normal)
     }
 }
 
-/// Premultiplied RGBA8, `width * height * 4` bytes.
+/// Premultiplied RGBA8, `width * height * 4` bytes stored as shared 64×64 tiles.
 #[derive(Clone)]
 pub struct Layer {
     pub width: u32,
@@ -84,10 +77,19 @@ pub struct Layer {
 
 impl Layer {
     pub fn new(width: u32, height: u32, name: impl Into<String>) -> Self {
+        Self::from_pixels(width, height, name, LayerPixels::new(width, height))
+    }
+
+    pub(super) fn from_pixels(
+        width: u32,
+        height: u32,
+        name: impl Into<String>,
+        pixels: LayerPixels,
+    ) -> Self {
         Self {
             width,
             height,
-            pixels: LayerPixels::new(width, height),
+            pixels,
             name: name.into(),
             opacity: 1.0,
             visible: true,
@@ -101,11 +103,14 @@ impl Layer {
         width: u32,
         height: u32,
         name: impl Into<String>,
-        pixels: Vec<u8>,
+        pixels: &[u8],
     ) -> Self {
-        let mut layer = Self::new(width, height, name);
-        layer.pixels.copy_from_slice(&pixels);
-        layer
+        Self::from_pixels(
+            width,
+            height,
+            name,
+            LayerPixels::from_dense(width, height, pixels),
+        )
     }
 
     pub fn idx(&self, x: u32, y: u32) -> usize {
@@ -114,12 +119,7 @@ impl Layer {
 
     pub fn pixel_premul(&self, x: u32, y: u32) -> [u8; 4] {
         let i = self.idx(x, y);
-        [
-            self.pixels[i],
-            self.pixels[i + 1],
-            self.pixels[i + 2],
-            self.pixels[i + 3],
-        ]
+        self.pixels[i..i + 4].try_into().unwrap()
     }
 }
 
@@ -149,6 +149,7 @@ mod tests {
         assert_eq!(BlendMode::Multiply.ora_composite_op(), "svg:multiply");
         assert_eq!(BlendMode::Add.ora_composite_op(), "svg:plus");
         assert_eq!(BlendMode::from_ora("unknown"), BlendMode::Normal);
+        assert_eq!(BlendMode::from_ora("svg:src-over"), BlendMode::Normal);
     }
 
     #[test]
@@ -181,6 +182,12 @@ mod tests {
     fn t01_layer_new_uses_checked_byte_length() {
         let layer = Layer::new(5, 7, "checked");
         assert_eq!(layer.pixels.len(), 5 * 7 * 4);
+        let dense = vec![7u8; 5 * 7 * 4];
+        let from_dense = Layer::from_premul(5, 7, "dense", &dense);
+        assert_eq!(from_dense.pixel_premul(4, 6), [7, 7, 7, 7]);
+        let mut raw = vec![0u8; dense.len()];
+        from_dense.pixels.read_into(0, &mut raw);
+        assert_eq!(raw, dense);
     }
 
     #[test]

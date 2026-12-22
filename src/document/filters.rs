@@ -1,98 +1,18 @@
+use super::pixels::{compact_tile, Tile, SIDE};
 use super::Layer;
-use crate::{selection::Selection, tools::DirtyRect};
+use crate::selection::{RegionMask, Selection};
+use crate::tools::{union_dirty, DirtyRect};
 use rayon::prelude::*;
+use std::sync::Arc;
 
-fn apply_row_span(
-    layer: &mut Layer,
-    y: i32,
-    rx0: i32,
-    rx1: i32,
-    f: &mut impl FnMut(f32, f32, f32) -> (f32, f32, f32),
-    bounds: &mut Option<DirtyRect>,
-) {
-    if rx1 <= rx0 {
-        return;
-    }
-    let width = layer.width as usize;
-    let row_start = y as usize * width * 4;
-    let mut changes: Vec<(usize, [u8; 4])> = Vec::new();
-    layer
-        .pixels
-        .row(y as usize, rx0 as usize..rx1 as usize, true, |col, span| {
-            for (k, px) in span.as_chunks::<4>().0.iter().enumerate() {
-                let a = px[3];
-                if a == 0 {
-                    continue;
-                }
-                let af = a as f32;
-                let (r, g, b) = f(
-                    px[0] as f32 * 255.0 / af,
-                    px[1] as f32 * 255.0 / af,
-                    px[2] as f32 * 255.0 / af,
-                );
-                let next = [
-                    (r.clamp(0.0, 255.0) * af / 255.0)
-                        .round()
-                        .clamp(0.0, af) as u8,
-                    (g.clamp(0.0, 255.0) * af / 255.0)
-                        .round()
-                        .clamp(0.0, af) as u8,
-                    (b.clamp(0.0, 255.0) * af / 255.0)
-                        .round()
-                        .clamp(0.0, af) as u8,
-                ];
-                if next != [px[0], px[1], px[2]] {
-                    changes.push((col + k, [next[0], next[1], next[2], a]));
-                }
-            }
-        });
-    if changes.is_empty() {
-        return;
-    }
-    let mut i = 0;
-    while i < changes.len() {
-        let start_x = changes[i].0;
-        let mut end_x = start_x + 1;
-        let mut j = i + 1;
-        while j < changes.len() && changes[j].0 == end_x {
-            end_x += 1;
-            j += 1;
-        }
-        let byte_start = row_start + start_x * 4;
-        let byte_end = row_start + end_x * 4;
-        let mut cursor = 0usize;
-        layer.pixels.edit(byte_start..byte_end, |_, span| {
-            let mut s = 0;
-            while s < span.len() {
-                let (_, px) = &changes[i + cursor];
-                span[s..s + 4].copy_from_slice(px);
-                s += 4;
-                cursor += 1;
-            }
-        });
-        *bounds = Some(match *bounds {
-            None => (start_x as i32, y, (end_x - start_x) as i32, 1),
-            Some((bx, by, bw, bh)) => {
-                let nx0 = bx.min(start_x as i32);
-                let ny0 = by.min(y);
-                let nx1 = (bx + bw).max(end_x as i32);
-                let ny1 = (by + bh).max(y + 1);
-                (nx0, ny0, nx1 - nx0, ny1 - ny0)
-            }
-        });
-        i = j;
-    }
-}
-
-fn apply(
-    layer: &mut Layer,
-    clip: Option<&Selection>,
-    mut f: impl FnMut(f32, f32, f32) -> (f32, f32, f32),
-) -> Option<DirtyRect> {
-    let mut bounds: Option<DirtyRect> = None;
+fn clip_bounds<'a>(
+    layer: &Layer,
+    clip: Option<&'a Selection>,
+) -> Option<(i32, i32, i32, i32, Option<&'a RegionMask>)> {
     let lw = layer.width as i32;
     let lh = layer.height as i32;
     let (mut x0, mut y0, mut x1, mut y1) = (0, 0, lw, lh);
+    let mut region_mask = None;
     match clip {
         Some(Selection::Rect(x, y, w, h)) => {
             x0 = (*x).max(0);
@@ -120,44 +40,238 @@ fn apply(
             } else {
                 return None;
             }
+            region_mask = Some(mask.as_ref());
         }
         None => {}
     }
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
+    Some((x0, y0, x1, y1, region_mask))
+}
 
-    let cols = layer.width.div_ceil(64) as usize;
-    for y in y0..y1 {
-        if let Some(Selection::Region { mask, .. }) = clip {
-            let spans: Vec<(i32, i32)> = mask
-                .spans(y as usize, x0 as usize, x1 as usize)
-                .map(|(a, b, _)| (a as i32, b as i32))
-                .collect();
-            for (rx0, rx1) in spans {
-                apply_row_span(layer, y, rx0, rx1, &mut f, &mut bounds);
+#[allow(clippy::too_many_arguments)]
+fn apply_row_segment(
+    band_tiles: &mut [Tile],
+    layer_width: usize,
+    y: usize,
+    seg_x0: usize,
+    seg_x1: usize,
+    f: &(impl Fn([u8; 4]) -> [u8; 4] + Sync),
+    scratch: &mut [[u8; 4]; SIDE],
+    touched: &mut [bool],
+    bounds: &mut Option<DirtyRect>,
+) {
+    let row_in_tile = (y % SIDE) * SIDE;
+    let mut col = seg_x0;
+    while col < seg_x1 {
+        let tc = col / SIDE;
+        let tile_x = tc * SIDE;
+        let tile_w = (layer_width - tile_x).min(SIDE);
+        let within = col - tile_x;
+        let n = (SIDE - within).min(seg_x1 - col).min(tile_w - within);
+        let start = (row_in_tile + within) * 4;
+        let old_bytes = &band_tiles[tc][start..start + n * 4];
+        let (chunks, _) = old_bytes.as_chunks::<4>();
+        let mut first_changed: Option<usize> = None;
+        let mut last_changed = 0usize;
+        for (k, px) in chunks.iter().enumerate() {
+            let old = *px;
+            let next = f(old);
+            scratch[k] = next;
+            if next != old {
+                if first_changed.is_none() {
+                    first_changed = Some(k);
+                }
+                last_changed = k + 1;
+            }
+        }
+        if let Some(first) = first_changed {
+            let tile = Arc::make_mut(&mut band_tiles[tc]);
+            tile[start..start + n * 4].copy_from_slice(scratch[..n].as_flattened());
+            touched[tc] = true;
+            *bounds = union_dirty(
+                *bounds,
+                Some((
+                    (col + first) as i32,
+                    y as i32,
+                    (last_changed - first) as i32,
+                    1,
+                )),
+            );
+        }
+        col += n;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_band(
+    band_tiles: &mut [Tile],
+    band_tile_row: usize,
+    layer_height: usize,
+    layer_width: usize,
+    y0: usize,
+    y1: usize,
+    x0: usize,
+    x1: usize,
+    region_mask: Option<&RegionMask>,
+    f: &(impl Fn([u8; 4]) -> [u8; 4] + Sync),
+    scratch: &mut [[u8; 4]; SIDE],
+) -> Option<DirtyRect> {
+    let mut bounds: Option<DirtyRect> = None;
+    let mut touched = vec![false; band_tiles.len()];
+    let y_start = y0.max(band_tile_row * SIDE);
+    let y_end = y1.min((band_tile_row + 1) * SIDE);
+    for y in y_start..y_end {
+        if let Some(mask) = region_mask {
+            for (a, b, _) in mask.spans(y, x0, x1) {
+                apply_row_segment(
+                    band_tiles,
+                    layer_width,
+                    y,
+                    a,
+                    b,
+                    f,
+                    scratch,
+                    &mut touched,
+                    &mut bounds,
+                );
             }
         } else {
-            apply_row_span(layer, y, x0, x1, &mut f, &mut bounds);
+            apply_row_segment(
+                band_tiles,
+                layer_width,
+                y,
+                x0,
+                x1,
+                f,
+                scratch,
+                &mut touched,
+                &mut bounds,
+            );
         }
     }
-
-    if let Some((x, y, w, h)) = bounds {
-        let sx = x.max(0) as u32;
-        let sy = y.max(0) as u32;
-        let ex = (x + w).min(lw) as u32;
-        let ey = (y + h).min(lh) as u32;
-        for ty in sy / 64..=(ey.saturating_sub(1)) / 64 {
-            for tx in sx / 64..=(ex.saturating_sub(1)) / 64 {
-                layer.pixels.compact(ty as usize * cols + tx as usize);
-            }
+    let band_y0 = band_tile_row * SIDE;
+    let tile_h = layer_height.saturating_sub(band_y0).min(SIDE);
+    for (tc, &was_touched) in touched.iter().enumerate() {
+        if was_touched {
+            let tile_w = layer_width.saturating_sub(tc * SIDE).min(SIDE);
+            compact_tile(&mut band_tiles[tc], tile_w, tile_h);
         }
     }
     bounds
 }
 
+fn apply_pixel(
+    layer: &mut Layer,
+    clip: Option<&Selection>,
+    f: impl Fn([u8; 4]) -> [u8; 4] + Sync,
+) -> Option<DirtyRect> {
+    let (x0, y0, x1, y1, region_mask) = clip_bounds(layer, clip)?;
+    let layer_width = layer.width as usize;
+    let layer_height = layer.height as usize;
+    let cols = layer_width.div_ceil(SIDE);
+    let x0 = x0 as usize;
+    let x1 = x1 as usize;
+    let y0 = y0 as usize;
+    let y1 = y1 as usize;
+    let tile_row_start = y0 / SIDE;
+    let tile_row_end = (y1 - 1) / SIDE + 1;
+    let band_count = tile_row_end - tile_row_start;
+    let total_pixels = (x1 - x0) as u64 * (y1 - y0) as u64;
+    let tiles = layer.pixels.tiles_mut_all();
+    let band_tiles = &mut tiles[tile_row_start * cols..tile_row_end * cols];
+    let mut bounds: Option<DirtyRect> = None;
+    if band_count > 1 && total_pixels >= 32 * 1024 {
+        let rects: Vec<Option<DirtyRect>> = band_tiles
+            .par_chunks_mut(cols)
+            .enumerate()
+            .map(|(bi, band)| {
+                let mut scratch = [[0u8; 4]; SIDE];
+                apply_band(
+                    band,
+                    tile_row_start + bi,
+                    layer_height,
+                    layer_width,
+                    y0,
+                    y1,
+                    x0,
+                    x1,
+                    region_mask,
+                    &f,
+                    &mut scratch,
+                )
+            })
+            .collect();
+        for rect in rects {
+            bounds = union_dirty(bounds, rect);
+        }
+    } else {
+        for (bi, band) in band_tiles.chunks_mut(cols).enumerate() {
+            let mut scratch = [[0u8; 4]; SIDE];
+            let rect = apply_band(
+                band,
+                tile_row_start + bi,
+                layer_height,
+                layer_width,
+                y0,
+                y1,
+                x0,
+                x1,
+                region_mask,
+                &f,
+                &mut scratch,
+            );
+            bounds = union_dirty(bounds, rect);
+        }
+    }
+    bounds
+}
+
+fn apply(
+    layer: &mut Layer,
+    clip: Option<&Selection>,
+    f: impl Fn(f32, f32, f32) -> (f32, f32, f32) + Sync,
+) -> Option<DirtyRect> {
+    apply_pixel(layer, clip, move |px| {
+        let a = px[3];
+        if a == 0 {
+            return px;
+        }
+        let af = a as f32;
+        let (r, g, b) = f(
+            px[0] as f32 * 255.0 / af,
+            px[1] as f32 * 255.0 / af,
+            px[2] as f32 * 255.0 / af,
+        );
+        [
+            (r.clamp(0.0, 255.0) * af / 255.0)
+                .round()
+                .clamp(0.0, af) as u8,
+            (g.clamp(0.0, 255.0) * af / 255.0)
+                .round()
+                .clamp(0.0, af) as u8,
+            (b.clamp(0.0, 255.0) * af / 255.0)
+                .round()
+                .clamp(0.0, af) as u8,
+            a,
+        ]
+    })
+}
+
 pub fn invert_colors(l: &mut Layer, c: Option<&Selection>) -> Option<DirtyRect> {
-    apply(l, c, |r, g, b| (255.0 - r, 255.0 - g, 255.0 - b))
+    apply_pixel(l, c, |px| {
+        let a = px[3];
+        if a == 0 {
+            return px;
+        }
+        [
+            a.saturating_sub(px[0]),
+            a.saturating_sub(px[1]),
+            a.saturating_sub(px[2]),
+            a,
+        ]
+    })
 }
 
 pub fn desaturate(l: &mut Layer, c: Option<&Selection>) -> Option<DirtyRect> {
@@ -173,12 +287,47 @@ pub fn adjust_brightness_contrast(
     contrast: f32,
     c: Option<&Selection>,
 ) -> Option<DirtyRect> {
-    let k = (contrast.clamp(-100.0, 100.0) + 100.0).powi(2) / 10000.0;
-    let d = brightness.clamp(-100.0, 100.0) * 2.55;
-    apply(l, c, |r, g, b| {
-        let q = |v: f32| ((v - 127.5) * k + 127.5 + d).clamp(0.0, 255.0);
-        (q(r), q(g), q(b))
-    })
+    let brightness = brightness.clamp(-100.0, 100.0);
+    let contrast = contrast.clamp(-100.0, 100.0);
+    if brightness == 0.0 && contrast == 0.0 {
+        return None;
+    }
+    let k = (contrast + 100.0).powi(2) / 10000.0;
+    let d = brightness * 2.55;
+    let (x0, y0, x1, y1, _) = clip_bounds(l, c)?;
+    let area = (x1 - x0) as u64 * (y1 - y0) as u64;
+    if area >= 64 * 1024 {
+        let mut lut = vec![0u8; 256 * 256];
+        for a in 1..=255usize {
+            let af = a as f32;
+            let row = &mut lut[a * 256..a * 256 + 256];
+            for (px, out) in row.iter_mut().enumerate() {
+                let v = px as f32 * 255.0 / af;
+                let q = ((v - 127.5) * k + 127.5 + d).clamp(0.0, 255.0);
+                *out = (q.clamp(0.0, 255.0) * af / 255.0)
+                    .round()
+                    .clamp(0.0, af) as u8;
+            }
+        }
+        apply_pixel(l, c, move |px| {
+            let a = px[3];
+            if a == 0 {
+                return px;
+            }
+            let row = &lut[a as usize * 256..a as usize * 256 + 256];
+            [
+                row[px[0] as usize],
+                row[px[1] as usize],
+                row[px[2] as usize],
+                a,
+            ]
+        })
+    } else {
+        apply(l, c, |r, g, b| {
+            let q = |v: f32| ((v - 127.5) * k + 127.5 + d).clamp(0.0, 255.0);
+            (q(r), q(g), q(b))
+        })
+    }
 }
 
 pub fn adjust_hsl(
@@ -188,11 +337,18 @@ pub fn adjust_hsl(
     light_delta: f32,
     c: Option<&Selection>,
 ) -> Option<DirtyRect> {
-    apply(l, c, |r, g, b| {
+    if hue_deg == 0.0 && sat_delta == 0.0 && light_delta == 0.0 {
+        return None;
+    }
+    let hue_shift = hue_deg / 360.0;
+    let sat_shift = sat_delta / 100.0;
+    let light_shift = light_delta / 100.0;
+    apply(l, c, move |r, g, b| {
         let (mut h, s, mut v) = rgb_to_hsl(r / 255.0, g / 255.0, b / 255.0);
-        h = (h + hue_deg / 360.0).rem_euclid(1.0);
-        let s = (s + sat_delta / 100.0).clamp(0.0, 1.0);
-        v = (v + light_delta / 100.0).clamp(0.0, 1.0);
+        let x = h + hue_shift;
+        h = x - x.floor();
+        let s = (s + sat_shift).clamp(0.0, 1.0);
+        v = (v + light_shift).clamp(0.0, 1.0);
         let q = hsl_to_rgb(h, s, v);
         (q.0 * 255.0, q.1 * 255.0, q.2 * 255.0)
     })
@@ -211,7 +367,8 @@ fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let h = if d == 0.0 {
         0.0
     } else if hi == r {
-        ((g - b) / d).rem_euclid(6.0) / 6.0
+        let t = (g - b) / d;
+        (if t < 0.0 { t + 6.0 } else { t }) / 6.0
     } else if hi == g {
         ((b - r) / d + 2.0) / 6.0
     } else {
@@ -222,9 +379,11 @@ fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
 
 fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let x = c * (1.0 - ((h * 6.0).rem_euclid(2.0) - 1.0).abs());
+    let h6 = h * 6.0;
+    let wrapped = h6 - 2.0 * (h6 * 0.5).floor();
+    let x = c * (1.0 - (wrapped - 1.0).abs());
     let m = l - c / 2.0;
-    let (r, g, b) = match (h * 6.0) as i32 {
+    let (r, g, b) = match h6 as i32 {
         0 => (c, x, 0.0),
         1 => (x, c, 0.0),
         2 => (0.0, c, x),
@@ -233,6 +392,87 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
         _ => (c, 0.0, x),
     };
     (r + m, g + m, b + m)
+}
+
+fn convolve_row(src_row: &[[f32; 4]], out_row: &mut [[f32; 4]], k: &[f32], kr_u: usize, kr: i32) {
+    let ww = src_row.len();
+    debug_assert_eq!(out_row.len(), ww);
+    debug_assert_eq!(k.len(), (2 * kr + 1) as usize);
+    let left_end = kr_u.min(ww);
+    let right_start = left_end.max(ww.saturating_sub(kr_u));
+    let clamp_edge = |rx: usize| -> [f32; 4] {
+        let mut o = [0.0f32; 4];
+        for d in -kr..=kr {
+            let xx = (rx as i32 + d).clamp(0, ww as i32 - 1) as usize;
+            let s = src_row[xx];
+            let w = k[(d + kr) as usize];
+            for c in 0..4 {
+                o[c] += s[c] * w;
+            }
+        }
+        o
+    };
+    for (rx, out) in out_row.iter_mut().enumerate().take(left_end) {
+        *out = clamp_edge(rx);
+    }
+    for rx in kr_u..right_start {
+        let window = &src_row[rx - kr_u..=rx + kr_u];
+        let mut o = [0.0f32; 4];
+        for (&s, &w) in window.iter().zip(k.iter()) {
+            for c in 0..4 {
+                o[c] += s[c] * w;
+            }
+        }
+        out_row[rx] = o;
+    }
+    for (rx, out) in out_row.iter_mut().enumerate().skip(right_start) {
+        *out = clamp_edge(rx);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blur_pixel(
+    rx: usize,
+    alpha_lock: bool,
+    old_row: &[u8],
+    blur_px: [f32; 4],
+    new_row: &mut [u8],
+    changed_runs: &mut Vec<(usize, usize)>,
+    run_start: &mut Option<usize>,
+) {
+    let old_px = &old_row[rx * 4..rx * 4 + 4];
+    let a_f = if alpha_lock {
+        old_px[3] as f32
+    } else {
+        blur_px[3]
+    }
+    .clamp(0.0, 255.0);
+    let a_u8 = a_f.round().clamp(0.0, 255.0) as u8;
+    let new_px = if a_u8 == 0 {
+        [0, 0, 0, 0]
+    } else {
+        let mut px = [0u8; 4];
+        for c in 0..3 {
+            let straight = if blur_px[3] > 0.0 {
+                blur_px[c] * 255.0 / blur_px[3]
+            } else {
+                0.0
+            };
+            px[c] = (straight * a_f / 255.0)
+                .round()
+                .clamp(0.0, a_u8 as f32) as u8;
+        }
+        px[3] = a_u8;
+        px
+    };
+    if new_px != [old_px[0], old_px[1], old_px[2], old_px[3]] {
+        new_row[rx * 4..rx * 4 + 4].copy_from_slice(&new_px);
+        if run_start.is_none() {
+            *run_start = Some(rx);
+        }
+    } else if let Some(s) = run_start.take() {
+        changed_runs.push((s, rx));
+    }
 }
 
 pub fn gaussian_blur(l: &mut Layer, radius: f32, clip: Option<&Selection>) -> Option<DirtyRect> {
@@ -295,6 +535,7 @@ pub fn gaussian_blur(l: &mut Layer, radius: f32, clip: Option<&Selection>) -> Op
     let ch = (cy1 - cy0) as usize;
     let kr_u = kr as usize;
     const STRIP_ROWS: usize = 32;
+    const VERT_BLOCK: usize = 64;
     let max_rows = wh.min(STRIP_ROWS + 2 * kr_u);
     let mut horiz = vec![[0.0f32; 4]; max_rows * ww];
     let mut vert = vec![[0.0f32; 4]; ch.min(STRIP_ROWS) * cw];
@@ -302,61 +543,88 @@ pub fn gaussian_blur(l: &mut Layer, radius: f32, clip: Option<&Selection>) -> Op
     let mut new_row = vec![0u8; cw * 4];
     let mut changed_runs: Vec<(usize, usize)> = Vec::new();
     let mut bounds: Option<DirtyRect> = None;
-    let cols = l.width.div_ceil(64) as usize;
+    let cols = l.width.div_ceil(SIDE as u32) as usize;
     let alpha_lock = l.alpha_lock;
+    let region_mask = match clip {
+        Some(Selection::Region { mask, .. }) => Some(mask.as_ref()),
+        _ => None,
+    };
 
+    let mut prev_need_end = 0usize;
     let mut strip_start = 0usize;
     while strip_start < ch {
         let strip_len = (ch - strip_start).min(STRIP_ROWS);
         let need_start = (oy0 + strip_start).saturating_sub(kr_u);
         let need_end = (oy0 + strip_start + strip_len + kr_u).min(wh);
-        let rows_needed = need_end - need_start;
-        {
+        let compute_start = if strip_start == 0 {
+            need_start
+        } else {
+            prev_need_end.max(need_start)
+        };
+        if need_end > compute_start {
             let pixels = &l.pixels;
-            horiz[..rows_needed * ww]
-                .par_chunks_mut(ww)
-                .enumerate()
-                .for_each(|(r, out_row)| {
-                    let wy = wy0 as usize + need_start + r;
-                    let mut src_row = vec![[0.0f32; 4]; ww];
-                    pixels.row(wy, wx0 as usize..wx1 as usize, false, |col, span| {
-                        let base = col - wx0 as usize;
-                        for (k, px) in span.as_chunks::<4>().0.iter().enumerate() {
-                            src_row[base + k] =
-                                [px[0] as f32, px[1] as f32, px[2] as f32, px[3] as f32];
-                        }
-                    });
-                    for (rx, out) in out_row.iter_mut().enumerate() {
-                        let mut o = [0.0f32; 4];
-                        for d in -kr..=kr {
-                            let xx = (rx as i32 + d).clamp(0, ww as i32 - 1) as usize;
-                            let s = src_row[xx];
-                            let w = k[(d + kr) as usize];
-                            for c in 0..4 {
-                                o[c] += s[c] * w;
+            let mut yy_start = compute_start;
+            while yy_start < need_end {
+                let slot = yy_start % max_rows;
+                let rows = (need_end - yy_start).min(max_rows - slot);
+                let dst = &mut horiz[slot * ww..(slot + rows) * ww];
+                dst.par_chunks_mut(ww).enumerate().for_each_init(
+                    || vec![[0.0f32; 4]; ww],
+                    |src_row, (r, out_row)| {
+                        let yy = yy_start + r;
+                        let wy = wy0 as usize + yy;
+                        let mut filled = 0usize;
+                        pixels.row(wy, wx0 as usize..wx1 as usize, true, |col, span| {
+                            let base = col - wx0 as usize;
+                            if base > filled {
+                                src_row[filled..base].fill([0.0f32; 4]);
                             }
+                            let (chunks, _) = span.as_chunks::<4>();
+                            for (dst_px, px) in
+                                src_row[base..base + chunks.len()].iter_mut().zip(chunks)
+                            {
+                                *dst_px =
+                                    [px[0] as f32, px[1] as f32, px[2] as f32, px[3] as f32];
+                            }
+                            filled = base + span.len() / 4;
+                        });
+                        if filled < ww {
+                            src_row[filled..ww].fill([0.0f32; 4]);
                         }
-                        *out = o;
-                    }
-                });
+                        convolve_row(src_row, out_row, &k, kr_u, kr);
+                    },
+                );
+                yy_start += rows;
+            }
         }
+        prev_need_end = need_end;
+
         vert[..strip_len * cw]
             .par_chunks_mut(cw)
             .enumerate()
             .for_each(|(ry, out_row)| {
                 let window_row = oy0 + strip_start + ry;
-                for (rx, out) in out_row.iter_mut().enumerate() {
-                    let wx = ox0 + rx;
-                    let mut o = [0.0f32; 4];
-                    for d in -kr..=kr {
+                for (bx, block) in out_row.chunks_mut(VERT_BLOCK).enumerate() {
+                    let bx0 = bx * VERT_BLOCK;
+                    let wx = ox0 + bx0;
+                    let len = block.len();
+                    let first_yy = (window_row as i32 - kr).clamp(0, wh as i32 - 1) as usize;
+                    let off = (first_yy % max_rows) * ww + wx;
+                    let w0 = k[0];
+                    for (o, s) in block.iter_mut().zip(&horiz[off..off + len]) {
+                        *o = [s[0] * w0, s[1] * w0, s[2] * w0, s[3] * w0];
+                    }
+                    for (idx, &w) in k.iter().enumerate().skip(1) {
+                        let d = -kr + idx as i32;
                         let yy = (window_row as i32 + d).clamp(0, wh as i32 - 1) as usize;
-                        let s = horiz[(yy - need_start) * ww + wx];
-                        let w = k[(d + kr) as usize];
-                        for c in 0..4 {
-                            o[c] += s[c] * w;
+                        let off = (yy % max_rows) * ww + wx;
+                        let src = &horiz[off..off + len];
+                        for (o, s) in block.iter_mut().zip(src) {
+                            for c in 0..4 {
+                                o[c] += s[c] * w;
+                            }
                         }
                     }
-                    *out = o;
                 }
             });
 
@@ -369,54 +637,45 @@ pub fn gaussian_blur(l: &mut Layer, radius: f32, clip: Option<&Selection>) -> Op
                     old_row[base..base + span.len()].copy_from_slice(span);
                 });
             changed_runs.clear();
-            let mut run_start: Option<usize> = None;
-            for rx in 0..cw {
-                let x = cx0 + rx as i32;
-                if let Some(sel) = clip {
-                    if !sel.contains_point(x as f64 + 0.5, y as f64 + 0.5) {
-                        if let Some(s) = run_start.take() {
-                            changed_runs.push((s, rx));
+            match region_mask {
+                Some(mask) => {
+                    for (a, b, _) in mask.spans(y as usize, cx0 as usize, cx1 as usize) {
+                        let rx0 = a - cx0 as usize;
+                        let rx1 = b - cx0 as usize;
+                        let mut run_start = None;
+                        for rx in rx0..rx1 {
+                            blur_pixel(
+                                rx,
+                                alpha_lock,
+                                &old_row,
+                                vert[ry * cw + rx],
+                                &mut new_row,
+                                &mut changed_runs,
+                                &mut run_start,
+                            );
                         }
-                        continue;
+                        if let Some(s) = run_start.take() {
+                            changed_runs.push((s, rx1));
+                        }
                     }
                 }
-                let old_px = &old_row[rx * 4..rx * 4 + 4];
-                let blur_px = vert[ry * cw + rx];
-                let a_f = if alpha_lock {
-                    old_px[3] as f32
-                } else {
-                    blur_px[3]
-                }
-                .clamp(0.0, 255.0);
-                let a_u8 = a_f.round().clamp(0.0, 255.0) as u8;
-                let new_px = if a_u8 == 0 {
-                    [0, 0, 0, 0]
-                } else {
-                    let mut px = [0u8; 4];
-                    for c in 0..3 {
-                        let straight = if blur_px[3] > 0.0 {
-                            blur_px[c] * 255.0 / blur_px[3]
-                        } else {
-                            0.0
-                        };
-                        px[c] = (straight * a_f / 255.0)
-                            .round()
-                            .clamp(0.0, a_u8 as f32) as u8;
+                None => {
+                    let mut run_start = None;
+                    for rx in 0..cw {
+                        blur_pixel(
+                            rx,
+                            alpha_lock,
+                            &old_row,
+                            vert[ry * cw + rx],
+                            &mut new_row,
+                            &mut changed_runs,
+                            &mut run_start,
+                        );
                     }
-                    px[3] = a_u8;
-                    px
-                };
-                if new_px != [old_px[0], old_px[1], old_px[2], old_px[3]] {
-                    new_row[rx * 4..rx * 4 + 4].copy_from_slice(&new_px);
-                    if run_start.is_none() {
-                        run_start = Some(rx);
+                    if let Some(s) = run_start.take() {
+                        changed_runs.push((s, cw));
                     }
-                } else if let Some(s) = run_start.take() {
-                    changed_runs.push((s, rx));
                 }
-            }
-            if let Some(s) = run_start.take() {
-                changed_runs.push((s, cw));
             }
             for (a, b) in changed_runs.iter().copied() {
                 let byte_start = row_start + (cx0 as usize + a) * 4;
@@ -426,16 +685,10 @@ pub fn gaussian_blur(l: &mut Layer, radius: f32, clip: Option<&Selection>) -> Op
                     span.copy_from_slice(&new_row[cursor..cursor + span.len()]);
                     cursor += span.len();
                 });
-                bounds = Some(match bounds {
-                    None => (cx0 + a as i32, y, (b - a) as i32, 1),
-                    Some((bx, by, bw, bh)) => {
-                        let nx0 = bx.min(cx0 + a as i32);
-                        let ny0 = by.min(y);
-                        let nx1 = (bx + bw).max(cx0 + b as i32);
-                        let ny1 = (by + bh).max(y + 1);
-                        (nx0, ny0, nx1 - nx0, ny1 - ny0)
-                    }
-                });
+                bounds = union_dirty(
+                    bounds,
+                    Some((cx0 + a as i32, y, (b - a) as i32, 1)),
+                );
             }
         }
         strip_start += strip_len;
@@ -467,6 +720,37 @@ mod tests {
         l
     }
 
+    fn region_selection(mask: RegionMask, w: u32, h: u32) -> Selection {
+        Selection::Region {
+            width: w,
+            height: h,
+            tight_bbox: mask.tight_bbox(),
+            outline_segments: Arc::new(Vec::new()),
+            mask: Arc::new(mask),
+            seed_color: None,
+        }
+    }
+
+    fn assert_premul_invariant(l: &Layer) {
+        for y in 0..l.height {
+            for x in 0..l.width {
+                let p = l.pixel_premul(x, y);
+                assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+            }
+        }
+    }
+
+    fn set_pixel(l: &mut Layer, x: u32, y: u32, px: [u8; 4]) {
+        let i = l.idx(x, y);
+        l.pixels[i..i + 4].copy_from_slice(&px);
+    }
+
+    fn raw_pixels(l: &Layer) -> Vec<u8> {
+        let mut raw = vec![0u8; l.pixels.len()];
+        l.pixels.read_into(0, &mut raw);
+        raw
+    }
+
     #[test]
     fn invert_and_desaturate_respect_rect_and_region_clips() {
         let mut l = solid_layer(8, 8, [255, 0, 0, 255]);
@@ -478,14 +762,7 @@ mod tests {
         let mut mask = RegionMask::new(8, 8);
         mask.insert(1, 3, 5, 1);
         mask.insert(2, 1, 2, 1);
-        let region = Selection::Region {
-            width: 8,
-            height: 8,
-            tight_bbox: mask.tight_bbox(),
-            outline_segments: Arc::new(Vec::new()),
-            mask: Arc::new(mask),
-            seed_color: None,
-        };
+        let region = region_selection(mask, 8, 8);
         let dirty = desaturate(&mut l, Some(&region)).unwrap();
         assert_eq!(dirty, (1, 1, 4, 2));
         let p = l.pixel_premul(3, 1);
@@ -512,7 +789,9 @@ mod tests {
         assert!(adjust_hsl(&mut l, 120.0, 0.0, 0.0, None).is_some());
         let p = l.pixel_premul(0, 0);
         assert!(p[1] > 240 && p[0] < 15 && p[2] < 15 && p[3] == 255);
+        let snapshot = l.pixels.clone();
         assert_eq!(adjust_hsl(&mut l, 0.0, 0.0, 0.0, None), None);
+        assert!(l.pixels.same_tile(&snapshot, 0));
     }
 
     #[test]
@@ -522,25 +801,24 @@ mod tests {
         assert_eq!(gaussian_blur(&mut l, f32::NAN, None), None);
         assert_eq!(gaussian_blur(&mut l, 2.0, None), None);
 
-        let i = l.idx(8, 8);
-        l.pixels[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+        set_pixel(&mut l, 7, 8, [255, 0, 0, 255]);
+        set_pixel(&mut l, 8, 8, [0, 0, 255, 255]);
         let mut locked = l.clone();
         locked.alpha_lock = true;
-        let _ = gaussian_blur(&mut locked, 2.0, None);
-        assert_eq!(locked.pixel_premul(7, 8)[3], 0);
+        let dirty = gaussian_blur(&mut locked, 2.0, None).unwrap();
+        assert!(dirty.0 <= 7 && dirty.0 + dirty.2 > 8);
+        assert_eq!(locked.pixel_premul(6, 8)[3], 0);
+        assert_eq!(locked.pixel_premul(7, 8)[3], 255);
         assert_eq!(locked.pixel_premul(8, 8)[3], 255);
+        let mixed = locked.pixel_premul(7, 8);
+        assert!(mixed[0] > 0 && mixed[2] > 0, "rgb should blend: {mixed:?}");
 
+        let mut l = Layer::new(16, 16, "B");
+        set_pixel(&mut l, 8, 8, [255, 0, 0, 255]);
         let mut mask = RegionMask::new(16, 16);
         mask.insert(7, 9, 10, 1);
         mask.insert(8, 7, 10, 1);
-        let region = Selection::Region {
-            width: 16,
-            height: 16,
-            tight_bbox: mask.tight_bbox(),
-            outline_segments: Arc::new(Vec::new()),
-            mask: Arc::new(mask),
-            seed_color: None,
-        };
+        let region = region_selection(mask, 16, 16);
         let dirty = gaussian_blur(&mut l, 1.5, Some(&region)).unwrap();
         assert_eq!(dirty.0, 7);
         assert_eq!(dirty.1, 7);
@@ -575,49 +853,488 @@ mod tests {
     #[test]
     fn gaussian_blur_rect_clip_keeps_premul_invariant_and_outside_untouched() {
         let mut l = Layer::new(16, 16, "B");
-        let i = l.idx(8, 8);
-        l.pixels[i..i + 4].copy_from_slice(&[200, 0, 0, 200]);
+        set_pixel(&mut l, 8, 8, [200, 0, 0, 200]);
         let dirty = gaussian_blur(&mut l, 2.0, Some(&Selection::Rect(4, 4, 8, 8))).unwrap();
         assert!(dirty.0 >= 4 && dirty.1 >= 4);
         assert!(dirty.0 + dirty.2 <= 12 && dirty.1 + dirty.3 <= 12);
         assert_eq!(l.pixel_premul(0, 0), [0, 0, 0, 0]);
         assert_eq!(l.pixel_premul(15, 15), [0, 0, 0, 0]);
-        for y in 0..16u32 {
-            for x in 0..16u32 {
-                let p = l.pixel_premul(x, y);
-                assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
-            }
-        }
+        assert_premul_invariant(&l);
         let center = l.pixel_premul(8, 8);
         assert!(center[3] > 0 && center[0] > 0);
         let neighbor = l.pixel_premul(7, 8);
         assert!(neighbor[3] > 0 && neighbor[0] <= neighbor[3]);
     }
 
+    fn reference_blur(
+        src: &Layer,
+        radius: f32,
+        clip: Option<&Selection>,
+    ) -> Option<(Layer, Option<DirtyRect>)> {
+        let lw = src.width as i32;
+        let lh = src.height as i32;
+        let (cx0, cy0, cx1, cy1) = match clip {
+            None => (0, 0, lw, lh),
+            Some(sel) => {
+                let (sx, sy, sw, sh) = sel.bounds()?;
+                let x0 = sx.max(0);
+                let y0 = sy.max(0);
+                let x1 = sx.saturating_add(sw).min(lw);
+                let y1 = sy.saturating_add(sh).min(lh);
+                if x1 <= x0 || y1 <= y0 {
+                    return None;
+                }
+                (x0, y0, x1, y1)
+            }
+        };
+        let kr = (radius * 2.5).ceil().clamp(1.0, 64.0) as i32;
+        let wx0 = (cx0 - kr).max(0);
+        let wy0 = (cy0 - kr).max(0);
+        let wx1 = (cx1 + kr).min(lw);
+        let wy1 = (cy1 + kr).min(lh);
+        let ww = (wx1 - wx0) as usize;
+        let wh = (wy1 - wy0) as usize;
+        let sigma = (radius / 2.0).max(0.1);
+        let mut k: Vec<f32> = (-kr..=kr)
+            .map(|i| (-((i * i) as f32) / (2.0 * sigma * sigma)).exp())
+            .collect();
+        let sum: f32 = k.iter().sum();
+        for v in &mut k {
+            *v /= sum;
+        }
+        let ox0 = (cx0 - wx0) as usize;
+        let oy0 = (cy0 - wy0) as usize;
+        let cw = (cx1 - cx0) as usize;
+        let mut horiz = vec![[0.0f32; 4]; wh * ww];
+        for row in 0..wh {
+            let wy = wy0 as usize + row;
+            let mut src_row = vec![[0.0f32; 4]; ww];
+            src.pixels.row(wy, wx0 as usize..wx1 as usize, false, |col, span| {
+                let base = col - wx0 as usize;
+                for (k, px) in span.as_chunks::<4>().0.iter().enumerate() {
+                    src_row[base + k] =
+                        [px[0] as f32, px[1] as f32, px[2] as f32, px[3] as f32];
+                }
+            });
+            let out_row = &mut horiz[row * ww..(row + 1) * ww];
+            for (rx, out) in out_row.iter_mut().enumerate() {
+                let mut o = [0.0f32; 4];
+                for d in -kr..=kr {
+                    let xx = (rx as i32 + d).clamp(0, ww as i32 - 1) as usize;
+                    let s = src_row[xx];
+                    let w = k[(d + kr) as usize];
+                    for c in 0..4 {
+                        o[c] += s[c] * w;
+                    }
+                }
+                *out = o;
+            }
+        }
+        let mut out = src.clone();
+        let mut bounds: Option<DirtyRect> = None;
+        for y in cy0..cy1 {
+            let mut old_row = vec![0u8; cw * 4];
+            src.pixels
+                .row(y as usize, cx0 as usize..cx1 as usize, false, |col, span| {
+                    let base = (col - cx0 as usize) * 4;
+                    old_row[base..base + span.len()].copy_from_slice(span);
+                });
+            for x in cx0..cx1 {
+                if let Some(sel) = clip {
+                    if !sel.contains_point(x as f64 + 0.5, y as f64 + 0.5) {
+                        continue;
+                    }
+                }
+                let rx = (x - cx0) as usize;
+                let mut blur_px = [0.0f32; 4];
+                let window_row = oy0 + (y - cy0) as usize;
+                for d in -kr..=kr {
+                    let yy = (window_row as i32 + d).clamp(0, wh as i32 - 1) as usize;
+                    let s = horiz[yy * ww + ox0 + rx];
+                    let w = k[(d + kr) as usize];
+                    for c in 0..4 {
+                        blur_px[c] += s[c] * w;
+                    }
+                }
+                let old_px = &old_row[rx * 4..rx * 4 + 4];
+                let a_f = if src.alpha_lock {
+                    old_px[3] as f32
+                } else {
+                    blur_px[3]
+                }
+                .clamp(0.0, 255.0);
+                let a_u8 = a_f.round().clamp(0.0, 255.0) as u8;
+                let new_px = if a_u8 == 0 {
+                    [0, 0, 0, 0]
+                } else {
+                    let mut px = [0u8; 4];
+                    for c in 0..3 {
+                        let straight = if blur_px[3] > 0.0 {
+                            blur_px[c] * 255.0 / blur_px[3]
+                        } else {
+                            0.0
+                        };
+                        px[c] = (straight * a_f / 255.0)
+                            .round()
+                            .clamp(0.0, a_u8 as f32) as u8;
+                    }
+                    px[3] = a_u8;
+                    px
+                };
+                if new_px != [old_px[0], old_px[1], old_px[2], old_px[3]] {
+                    let i = out.idx(x as u32, y as u32);
+                    out.pixels[i..i + 4].copy_from_slice(&new_px);
+                    bounds = union_dirty(bounds, Some((x, y, 1, 1)));
+                }
+            }
+        }
+        Some((out, bounds))
+    }
+
     #[test]
     fn gaussian_blur_strips_match_across_strip_boundaries() {
         let mut l = Layer::new(96, 96, "B");
-        for y in 47..50u32 {
+        for y in 31..34u32 {
             for x in 47..50u32 {
-                let i = l.idx(x, y);
-                l.pixels[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+                set_pixel(&mut l, x, y, [255, 0, 0, 255]);
             }
         }
         let dirty = gaussian_blur(&mut l, 10.0, None).unwrap();
-        assert!(dirty.0 <= 48 && dirty.1 <= 48);
-        assert!(dirty.0 + dirty.2 > 48 && dirty.1 + dirty.3 > 48);
-        let above = l.pixel_premul(48, 40);
-        let below = l.pixel_premul(48, 56);
+        assert!(dirty.0 <= 48 && dirty.1 <= 24);
+        assert!(dirty.0 + dirty.2 > 48 && dirty.1 + dirty.3 > 40);
+        let above = l.pixel_premul(48, 24);
+        let below = l.pixel_premul(48, 40);
         assert!(above[3] > 0);
         assert_eq!(above, below);
-        for y in 0..96u32 {
-            for x in 0..96u32 {
-                let p = l.pixel_premul(x, y);
-                assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+        assert_premul_invariant(&l);
+        let mut uniform = solid_layer(40, 40, [255, 255, 255, 255]);
+        assert_eq!(gaussian_blur(&mut uniform, 10.0, None), None);
+    }
+
+    #[test]
+    fn gaussian_blur_matches_reference_across_strips_clips_and_alpha_lock() {
+        let mut l = Layer::new(131, 69, "B");
+        let mut raw = vec![0u8; l.pixels.len()];
+        for y in 0..69usize {
+            for x in 0..131usize {
+                let i = (y * 131 + x) * 4;
+                let a = if (x / 11 + y / 7) % 4 == 0 {
+                    0
+                } else if (x + y) % 3 == 0 {
+                    160
+                } else {
+                    255
+                };
+                raw[i] = ((x * 5 + y) % (a as usize + 1).max(1)) as u8;
+                raw[i + 1] = ((x + y * 3) % (a as usize + 1).max(1)) as u8;
+                raw[i + 2] = ((x * 2 + y * 7) % (a as usize + 1).max(1)) as u8;
+                raw[i + 3] = a;
             }
         }
-        let mut uniform = Layer::new(96, 96, "U");
-        uniform.pixels.fill_color([255, 255, 255, 255]);
-        assert_eq!(gaussian_blur(&mut uniform, 10.0, None), None);
+        l.pixels.copy_from_slice(&raw);
+
+        for (radius, clip) in [
+            (5.0f32, None),
+            (10.0, None),
+            (5.0, Some(Selection::Rect(13, 9, 71, 43))),
+            (7.5, Some(Selection::Rect(5, 5, 100, 50))),
+        ] {
+            let mut actual = l.clone();
+            let actual_dirty = gaussian_blur(&mut actual, radius, clip.as_ref());
+            let (expected, expected_dirty) = reference_blur(&l, radius, clip.as_ref()).unwrap();
+            assert_eq!(actual_dirty, expected_dirty, "radius {radius}");
+            assert_eq!(raw_pixels(&actual), raw_pixels(&expected), "radius {radius}");
+        }
+
+        let mut mask = RegionMask::new(131, 69);
+        mask.insert(20, 15, 60, 1);
+        mask.insert(21, 30, 90, 2);
+        mask.insert(40, 5, 120, 1);
+        let region = region_selection(mask, 131, 69);
+        let mut actual = l.clone();
+        let dirty = gaussian_blur(&mut actual, 6.0, Some(&region));
+        let (expected, expected_dirty) = reference_blur(&l, 6.0, Some(&region)).unwrap();
+        assert_eq!(dirty, expected_dirty);
+        assert_eq!(raw_pixels(&actual), raw_pixels(&expected));
+
+        let mut locked = l.clone();
+        locked.alpha_lock = true;
+        let mut locked_actual = locked.clone();
+        let (locked_expected, _) = reference_blur(&locked, 6.0, None).unwrap();
+        let _ = gaussian_blur(&mut locked_actual, 6.0, None);
+        assert_eq!(raw_pixels(&locked_actual), raw_pixels(&locked_expected));
+    }
+
+    #[test]
+    fn color_filters_match_reference_formula_on_pattern() {
+        let mut l = Layer::new(200, 200, "P");
+        let mut raw = vec![0u8; l.pixels.len()];
+        for y in 0..200usize {
+            for x in 0..200usize {
+                let i = (y * 200 + x) * 4;
+                let a = if (x / 13 + y / 17) % 5 == 0 {
+                    0
+                } else if (x + y) % 4 == 0 {
+                    180
+                } else {
+                    255
+                };
+                let a_us = a as usize;
+                raw[i] = ((x * 7 + y * 3) % (a_us + 1).max(1)) as u8;
+                raw[i + 1] = ((x * 3 + y * 11) % (a_us + 1).max(1)) as u8;
+                raw[i + 2] = ((x ^ y) % (a_us + 1).max(1)) as u8;
+                raw[i + 3] = a;
+            }
+        }
+        l.pixels.copy_from_slice(&raw);
+
+        let rb = 100usize;
+        let tb = 120usize;
+        let mut mask = RegionMask::new(200, 200);
+        mask.insert(10, 20, 120, 1);
+        mask.insert(11, 60, 150, 2);
+        mask.insert(rb + 5, 0, 70, 1);
+        mask.insert(tb, 10, 40, 1);
+        let region = region_selection(mask, 200, 200);
+        let clips: [Option<Selection>; 3] = [
+            None,
+            Some(Selection::Rect(20, 15, 110, 90)),
+            Some(region),
+        ];
+        for clip in clips.iter() {
+            let clip_ref = clip.as_ref();
+
+            let mut expected = l.clone();
+            let exp_dirty = reference_filter(&mut expected, clip_ref, |px| {
+                let a = px[3];
+                if a == 0 {
+                    return px;
+                }
+                [
+                    a.saturating_sub(px[0]),
+                    a.saturating_sub(px[1]),
+                    a.saturating_sub(px[2]),
+                    a,
+                ]
+            });
+            let mut actual = l.clone();
+            let act_dirty = invert_colors(&mut actual, clip_ref);
+            assert_eq!(act_dirty, exp_dirty, "invert dirty");
+            assert_eq!(raw_pixels(&actual), raw_pixels(&expected), "invert pixels");
+
+            let mut expected = l.clone();
+            let exp_dirty = reference_filter(&mut expected, clip_ref, |px| {
+                let a = px[3];
+                if a == 0 {
+                    return px;
+                }
+                let af = a as f32;
+                let (r, g, b) = (
+                    px[0] as f32 * 255.0 / af,
+                    px[1] as f32 * 255.0 / af,
+                    px[2] as f32 * 255.0 / af,
+                );
+                let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                f32_to_px(y, y, y, af, a)
+            });
+            let mut actual = l.clone();
+            let act_dirty = desaturate(&mut actual, clip_ref);
+            assert_eq!(act_dirty, exp_dirty, "desaturate dirty");
+            assert_eq!(raw_pixels(&actual), raw_pixels(&expected), "desaturate pixels");
+
+            let mut expected = l.clone();
+            let exp_dirty = reference_filter(&mut expected, clip_ref, |px| {
+                let a = px[3];
+                if a == 0 {
+                    return px;
+                }
+                let af = a as f32;
+                let (r, g, b) = (
+                    px[0] as f32 * 255.0 / af,
+                    px[1] as f32 * 255.0 / af,
+                    px[2] as f32 * 255.0 / af,
+                );
+                let k = (15.0f32 + 100.0).powi(2) / 10000.0;
+                let d = 20.0f32 * 2.55;
+                let q = |v: f32| ((v - 127.5) * k + 127.5 + d).clamp(0.0, 255.0);
+                f32_to_px(q(r), q(g), q(b), af, a)
+            });
+            let mut actual = l.clone();
+            let act_dirty = adjust_brightness_contrast(&mut actual, 20.0, 15.0, clip_ref);
+            assert_eq!(act_dirty, exp_dirty, "brightness dirty");
+            assert_eq!(raw_pixels(&actual), raw_pixels(&expected), "brightness pixels");
+
+            let mut expected = l.clone();
+            let exp_dirty = reference_filter(&mut expected, clip_ref, |px| {
+                let a = px[3];
+                if a == 0 {
+                    return px;
+                }
+                let af = a as f32;
+                let (r, g, b) = (
+                    px[0] as f32 * 255.0 / af,
+                    px[1] as f32 * 255.0 / af,
+                    px[2] as f32 * 255.0 / af,
+                );
+                let (mut h, s, mut v) = rgb_to_hsl(r / 255.0, g / 255.0, b / 255.0);
+                h = (h + 30.0f32 / 360.0).rem_euclid(1.0);
+                let s = (s + 10.0f32 / 100.0).clamp(0.0, 1.0);
+                v = (v + -5.0f32 / 100.0).clamp(0.0, 1.0);
+                let q = hsl_to_rgb(h, s, v);
+                f32_to_px(q.0 * 255.0, q.1 * 255.0, q.2 * 255.0, af, a)
+            });
+            let mut actual = l.clone();
+            let act_dirty = adjust_hsl(&mut actual, 30.0, 10.0, -5.0, clip_ref);
+            assert_eq!(act_dirty, exp_dirty, "hsl dirty");
+            assert_eq!(raw_pixels(&actual), raw_pixels(&expected), "hsl pixels");
+        }
+    }
+
+    fn f32_to_px(r: f32, g: f32, b: f32, af: f32, a: u8) -> [u8; 4] {
+        [
+            (r.clamp(0.0, 255.0) * af / 255.0)
+                .round()
+                .clamp(0.0, af) as u8,
+            (g.clamp(0.0, 255.0) * af / 255.0)
+                .round()
+                .clamp(0.0, af) as u8,
+            (b.clamp(0.0, 255.0) * af / 255.0)
+                .round()
+                .clamp(0.0, af) as u8,
+            a,
+        ]
+    }
+
+    fn reference_filter(
+        l: &mut Layer,
+        clip: Option<&Selection>,
+        f: impl Fn([u8; 4]) -> [u8; 4],
+    ) -> Option<DirtyRect> {
+        let (x0, y0, x1, y1, region_mask) = clip_bounds(l, clip)?;
+        let mut bounds: Option<DirtyRect> = None;
+        for y in y0..y1 {
+            if let Some(mask) = region_mask {
+                for (a, b, _) in mask.spans(y as usize, x0 as usize, x1 as usize) {
+                    for x in a as i32..b as i32 {
+                        let i = l.idx(x as u32, y as u32);
+                        let old = [
+                            l.pixels[i],
+                            l.pixels[i + 1],
+                            l.pixels[i + 2],
+                            l.pixels[i + 3],
+                        ];
+                        let next = f(old);
+                        if next != old {
+                            l.pixels[i..i + 4].copy_from_slice(&next);
+                            bounds = union_dirty(bounds, Some((x, y, 1, 1)));
+                        }
+                    }
+                }
+            } else {
+                for x in x0..x1 {
+                    let i = l.idx(x as u32, y as u32);
+                    let old = [
+                        l.pixels[i],
+                        l.pixels[i + 1],
+                        l.pixels[i + 2],
+                        l.pixels[i + 3],
+                    ];
+                    let next = f(old);
+                    if next != old {
+                        l.pixels[i..i + 4].copy_from_slice(&next);
+                        bounds = union_dirty(bounds, Some((x, y, 1, 1)));
+                    }
+                }
+            }
+        }
+        bounds
+    }
+
+    #[test]
+    fn gaussian_blur_ring_buffer_wraps_on_tall_image() {
+        let mut l = Layer::new(67, 160, "Tall");
+        let mut raw = vec![0u8; l.pixels.len()];
+        for y in 0..160usize {
+            for x in 0..67usize {
+                let i = (y * 67 + x) * 4;
+                let a = if (x / 9 + y / 13) % 5 == 0 {
+                    0
+                } else if (x + y) % 4 == 0 {
+                    140
+                } else {
+                    255
+                };
+                let a_us = a as usize;
+                raw[i] = ((x * 3 + y * 5) % (a_us + 1).max(1)) as u8;
+                raw[i + 1] = ((x * 7 + y) % (a_us + 1).max(1)) as u8;
+                raw[i + 2] = ((x + y * 11) % (a_us + 1).max(1)) as u8;
+                raw[i + 3] = a;
+            }
+        }
+        l.pixels.copy_from_slice(&raw);
+        let mut mask = RegionMask::new(67, 160);
+        mask.insert(10, 5, 40, 1);
+        mask.insert(11, 20, 60, 2);
+        mask.insert(90, 10, 55, 1);
+        let region = region_selection(mask, 67, 160);
+        for (radius, clip) in [
+            (2.0f32, None),
+            (10.0, None),
+            (10.0, Some(Selection::Rect(4, 20, 50, 120))),
+            (3.0, Some(region)),
+        ] {
+            let mut actual = l.clone();
+            let actual_dirty = gaussian_blur(&mut actual, radius, clip.as_ref());
+            let (expected, expected_dirty) = reference_blur(&l, radius, clip.as_ref()).unwrap();
+            assert_eq!(actual_dirty, expected_dirty, "radius {radius}");
+            assert_eq!(raw_pixels(&actual), raw_pixels(&expected), "radius {radius}");
+        }
+    }
+
+    #[test]
+    fn brightness_contrast_lut_matches_reference_on_large_pattern() {
+        let mut l = Layer::new(260, 260, "P");
+        let mut raw = vec![0u8; l.pixels.len()];
+        for y in 0..260usize {
+            for x in 0..260usize {
+                let i = (y * 260 + x) * 4;
+                let a = if (x / 17 + y / 19) % 6 == 0 {
+                    0
+                } else if (x + y) % 5 == 0 {
+                    1
+                } else if (x * 3 + y) % 7 == 0 {
+                    180
+                } else {
+                    255
+                };
+                let a_us = a as usize;
+                raw[i] = ((x * 7 + y * 3) % (a_us + 1).max(1)) as u8;
+                raw[i + 1] = ((x * 3 + y * 11) % (a_us + 1).max(1)) as u8;
+                raw[i + 2] = ((x ^ y) % (a_us + 1).max(1)) as u8;
+                raw[i + 3] = a;
+            }
+        }
+        l.pixels.copy_from_slice(&raw);
+        let mut expected = l.clone();
+        let exp_dirty = reference_filter(&mut expected, None, |px| {
+            let a = px[3];
+            if a == 0 {
+                return px;
+            }
+            let af = a as f32;
+            let (r, g, b) = (
+                px[0] as f32 * 255.0 / af,
+                px[1] as f32 * 255.0 / af,
+                px[2] as f32 * 255.0 / af,
+            );
+            let k = (15.0f32 + 100.0).powi(2) / 10000.0;
+            let d = 20.0f32 * 2.55;
+            let q = |v: f32| ((v - 127.5) * k + 127.5 + d).clamp(0.0, 255.0);
+            f32_to_px(q(r), q(g), q(b), af, a)
+        });
+        let mut actual = l.clone();
+        let act_dirty = adjust_brightness_contrast(&mut actual, 20.0, 15.0, None);
+        assert_eq!(act_dirty, exp_dirty);
+        assert_eq!(raw_pixels(&actual), raw_pixels(&expected));
     }
 }
