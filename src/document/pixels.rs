@@ -262,6 +262,22 @@ impl LayerPixels {
         self.width * self.height * 4
     }
 
+    #[inline]
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    #[inline]
+    pub(crate) fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Give this buffer its own tile directory while leaving tile contents
+    /// shared until they are first modified.
+    pub(crate) fn detach_directory(&mut self) {
+        let _ = Arc::make_mut(&mut self.tiles);
+    }
+
     /// Approximate heap footprint: the tile directory plus each unique non-static
     /// tile allocation referenced by this directory.
     pub fn heap_bytes(&self) -> usize {
@@ -422,8 +438,22 @@ impl LayerPixels {
         self.tiles = Arc::new(tiles);
     }
 
+    pub(super) fn tiles_all(&self) -> &[Tile] {
+        &self.tiles
+    }
+
     pub(super) fn tiles_mut_all(&mut self) -> &mut [Tile] {
         Arc::make_mut(&mut self.tiles).as_mut_slice()
+    }
+
+    /// Replace every tile slot with the corresponding tile from `src` without
+    /// copying tile bytes. The directory stays uniquely owned when possible.
+    pub(crate) fn share_tiles_from(&mut self, src: &Self) {
+        debug_assert_eq!(self.tiles.len(), src.tiles.len());
+        let tiles = Arc::make_mut(&mut self.tiles);
+        for (dst, src) in tiles.iter_mut().zip(src.tiles.iter()) {
+            *dst = src.clone();
+        }
     }
 
     #[inline]
@@ -595,6 +625,14 @@ impl LayerPixels {
     #[cfg(test)]
     pub fn as_ptr(&self) -> *const () {
         Arc::as_ptr(&self.tiles).cast()
+    }
+
+    #[cfg(test)]
+    pub fn tile_ptrs(&self) -> Vec<usize> {
+        self.tiles
+            .iter()
+            .map(|tile| Arc::as_ptr(tile) as usize)
+            .collect()
     }
 
     #[cfg(test)]
@@ -883,5 +921,45 @@ mod tests {
         let snap = pixels.clone();
         pixels.fill_rect(0, 0, w as i32, h as i32, [0; 4]);
         assert_eq!(pixels, snap);
+    }
+
+    #[test]
+    fn detach_directory_owns_directory_but_shares_tiles_until_written() {
+        let mut pixels = LayerPixels::new(128, 128);
+        pixels.fill_color([255, 255, 255, 255]);
+        pixels.tile_mut(0)[0] = 7;
+        let mut preview = pixels.clone();
+        assert!(Arc::ptr_eq(&preview.tiles, &pixels.tiles));
+        preview.detach_directory();
+        assert!(!Arc::ptr_eq(&preview.tiles, &pixels.tiles));
+        assert!(preview.same_tile(&pixels, 0));
+        assert!(preview.same_tile(&pixels, 3));
+        assert_eq!(preview, pixels);
+
+        preview.tile_mut(0)[0] = 42;
+        assert_eq!(pixels.tile(0)[0], 7);
+        assert_eq!(preview.tile(0)[0], 42);
+        assert!(preview.same_tile(&pixels, 1));
+    }
+
+    #[test]
+    fn share_tiles_from_replaces_slots_without_copying_bytes() {
+        let mut src = LayerPixels::new(128, 128);
+        src.fill_color([10, 20, 30, 255]);
+        src.tile_mut(0)[0] = 99;
+        let mut dst = LayerPixels::new(128, 128);
+        dst.fill_color([200, 100, 50, 255]);
+        let dir_before = Arc::as_ptr(&dst.tiles);
+        dst.share_tiles_from(&src);
+        assert_eq!(dst, src);
+        for i in 0..src.tile_count() {
+            assert!(dst.same_tile(&src, i));
+        }
+        assert_eq!(Arc::as_ptr(&dst.tiles), dir_before);
+
+        dst.tile_mut(0)[0] = 5;
+        assert_eq!(src.tile(0)[0], 99);
+        assert_eq!(dst.tile(0)[0], 5);
+        assert!(dst.same_tile(&src, 1));
     }
 }

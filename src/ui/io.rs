@@ -479,6 +479,9 @@ impl IoManager {
         P: FnOnce(rfd::FileDialog) -> Option<T> + Send + 'static,
         E: FnOnce(T) -> Option<IoEvent> + Send + 'static,
     {
+        if cfg!(test) {
+            return;
+        }
         let Some(guard) = try_acquire_dialog(flag) else {
             return;
         };
