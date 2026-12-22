@@ -2,7 +2,7 @@ use crate::document::composite::div255;
 use crate::document::Layer;
 use crate::selection::Selection;
 use crate::tools::DirtyRect;
-use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontVec, OutlinedGlyph, PxScale, ScaleFont};
 use fontdb::{Database, Family, Query, Stretch, Style, Weight};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,6 +12,28 @@ const BUILTIN_MONO: &str = "Adwaita Mono";
 const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/AdwaitaSans-Regular.ttf");
 const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/AdwaitaMono-Regular.ttf");
 const MAX_TEXT_DIM: i32 = 8192;
+const MAX_TEXT_PIXELS: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextRasterError {
+    Empty,
+    InvalidSize,
+    TransparentColor,
+    TooLarge,
+    NoInk,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextStampError {
+    Raster(TextRasterError),
+    OutsideCanvas,
+}
+
+impl From<TextRasterError> for TextStampError {
+    fn from(err: TextRasterError) -> Self {
+        Self::Raster(err)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TextAlign {
@@ -45,7 +67,6 @@ impl Default for TextStyle {
 struct FontStore {
     db: Database,
     names: Vec<String>,
-    bytes: Mutex<HashMap<String, Arc<[u8]>>>,
     fonts: Mutex<HashMap<(String, bool), LoadedFont>>,
 }
 
@@ -72,7 +93,6 @@ fn font_store() -> &'static FontStore {
         FontStore {
             db,
             names,
-            bytes: Mutex::new(HashMap::new()),
             fonts: Mutex::new(HashMap::new()),
         }
     })
@@ -123,11 +143,6 @@ fn load_font(name: &str, bold: bool) -> LoadedFont {
             });
         }
         if let Some((bytes, index, native_bold)) = load_system_face(name, bold) {
-            store
-                .bytes
-                .lock()
-                .unwrap()
-                .insert(name.to_string(), bytes.clone());
             let font = FontVec::try_from_vec_and_index(bytes.to_vec(), index).ok()?;
             return Some(LoadedFont {
                 font: Arc::new(font),
@@ -185,13 +200,19 @@ fn is_blank(text: &str) -> bool {
     text.chars().all(char::is_whitespace)
 }
 
-pub fn rasterize_text_to_premul(
+pub fn rasterize_text_to_premul_checked(
     text: &str,
     style: &TextStyle,
     color: [u8; 4],
-) -> Option<(i32, i32, Vec<u8>)> {
-    if is_blank(text) || !style.size_px.is_finite() || style.size_px <= 0.0 || color[3] == 0 {
-        return None;
+) -> Result<(i32, i32, Vec<u8>), TextRasterError> {
+    if is_blank(text) {
+        return Err(TextRasterError::Empty);
+    }
+    if !style.size_px.is_finite() || style.size_px <= 0.0 {
+        return Err(TextRasterError::InvalidSize);
+    }
+    if color[3] == 0 {
+        return Err(TextRasterError::TransparentColor);
     }
 
     let loaded = load_font(&style.font_name, style.bold);
@@ -215,28 +236,26 @@ pub fn rasterize_text_to_premul(
         .collect();
 
     let synthetic_bold = style.bold && !loaded.native_bold;
-    let bold_pad = if synthetic_bold { 1.0 } else { 0.0 };
-    let pad = 2.0 + bold_pad;
-    let width = (max_line_w + pad * 2.0).ceil() as i32;
-    let height = (line_height * lines.len() as f32 + pad * 2.0).ceil() as i32;
-    if width <= 0 || height <= 0 {
-        return None;
-    }
-    if width > MAX_TEXT_DIM || height > MAX_TEXT_DIM {
-        return None;
-    }
+    let bold_shift = if synthetic_bold { 1 } else { 0 };
 
-    let mut coverage = vec![0u8; (width * height) as usize];
+    // First pass: lay out every glyph and take the union of its ink bounds so
+    // overhanging glyphs, accents, and combining marks are never clipped.
+    let mut outlined_lines: Vec<Vec<OutlinedGlyph>> = Vec::with_capacity(lines.len());
+    let mut ink_min_x = i32::MAX;
+    let mut ink_min_y = i32::MAX;
+    let mut ink_max_x = i32::MIN;
+    let mut ink_max_y = i32::MIN;
     for (line_i, line) in lines.iter().enumerate() {
         let line_w = widths[line_i];
         let origin_x = match style.align {
-            TextAlign::Left => pad,
-            TextAlign::Center => pad + (max_line_w - line_w) * 0.5,
-            TextAlign::Right => pad + (max_line_w - line_w),
+            TextAlign::Left => 0.0,
+            TextAlign::Center => (max_line_w - line_w) * 0.5,
+            TextAlign::Right => max_line_w - line_w,
         };
-        let baseline = pad + ascent + line_i as f32 * line_height;
+        let baseline = ascent + line_i as f32 * line_height;
         let mut caret = origin_x;
         let mut prev = None;
+        let mut glyphs = Vec::new();
         for c in line.chars() {
             let id = scaled.glyph_id(c);
             if let Some(prev_id) = prev {
@@ -245,23 +264,54 @@ pub fn rasterize_text_to_premul(
             let glyph = id.with_scale_and_position(PxScale::from(size), point(caret, baseline));
             if let Some(outlined) = font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
-                outlined.draw(|gx, gy, cov| {
-                    let cov_u8 = coverage_u8(cov, style.anti_alias);
-                    let x = bounds.min.x.floor() as i32 + gx as i32;
-                    let y = bounds.min.y.floor() as i32 + gy as i32;
-                    stamp_coverage(&mut coverage, width, height, x, y, cov_u8);
-                    if synthetic_bold {
-                        stamp_coverage(&mut coverage, width, height, x + 1, y, cov_u8);
-                    }
-                });
+                let w = bounds.width() as i32;
+                let h = bounds.height() as i32;
+                if w > 0 && h > 0 {
+                    let x0 = bounds.min.x.floor() as i32;
+                    let y0 = bounds.min.y.floor() as i32;
+                    ink_min_x = ink_min_x.min(x0);
+                    ink_min_y = ink_min_y.min(y0);
+                    ink_max_x = ink_max_x.max(x0 + w - 1 + bold_shift);
+                    ink_max_y = ink_max_y.max(y0 + h - 1);
+                }
+                glyphs.push(outlined);
             }
             caret += scaled.h_advance(id);
             prev = Some(id);
         }
+        outlined_lines.push(glyphs);
+    }
+    if ink_max_x < ink_min_x || ink_max_y < ink_min_y {
+        return Err(TextRasterError::NoInk);
+    }
+    let width = ink_max_x - ink_min_x + 1;
+    let height = ink_max_y - ink_min_y + 1;
+    if width > MAX_TEXT_DIM || height > MAX_TEXT_DIM {
+        return Err(TextRasterError::TooLarge);
+    }
+    let total_pixels = (width as u64).saturating_mul(height as u64);
+    if total_pixels > MAX_TEXT_PIXELS {
+        return Err(TextRasterError::TooLarge);
+    }
+
+    let mut coverage = vec![0u8; total_pixels as usize];
+    for glyphs in &outlined_lines {
+        for outlined in glyphs {
+            let bounds = outlined.px_bounds();
+            outlined.draw(|gx, gy, cov| {
+                let cov_u8 = coverage_u8(cov, style.anti_alias);
+                let x = bounds.min.x.floor() as i32 + gx as i32 - ink_min_x;
+                let y = bounds.min.y.floor() as i32 + gy as i32 - ink_min_y;
+                stamp_coverage(&mut coverage, width, height, x, y, cov_u8);
+                if synthetic_bold {
+                    stamp_coverage(&mut coverage, width, height, x + 1, y, cov_u8);
+                }
+            });
+        }
     }
 
     if coverage.iter().all(|&c| c == 0) {
-        return None;
+        return Err(TextRasterError::NoInk);
     }
 
     let mut min_x = width;
@@ -279,7 +329,7 @@ pub fn rasterize_text_to_premul(
         }
     }
     if max_x < min_x {
-        return None;
+        return Err(TextRasterError::NoInk);
     }
 
     let out_w = max_x - min_x + 1;
@@ -302,7 +352,15 @@ pub fn rasterize_text_to_premul(
             pixels[i + 3] = a;
         }
     }
-    Some((out_w, out_h, pixels))
+    Ok((out_w, out_h, pixels))
+}
+
+pub fn rasterize_text_to_premul(
+    text: &str,
+    style: &TextStyle,
+    color: [u8; 4],
+) -> Option<(i32, i32, Vec<u8>)> {
+    rasterize_text_to_premul_checked(text, style, color).ok()
 }
 
 fn blend_premul(dst: &mut [u8], src: [u8; 4]) {
@@ -354,6 +412,116 @@ fn blend_alpha_lock(dst: &mut [u8], src: [u8; 4]) {
     dst[2] = div255(b as u32 * a) as u8;
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_text_onto_layer_checked(
+    layer: &mut Layer,
+    x: i32,
+    y: i32,
+    text: &str,
+    style: &TextStyle,
+    color: [u8; 4],
+    clip: Option<&Selection>,
+    alpha_lock: bool,
+) -> Result<DirtyRect, TextStampError> {
+    let (rw, rh, data) = rasterize_text_to_premul_checked(text, style, color)?;
+    let mut min_x = layer.width as i32;
+    let mut min_y = layer.height as i32;
+    let mut max_x = -1;
+    let mut max_y = -1;
+    let lw = layer.width as i32;
+    let lh = layer.height as i32;
+    for row in 0..rh {
+        let dy = y + row;
+        if dy < 0 || dy >= lh {
+            continue;
+        }
+        let col_start = (-x).max(0);
+        let col_end = (lw - x).min(rw);
+        if col_end <= col_start {
+            continue;
+        }
+        let spans: Vec<(i32, i32)> = match clip {
+            None => vec![(col_start, col_end)],
+            Some(Selection::Rect(sx, sy, sw, sh)) => {
+                if dy < *sy || dy >= sy.saturating_add(*sh) {
+                    Vec::new()
+                } else {
+                    let a = col_start.max(*sx - x);
+                    let b = col_end.min(sx.saturating_add(*sw) - x);
+                    if a < b {
+                        vec![(a, b)]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            }
+            Some(Selection::Region {
+                width,
+                height,
+                mask,
+                ..
+            }) => {
+                if !mask.matches_size(*width as usize, *height as usize) {
+                    Vec::new()
+                } else {
+                    let dx0 = (x + col_start).max(0) as usize;
+                    let dx1 = (x + col_end).max(0) as usize;
+                    mask.spans(dy as usize, dx0, dx1)
+                        .map(|(a, b, _)| (a as i32 - x, b as i32 - x))
+                        .collect()
+                }
+            }
+        };
+        for (a, b) in spans {
+            let a = a.max(col_start);
+            let b = b.min(col_end);
+            if a >= b {
+                continue;
+            }
+            let mut first = None;
+            let mut last = None;
+            for col in a..b {
+                let si = ((row * rw + col) * 4) as usize;
+                if data[si + 3] != 0 {
+                    first.get_or_insert(col);
+                    last = Some(col);
+                }
+            }
+            let (Some(first), Some(last)) = (first, last) else {
+                continue;
+            };
+            let dx0 = x + first;
+            let dx1 = x + last;
+            let di = layer.idx(dx0 as u32, dy as u32);
+            let range = di..di + (dx1 - dx0 + 1) as usize * 4;
+            layer.pixels.edit(range, |_, dst| {
+                for (i, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let col = first + i as i32;
+                    let si = ((row * rw + col) * 4) as usize;
+                    let src = [data[si], data[si + 1], data[si + 2], data[si + 3]];
+                    if src[3] == 0 {
+                        continue;
+                    }
+                    if alpha_lock {
+                        blend_alpha_lock(px, src);
+                    } else {
+                        blend_premul(px, src);
+                    }
+                }
+            });
+            min_x = min_x.min(dx0);
+            min_y = min_y.min(dy);
+            max_x = max_x.max(dx1);
+            max_y = max_y.max(dy);
+        }
+    }
+    if max_x >= min_x {
+        Ok((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    } else {
+        Err(TextStampError::OutsideCanvas)
+    }
+}
+
 pub fn stamp_text_onto_layer(
     layer: &mut Layer,
     x: i32,
@@ -364,46 +532,7 @@ pub fn stamp_text_onto_layer(
     clip: Option<&Selection>,
     alpha_lock: bool,
 ) -> Option<DirtyRect> {
-    let (rw, rh, data) = rasterize_text_to_premul(text, style, color)?;
-    let mut min_x = layer.width as i32;
-    let mut min_y = layer.height as i32;
-    let mut max_x = -1;
-    let mut max_y = -1;
-    for row in 0..rh {
-        let dy = y + row;
-        if dy < 0 || dy >= layer.height as i32 {
-            continue;
-        }
-        for col in 0..rw {
-            let dx = x + col;
-            if dx < 0 || dx >= layer.width as i32 {
-                continue;
-            }
-            if let Some(sel) = clip {
-                if !sel.contains_point(dx as f64, dy as f64) {
-                    continue;
-                }
-            }
-            let si = ((row * rw + col) * 4) as usize;
-            let src = [data[si], data[si + 1], data[si + 2], data[si + 3]];
-            if src[3] == 0 {
-                continue;
-            }
-            let di = layer.idx(dx as u32, dy as u32);
-            layer.pixels.edit(di..di + 4, |_, dst| {
-                if alpha_lock {
-                    blend_alpha_lock(dst, src);
-                } else {
-                    blend_premul(dst, src);
-                }
-            });
-            min_x = min_x.min(dx);
-            min_y = min_y.min(dy);
-            max_x = max_x.max(dx);
-            max_y = max_y.max(dy);
-        }
-    }
-    (max_x >= min_x).then_some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    stamp_text_onto_layer_checked(layer, x, y, text, style, color, clip, alpha_lock).ok()
 }
 
 #[cfg(test)]
@@ -576,5 +705,112 @@ mod tests {
             }
         }
         assert!(changed);
+    }
+
+    fn expected_glyph_mass(ch: char, size: f32) -> u32 {
+        let loaded = load_font(BUILTIN_SANS, false);
+        let font = loaded.font.as_ref();
+        let scaled = font.as_scaled(PxScale::from(size));
+        let ascent = scaled.ascent();
+        let id = scaled.glyph_id(ch);
+        let glyph = id.with_scale_and_position(PxScale::from(size), point(0.0, ascent));
+        let Some(outlined) = font.outline_glyph(glyph) else {
+            return 0;
+        };
+        let mut mass = 0u32;
+        outlined.draw(|_, _, cov| {
+            mass += coverage_u8(cov, true) as u32;
+        });
+        mass
+    }
+
+    #[test]
+    fn rasterize_overhanging_glyphs_are_not_clipped() {
+        let style = TextStyle {
+            size_px: 24.0,
+            ..TextStyle::default()
+        };
+        for ch in ['Ǻ', '⁄', '\u{0488}', 'Ǚ'] {
+            let text = ch.to_string();
+            let (w, h, px) = rasterize_text_to_premul(&text, &style, [0, 0, 0, 255])
+                .unwrap_or_else(|| panic!("{ch:?} should rasterize"));
+            assert!(w > 0 && h > 0);
+            let expected = expected_glyph_mass(ch, style.size_px);
+            assert!(expected > 0, "{ch:?} should have ink");
+            assert_eq!(
+                ink_mass(&px),
+                expected,
+                "{ch:?} ink mass differs (clipped glyph?)"
+            );
+        }
+        let (_, h_a, _) = rasterize_text_to_premul("A", &style, [0, 0, 0, 255]).unwrap();
+        let (_, h_mark, _) =
+            rasterize_text_to_premul("A\u{0488}", &style, [0, 0, 0, 255]).unwrap();
+        assert!(h_mark > h_a, "combining mark should extend the ink bounds");
+    }
+
+    #[test]
+    fn rasterize_oversized_text_reports_too_large() {
+        let style = TextStyle {
+            size_px: 256.0,
+            ..TextStyle::default()
+        };
+        let huge = "W".repeat(64);
+        assert_eq!(
+            rasterize_text_to_premul_checked(&huge, &style, [0, 0, 0, 255]),
+            Err(TextRasterError::TooLarge)
+        );
+        assert!(rasterize_text_to_premul(&huge, &style, [0, 0, 0, 255]).is_none());
+        assert_eq!(
+            rasterize_text_to_premul_checked("", &style, [0, 0, 0, 255]),
+            Err(TextRasterError::Empty)
+        );
+        assert_eq!(
+            rasterize_text_to_premul_checked("A", &style, [0, 0, 0, 0]),
+            Err(TextRasterError::TransparentColor)
+        );
+    }
+
+    #[test]
+    fn stamp_text_checked_reports_outside_canvas_and_respects_region_clip() {
+        let style = TextStyle::default();
+        let mut layer = Layer::new(32, 32, "text");
+        assert_eq!(
+            stamp_text_onto_layer_checked(
+                &mut layer,
+                100,
+                100,
+                "Hi",
+                &style,
+                [0, 0, 0, 255],
+                None,
+                false
+            ),
+            Err(TextStampError::OutsideCanvas)
+        );
+        let mut mask = crate::selection::RegionMask::new(32, 32);
+        mask.insert(10, 4, 12, 1);
+        let clip = Selection::Region {
+            width: 32,
+            height: 32,
+            tight_bbox: mask.tight_bbox(),
+            mask: mask.into(),
+            outline_segments: Default::default(),
+            seed_color: None,
+        };
+        let dirty = stamp_text_onto_layer(
+            &mut layer,
+            2,
+            2,
+            "Hello",
+            &style,
+            [0, 0, 255, 255],
+            Some(&clip),
+            false,
+        )
+        .unwrap();
+        assert!(dirty.0 >= 4 && dirty.0 + dirty.2 <= 12);
+        assert_eq!(layer.pixel_premul(2, 10)[3], 0);
+        assert!(layer.pixel_premul(5, 10)[3] > 0);
     }
 }

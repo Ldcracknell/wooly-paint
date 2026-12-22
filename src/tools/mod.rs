@@ -2,6 +2,7 @@ use crate::document::composite::div255;
 use crate::document::pixels::{LayerPixels, SIDE};
 use crate::document::Layer;
 use crate::selection::{RegionMask, Selection};
+use std::collections::HashMap;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,12 +177,13 @@ struct ClipLoopBounds<'a> {
 
 impl ClipLoopBounds<'_> {
     fn spans(&self, y: i32, x0: i32, x1: i32) -> impl Iterator<Item = Range<i32>> + '_ {
-        let full = self.mask.is_none().then_some(x0..x1);
-        full.into_iter()
-            .chain(self.mask.into_iter().flat_map(move |mask| {
-                mask.spans(y as usize, x0 as usize, x1 as usize)
-                    .map(|(a, b, _)| a as i32..b as i32)
-            }))
+        let in_y = y >= self.y0 && y < self.y1;
+        let full = (in_y && self.mask.is_none()).then_some(x0..x1);
+        let masked = self.mask.filter(|_| in_y).into_iter().flat_map(move |mask| {
+            mask.spans(y as usize, x0 as usize, x1 as usize)
+                .map(|(a, b, _)| a as i32..b as i32)
+        });
+        full.into_iter().chain(masked)
     }
 
     #[cfg(test)]
@@ -205,12 +207,32 @@ impl ClipLoopBounds<'_> {
         alpha_lock: bool,
         coverage: impl Fn(i32) -> u8,
     ) {
+        self.paint_row_range_ex(layer, y, self.x0, self.x1, color, eraser, alpha_lock, coverage);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_row_range_ex(
+        &self,
+        layer: &mut Layer,
+        y: i32,
+        x0: i32,
+        x1: i32,
+        color: [u8; 4],
+        eraser: bool,
+        alpha_lock: bool,
+        coverage: impl Fn(i32) -> u8,
+    ) {
         if alpha_lock && eraser {
+            return;
+        }
+        let x0 = x0.max(self.x0);
+        let x1 = x1.min(self.x1);
+        if x1 <= x0 {
             return;
         }
         let row = y as usize * layer.width as usize;
         let mut alpha = [0; SIDE];
-        for span in self.spans(y, self.x0, self.x1) {
+        for span in self.spans(y, x0, x1) {
             // Don't detach tiles in the empty interior of an outline or off a diagonal line.
             for cols in tile_spans(span.start as usize..span.end as usize) {
                 if (eraser || alpha_lock) && tile_is_clear(layer, cols.start, y as usize) {
@@ -232,6 +254,133 @@ impl ClipLoopBounds<'_> {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_row_stroke(
+        &self,
+        layer: &mut Layer,
+        y: i32,
+        color: [u8; 4],
+        eraser: bool,
+        alpha_lock: bool,
+        stroke: &mut StrokeCoverage,
+        coverage: impl Fn(i32) -> u8,
+    ) {
+        if alpha_lock && eraser {
+            return;
+        }
+        let row = y as usize * layer.width as usize;
+        let mut alpha = [0; SIDE];
+        let color_a = color[3];
+        for span in self.spans(y, self.x0, self.x1) {
+            for cols in tile_spans(span.start as usize..span.end as usize) {
+                if (eraser || alpha_lock) && tile_is_clear(layer, cols.start, y as usize) {
+                    continue;
+                }
+                let mask = &mut alpha[..cols.len()];
+                for (a, x) in mask.iter_mut().zip(cols.clone()) {
+                    *a = coverage(x as i32);
+                }
+                if mask.iter().all(|&a| a == 0) {
+                    continue;
+                }
+                let tile_idx = (y as usize / SIDE) * stroke.tiles_per_row + cols.start / SIDE;
+                let tile_off = (y as usize % SIDE) * SIDE + cols.start % SIDE;
+                let cov_tile = stroke.tile_mut(tile_idx);
+                let range = (row + cols.start) * 4..(row + cols.end) * 4;
+                layer.pixels.edit(range, |_, dst| {
+                    for (i, (px, &m)) in dst
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(mask.iter())
+                        .enumerate()
+                    {
+                        let a_dab = effective_alpha(m, color_a);
+                        if a_dab == 0 {
+                            continue;
+                        }
+                        let prev = cov_tile[tile_off + i];
+                        if a_dab <= prev as u32 {
+                            continue;
+                        }
+                        let a_inc = incremental_alpha(prev, a_dab as u8);
+                        apply_brush_pixel_eff(px, color, a_inc, eraser, alpha_lock);
+                        cov_tile[tile_off + i] = a_dab as u8;
+                    }
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_capsule_into(
+        &self,
+        buffer: &mut CoverageBuffer,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        r: f64,
+        falloff: Option<&BrushFalloffCache>,
+    ) {
+        let min_x = (x0.min(x1) - r - 1.0).floor() as i32;
+        let min_y = (y0.min(y1) - r - 1.0).floor() as i32;
+        let max_x = (x0.max(x1) + r + 1.0).ceil() as i32;
+        let max_y = (y0.max(y1) + r + 1.0).ceil() as i32;
+        let bx0 = min_x.max(self.x0);
+        let by0 = min_y.max(self.y0);
+        let bx1 = max_x.min(self.x1);
+        let by1 = max_y.min(self.y1);
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let seg_len2 = vx * vx + vy * vy;
+        let inv_seg_len2 = if seg_len2 > 1e-12 {
+            1.0 / seg_len2
+        } else {
+            0.0
+        };
+        let r2 = r * r;
+        let inv_r = 1.0 / r;
+        for iy in by0..by1 {
+            let py = iy as f64 + 0.5;
+            let apy = py - y0;
+            for span in self.spans(iy, bx0, bx1) {
+                for cols in tile_spans(span.start as usize..span.end as usize) {
+                    let tile_idx =
+                        (iy as usize / SIDE) * buffer.tiles_per_row + cols.start / SIDE;
+                    let tile_off = (iy as usize % SIDE) * SIDE + cols.start % SIDE;
+                    let tile = buffer.tile_mut(tile_idx);
+                    for (i, ix) in cols.clone().enumerate() {
+                        let px = ix as f64 + 0.5;
+                        let apx = px - x0;
+                        let t = if inv_seg_len2 > 0.0 {
+                            ((apx * vx + apy * vy) * inv_seg_len2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let dx = apx - vx * t;
+                        let dy = apy - vy * t;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 > r2 {
+                            continue;
+                        }
+                        let cov = match falloff {
+                            Some(f) => f.sample_u8((1.0 - d2.sqrt() * inv_r).clamp(0.0, 1.0)),
+                            None => 255,
+                        };
+                        let slot = &mut tile[tile_off + i];
+                        if cov > *slot {
+                            *slot = cov;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Split a scanline before requesting mutable access so empty tiles can stay shared.
@@ -246,6 +395,163 @@ fn tile_spans(mut cols: Range<usize>) -> impl Iterator<Item = Range<usize>> {
 fn tile_is_clear(layer: &Layer, x: usize, y: usize) -> bool {
     let tiles_per_row = (layer.width as usize).div_ceil(SIDE);
     layer.pixels.is_clear(y / SIDE * tiles_per_row + x / SIDE)
+}
+
+/// Sparse per-tile coverage buffer for single-pass shape rasterization (max coverage per pixel).
+struct CoverageBuffer {
+    tiles_per_row: usize,
+    tiles: HashMap<usize, Box<[u8; SIDE * SIDE]>>,
+}
+
+impl CoverageBuffer {
+    fn new(width: usize, _height: usize) -> Self {
+        Self {
+            tiles_per_row: width.div_ceil(SIDE),
+            tiles: HashMap::new(),
+        }
+    }
+
+    fn tile_mut(&mut self, tile_idx: usize) -> &mut [u8; SIDE * SIDE] {
+        self.tiles
+            .entry(tile_idx)
+            .or_insert_with(|| Box::new([0u8; SIDE * SIDE]))
+    }
+
+    fn write_row(&mut self, y: i32, x0: i32, covs: &[u8]) {
+        if covs.is_empty() {
+            return;
+        }
+        let start = x0 as usize;
+        let end = start + covs.len();
+        for cols in tile_spans(start..end) {
+            let tile_idx = (y as usize / SIDE) * self.tiles_per_row + cols.start / SIDE;
+            let tile_off = (y as usize % SIDE) * SIDE + cols.start % SIDE;
+            let tile = self.tile_mut(tile_idx);
+            let base = cols.start - start;
+            for (i, &cov) in covs[base..base + cols.len()].iter().enumerate() {
+                if cov > tile[tile_off + i] {
+                    tile[tile_off + i] = cov;
+                }
+            }
+        }
+    }
+
+    fn composite(
+        &self,
+        layer: &mut Layer,
+        color: [u8; 4],
+        eraser: bool,
+        alpha_lock: bool,
+    ) -> Option<DirtyRect> {
+        if alpha_lock && eraser {
+            return None;
+        }
+        let mut dirty = None;
+        let width = layer.width as usize;
+        for (&tile_idx, tile) in &self.tiles {
+            if (eraser || alpha_lock) && layer.pixels.is_clear(tile_idx) {
+                continue;
+            }
+            let (tx, ty, tw, th) = layer.pixels.tile_bounds(tile_idx);
+            for row in 0..th as usize {
+                let y = ty as usize + row;
+                let row_base = row * SIDE;
+                let mut col = 0usize;
+                while col < tw as usize {
+                    if tile[row_base + col] == 0 {
+                        col += 1;
+                        continue;
+                    }
+                    let start = col;
+                    while col < tw as usize && tile[row_base + col] != 0 {
+                        col += 1;
+                    }
+                    let x = tx as usize + start;
+                    let range = (y * width + x) * 4..(y * width + x + (col - start)) * 4;
+                    let cov_slice = &tile[row_base + start..row_base + col];
+                    layer.pixels.edit(range, |_, dst| {
+                        for (px, &cov) in dst.as_chunks_mut::<4>().0.iter_mut().zip(cov_slice) {
+                            apply_brush_pixel_ex(px, color, cov, eraser, alpha_lock);
+                        }
+                    });
+                    dirty = union_dirty(
+                        dirty,
+                        Some((x as i32, y as i32, (col - start) as i32, 1)),
+                    );
+                }
+            }
+        }
+        dirty
+    }
+
+    fn composite_combined(
+        &self,
+        fill: &CoverageBuffer,
+        layer: &mut Layer,
+        fill_color: [u8; 4],
+        outline_color: [u8; 4],
+        alpha_lock: bool,
+    ) -> Option<DirtyRect> {
+        let mut dirty = None;
+        let width = layer.width as usize;
+        let mut tile_indices: Vec<usize> = self
+            .tiles
+            .keys()
+            .chain(fill.tiles.keys())
+            .copied()
+            .collect();
+        tile_indices.sort_unstable();
+        tile_indices.dedup();
+        for tile_idx in tile_indices {
+            if alpha_lock && layer.pixels.is_clear(tile_idx) {
+                continue;
+            }
+            let (tx, ty, tw, th) = layer.pixels.tile_bounds(tile_idx);
+            let out_tile = self.tiles.get(&tile_idx);
+            let fill_tile = fill.tiles.get(&tile_idx);
+            for row in 0..th as usize {
+                let y = ty as usize + row;
+                let row_base = row * SIDE;
+                let mut col = 0usize;
+                while col < tw as usize {
+                    let fc = fill_tile.map_or(0, |t| t[row_base + col]);
+                    let sc = out_tile.map_or(0, |t| t[row_base + col]);
+                    if fc == 0 && sc == 0 {
+                        col += 1;
+                        continue;
+                    }
+                    let start = col;
+                    while col < tw as usize {
+                        let fc = fill_tile.map_or(0, |t| t[row_base + col]);
+                        let sc = out_tile.map_or(0, |t| t[row_base + col]);
+                        if fc == 0 && sc == 0 {
+                            break;
+                        }
+                        col += 1;
+                    }
+                    let x = tx as usize + start;
+                    let len = col - start;
+                    let range = (y * width + x) * 4..(y * width + x + len) * 4;
+                    layer.pixels.edit(range, |_, dst| {
+                        for (i, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            let fc = fill_tile.map_or(0, |t| t[row_base + start + i]);
+                            let sc = out_tile.map_or(0, |t| t[row_base + start + i]);
+                            blend_combined_fill_and_outline(
+                                px,
+                                fill_color,
+                                fc,
+                                outline_color,
+                                sc,
+                                alpha_lock,
+                            );
+                        }
+                    });
+                    dirty = union_dirty(dirty, Some((x as i32, y as i32, len as i32, 1)));
+                }
+            }
+        }
+        dirty
+    }
 }
 
 fn clip_loop_bounds<'a>(
@@ -352,46 +658,94 @@ fn blend_premul_pixel_int(dst: &mut [u8], src: [u8; 4]) {
 }
 
 #[inline(always)]
+fn effective_alpha(mask_a: u8, color_a: u8) -> u32 {
+    if color_a == 255 {
+        mask_a as u32
+    } else {
+        div255(mask_a as u32 * color_a as u32)
+    }
+}
+
+/// Extra effective alpha needed to raise an already-applied `prev` coverage to `next`
+/// without double-blending the same stroke color: `(next - prev) / (1 - prev)`.
+#[inline(always)]
+fn incremental_alpha(prev: u8, next: u8) -> u32 {
+    if next <= prev || prev == 255 {
+        return 0;
+    }
+    if prev == 0 {
+        return next as u32;
+    }
+    let num = (next as u32 - prev as u32) * 255;
+    let den = 255 - prev as u32;
+    (num + den / 2) / den
+}
+
+#[inline(always)]
+fn apply_brush_pixel_eff(
+    dst: &mut [u8],
+    color: [u8; 4],
+    eff_a: u32,
+    eraser: bool,
+    alpha_lock: bool,
+) {
+    if eff_a == 0 || (alpha_lock && eraser) {
+        return;
+    }
+    if !alpha_lock {
+        if eraser {
+            if eff_a == 255 {
+                dst[0] = 0;
+                dst[1] = 0;
+                dst[2] = 0;
+                dst[3] = 0;
+            } else {
+                let inv = 255 - eff_a;
+                dst[0] = div255(dst[0] as u32 * inv) as u8;
+                dst[1] = div255(dst[1] as u32 * inv) as u8;
+                dst[2] = div255(dst[2] as u32 * inv) as u8;
+                dst[3] = div255(dst[3] as u32 * inv) as u8;
+            }
+        } else if eff_a == 255 {
+            dst[0] = color[0];
+            dst[1] = color[1];
+            dst[2] = color[2];
+            dst[3] = 255;
+        } else {
+            let src = [
+                div255(color[0] as u32 * eff_a) as u8,
+                div255(color[1] as u32 * eff_a) as u8,
+                div255(color[2] as u32 * eff_a) as u8,
+                eff_a as u8,
+            ];
+            blend_premul_pixel_int(dst, src);
+        }
+        return;
+    }
+    if dst[3] == 0 {
+        return;
+    }
+    let da = dst[3];
+    let dr = unpremul_channel(dst[0], da) as u32;
+    let dg = unpremul_channel(dst[1], da) as u32;
+    let db = unpremul_channel(dst[2], da) as u32;
+    let inv = 255 - eff_a;
+    let r = div255(color[0] as u32 * eff_a + dr * inv) as u8;
+    let g = div255(color[1] as u32 * eff_a + dg * inv) as u8;
+    let b = div255(color[2] as u32 * eff_a + db * inv) as u8;
+    dst[0] = div255(r as u32 * da as u32) as u8;
+    dst[1] = div255(g as u32 * da as u32) as u8;
+    dst[2] = div255(b as u32 * da as u32) as u8;
+}
+
+#[cfg(test)]
+#[inline(always)]
 fn apply_brush_pixel(dst: &mut [u8], color: [u8; 4], mask_a: u8, eraser: bool) {
     if mask_a == 0 {
         return;
     }
-    let color_a = color[3] as u32;
-    let eff_a = if color_a == 255 {
-        mask_a as u32
-    } else {
-        div255(mask_a as u32 * color_a)
-    };
-    if eff_a == 0 {
-        return;
-    }
-    if eraser {
-        if eff_a == 255 {
-            dst[0] = 0;
-            dst[1] = 0;
-            dst[2] = 0;
-            dst[3] = 0;
-        } else {
-            let inv = 255 - eff_a;
-            dst[0] = div255(dst[0] as u32 * inv) as u8;
-            dst[1] = div255(dst[1] as u32 * inv) as u8;
-            dst[2] = div255(dst[2] as u32 * inv) as u8;
-            dst[3] = div255(dst[3] as u32 * inv) as u8;
-        }
-    } else if eff_a == 255 {
-        dst[0] = color[0];
-        dst[1] = color[1];
-        dst[2] = color[2];
-        dst[3] = 255;
-    } else {
-        let src = [
-            div255(color[0] as u32 * eff_a) as u8,
-            div255(color[1] as u32 * eff_a) as u8,
-            div255(color[2] as u32 * eff_a) as u8,
-            eff_a as u8,
-        ];
-        blend_premul_pixel_int(dst, src);
-    }
+    let eff_a = effective_alpha(mask_a, color[3]);
+    apply_brush_pixel_eff(dst, color, eff_a, eraser, false);
 }
 
 #[inline(always)]
@@ -413,39 +767,11 @@ pub fn apply_brush_pixel_ex(
     eraser: bool,
     alpha_lock: bool,
 ) {
-    if mask_a == 0 {
+    if mask_a == 0 || (alpha_lock && eraser) {
         return;
     }
-    if alpha_lock && eraser {
-        return;
-    }
-    if !alpha_lock {
-        apply_brush_pixel(dst, color, mask_a, eraser);
-        return;
-    }
-    if dst[3] == 0 {
-        return;
-    }
-    let color_a = color[3] as u32;
-    let eff_a = if color_a == 255 {
-        mask_a as u32
-    } else {
-        div255(mask_a as u32 * color_a)
-    };
-    if eff_a == 0 {
-        return;
-    }
-    let da = dst[3];
-    let dr = unpremul_channel(dst[0], da) as u32;
-    let dg = unpremul_channel(dst[1], da) as u32;
-    let db = unpremul_channel(dst[2], da) as u32;
-    let inv = 255 - eff_a;
-    let r = div255(color[0] as u32 * eff_a + dr * inv) as u8;
-    let g = div255(color[1] as u32 * eff_a + dg * inv) as u8;
-    let b = div255(color[2] as u32 * eff_a + db * inv) as u8;
-    dst[0] = div255(r as u32 * da as u32) as u8;
-    dst[1] = div255(g as u32 * da as u32) as u8;
-    dst[2] = div255(b as u32 * da as u32) as u8;
+    let eff_a = effective_alpha(mask_a, color[3]);
+    apply_brush_pixel_eff(dst, color, eff_a, eraser, alpha_lock);
 }
 
 /// Falloff LUT for a fixed `(radius, hardness)` where `hardness = 0.0` is softest airbrush
@@ -500,12 +826,24 @@ struct BrushStampMask {
     rel_y0: i32,
     width: i32,
     height: i32,
+    key: u64,
     /// Pure geometric mask alpha `0..=255` (independent of paint color alpha).
     alpha: Vec<u8>,
 }
 
 impl BrushStampMask {
-    fn new(radius: f64, falloff: &BrushFalloffCache, qx: usize, qy: usize) -> Self {
+    fn empty() -> Self {
+        Self {
+            rel_x0: 0,
+            rel_y0: 0,
+            width: 0,
+            height: 0,
+            key: 0,
+            alpha: Vec::new(),
+        }
+    }
+
+    fn rebuild(&mut self, radius: f64, falloff: &BrushFalloffCache, qx: usize, qy: usize, key: u64) {
         // Minimum 0.55 so a 1px brush (radius 0.5) always covers the pixel under any subpixel center.
         let r = radius.max(0.55);
         let r2 = r * r;
@@ -518,7 +856,14 @@ impl BrushStampMask {
         let y1 = (cy + r + 1.0).ceil() as i32;
         let width = (x1 - x0).max(0);
         let height = (y1 - y0).max(0);
-        let mut alpha = vec![0u8; (width * height) as usize];
+        let len = (width * height) as usize;
+        self.alpha.resize(len, 0);
+        self.alpha.fill(0);
+        self.rel_x0 = x0;
+        self.rel_y0 = y0;
+        self.width = width;
+        self.height = height;
+        self.key = key;
 
         for row in 0..height {
             let iy = y0 + row;
@@ -539,53 +884,104 @@ impl BrushStampMask {
                     continue;
                 }
                 let u = (1.0 - d2.sqrt() * inv_r).clamp(0.0, 1.0);
-                alpha[row_base + col as usize] = falloff.sample_u8(u);
+                self.alpha[row_base + col as usize] = falloff.sample_u8(u);
             }
         }
+    }
+}
 
+#[derive(Clone, Copy, PartialEq)]
+enum LastBrushCall {
+    None,
+    Stamp { x: f64, y: f64 },
+    Spaced { end_x: f64, end_y: f64 },
+}
+
+/// Per-stroke max coverage so overlapping dabs of one stroke never accumulate opacity.
+struct StrokeCoverage {
+    width: usize,
+    height: usize,
+    tiles_per_row: usize,
+    tiles: HashMap<usize, Box<[u8; SIDE * SIDE]>>,
+    last_call: LastBrushCall,
+    started_by_stamp: bool,
+}
+
+impl StrokeCoverage {
+    fn new() -> Self {
         Self {
-            rel_x0: x0,
-            rel_y0: y0,
-            width,
-            height,
-            alpha,
+            width: 0,
+            height: 0,
+            tiles_per_row: 0,
+            tiles: HashMap::new(),
+            last_call: LastBrushCall::None,
+            started_by_stamp: false,
         }
+    }
+
+    fn reset(&mut self, width: usize, height: usize) {
+        self.width = width;
+        self.height = height;
+        self.tiles_per_row = width.div_ceil(SIDE);
+        self.tiles.clear();
+    }
+
+    fn ensure_size(&mut self, width: usize, height: usize) {
+        if self.width != width || self.height != height {
+            self.reset(width, height);
+        }
+    }
+
+    fn tile_mut(&mut self, tile_idx: usize) -> &mut [u8; SIDE * SIDE] {
+        self.tiles
+            .entry(tile_idx)
+            .or_insert_with(|| Box::new([0u8; SIDE * SIDE]))
     }
 }
 
 /// Reusable brush falloff + quantized subpixel mask cache (persisted across drag events in `AppState`).
 pub struct BrushStampCache {
-    radius_bits: u64,
-    hardness_bits: u64,
+    key: u64,
     radius: f64,
     falloff: BrushFalloffCache,
     masks: [Option<BrushStampMask>; BRUSH_SUBPIXEL_MASKS],
+    stroke: StrokeCoverage,
+    #[cfg(test)]
+    mask_builds: usize,
+}
+
+fn quantize_brush_radius(radius: f64) -> f64 {
+    let step = if radius < 4.0 { 1.0 / 16.0 } else { 0.25 };
+    (radius / step).round() * step
+}
+
+fn brush_cache_key(radius: f64, hardness: f64) -> u64 {
+    let r = quantize_brush_radius(radius).to_bits();
+    let h = hardness.to_bits();
+    r.rotate_left(17) ^ h.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 impl BrushStampCache {
     pub fn new() -> Self {
         Self {
-            radius_bits: f64::NAN.to_bits(),
-            hardness_bits: f64::NAN.to_bits(),
+            key: 0,
             radius: 0.55,
             falloff: BrushFalloffCache::new(0.55, 0.85),
             masks: std::array::from_fn(|_| None),
+            stroke: StrokeCoverage::new(),
+            #[cfg(test)]
+            mask_builds: 0,
         }
     }
 
     pub fn prepare(&mut self, radius: f64, hardness: f64) {
-        let rb = radius.to_bits();
-        let hb = hardness.to_bits();
-        if self.radius_bits == rb && self.hardness_bits == hb {
+        let key = brush_cache_key(radius, hardness);
+        if self.key == key {
             return;
         }
-        self.radius_bits = rb;
-        self.hardness_bits = hb;
-        self.radius = radius;
-        self.falloff = BrushFalloffCache::new(radius, hardness);
-        for slot in &mut self.masks {
-            *slot = None;
-        }
+        self.key = key;
+        self.radius = quantize_brush_radius(radius);
+        self.falloff = BrushFalloffCache::new(self.radius, hardness);
     }
 
     #[inline(always)]
@@ -597,12 +993,39 @@ impl BrushStampCache {
         (qy * BRUSH_SUBPIXEL_STEPS + qx, qx, qy)
     }
 
+    fn ensure_mask(&mut self, idx: usize, qx: usize, qy: usize) {
+        let key = self.key;
+        let radius = self.radius;
+        let falloff = &self.falloff;
+        let slot = &mut self.masks[idx];
+        let needs_build = slot.as_ref().is_none_or(|m| m.key != key);
+        if needs_build {
+            let mask = slot.get_or_insert_with(BrushStampMask::empty);
+            mask.rebuild(radius, falloff, qx, qy, key);
+            #[cfg(test)]
+            {
+                self.mask_builds += 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn mask(&mut self, cx: f64, cy: f64) -> &BrushStampMask {
         let (idx, qx, qy) = Self::quantized_index(cx, cy);
-        if self.masks[idx].is_none() {
-            self.masks[idx] = Some(BrushStampMask::new(self.radius, &self.falloff, qx, qy));
-        }
+        self.ensure_mask(idx, qx, qy);
         self.masks[idx].as_ref().expect("brush mask inserted")
+    }
+
+    fn with_mask_and_stroke<R>(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        f: impl FnOnce(&BrushStampMask, &mut StrokeCoverage) -> R,
+    ) -> R {
+        let (idx, qx, qy) = Self::quantized_index(cx, cy);
+        self.ensure_mask(idx, qx, qy);
+        let mask = self.masks[idx].as_ref().expect("brush mask inserted");
+        f(mask, &mut self.stroke)
     }
 }
 
@@ -626,6 +1049,45 @@ fn stamp_circle_with_falloff(
     stamp_circle_with_falloff_ex(layer, cx, cy, radius, color, eraser, cache, clip, false)
 }
 
+fn stamp_circle_with_mask(
+    layer: &mut Layer,
+    cx: f64,
+    cy: f64,
+    color: [u8; 4],
+    eraser: bool,
+    alpha_lock: bool,
+    clip: Option<&Selection>,
+    mask: &BrushStampMask,
+    mut stroke: Option<&mut StrokeCoverage>,
+) -> Option<DirtyRect> {
+    let w = layer.width as i32;
+    let h = layer.height as i32;
+    let x0 = cx.floor() as i32 + mask.rel_x0;
+    let y0 = cy.floor() as i32 + mask.rel_y0;
+    let x1 = x0 + mask.width;
+    let y1 = y0 + mask.height;
+
+    let bounds = clip_loop_bounds(w, h, x0, y0, x1, y1, clip)?;
+    let mask_w = mask.width as usize;
+
+    for iy in bounds.y0..bounds.y1 {
+        let mask_row = (iy - y0) as usize * mask_w;
+        let cov = |ix: i32| mask.alpha[mask_row + (ix - x0) as usize];
+        if let Some(s) = stroke.as_deref_mut() {
+            bounds.paint_row_stroke(layer, iy, color, eraser, alpha_lock, s, cov);
+        } else {
+            bounds.paint_row_ex(layer, iy, color, eraser, alpha_lock, cov);
+        }
+    }
+    Some((
+        bounds.x0,
+        bounds.y0,
+        bounds.x1 - bounds.x0,
+        bounds.y1 - bounds.y0,
+    ))
+}
+
+#[cfg(test)]
 fn stamp_circle_with_falloff_ex(
     layer: &mut Layer,
     cx: f64,
@@ -643,29 +1105,8 @@ fn stamp_circle_with_falloff_ex(
     if alpha_lock && eraser {
         return None;
     }
-    let w = layer.width as i32;
-    let h = layer.height as i32;
     let mask = cache.mask(cx, cy);
-    let x0 = cx.floor() as i32 + mask.rel_x0;
-    let y0 = cy.floor() as i32 + mask.rel_y0;
-    let x1 = x0 + mask.width;
-    let y1 = y0 + mask.height;
-
-    let bounds = clip_loop_bounds(w, h, x0, y0, x1, y1, clip)?;
-    let mask_w = mask.width as usize;
-
-    for iy in bounds.y0..bounds.y1 {
-        let mask_row = (iy - y0) as usize * mask_w;
-        bounds.paint_row_ex(layer, iy, color, eraser, alpha_lock, |ix| {
-            mask.alpha[mask_row + (ix - x0) as usize]
-        });
-    }
-    Some((
-        bounds.x0,
-        bounds.y0,
-        bounds.x1 - bounds.x0,
-        bounds.y1 - bounds.y0,
-    ))
+    stamp_circle_with_mask(layer, cx, cy, color, eraser, alpha_lock, clip, mask, None)
 }
 
 /// `color` straight RGBA; composites with existing premultiplied canvas.
@@ -1170,34 +1611,47 @@ impl Fringe {
 }
 
 /// Queue one seed per matching run, even when that run crosses a tile boundary.
-fn enqueue_matching_runs(
-    pixels: &LayerPixels,
+fn enqueue_matching_runs_opt(
+    layer: &Layer,
+    sample: Option<&[u8]>,
+    w: usize,
     y: usize,
     cols: Range<usize>,
     stack: &mut Vec<(usize, usize)>,
     matches: impl Fn(usize, [u8; 4]) -> bool,
 ) {
     let mut in_span = false;
-    pixels.row(y, cols, false, |x, bytes| {
-        for (cx, &px) in (x..).zip(bytes.as_chunks::<4>().0) {
+    if let Some(buf) = sample {
+        let base = y * w;
+        for cx in cols {
+            let i = (base + cx) * 4;
+            let px = [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
             let ok = matches(cx, px);
             if ok && !in_span {
                 stack.push((cx, y));
             }
             in_span = ok;
         }
-    });
+    } else {
+        layer.pixels.row(y, cols, false, |x, bytes| {
+            for (cx, &px) in (x..).zip(bytes.as_chunks::<4>().0) {
+                let ok = matches(cx, px);
+                if ok && !in_span {
+                    stack.push((cx, y));
+                }
+                in_span = ok;
+            }
+        });
+    }
 }
 
-/// Connected pixels matching `layer[(x,y)]` within `tolerance` (straight RGBA).
-/// The selected scanlines double as the visited set; the layer stays immutable.
-/// When `tolerance > 0` on opaque or transparent seeds, extends a 2-ring antialiased fringe (`2`)
-/// up to the 50% coverage edge while keeping core pixels marked as `1`.
-pub fn flood_select_mask(
+fn flood_select_core(
     layer: &Layer,
     x: u32,
     y: u32,
     tolerance: u8,
+    contiguous: bool,
+    sample_source: Option<&[u8]>,
 ) -> (RegionMask, Option<DirtyRect>) {
     let w = layer.width as usize;
     let h = layer.height as usize;
@@ -1205,37 +1659,70 @@ pub fn flood_select_mask(
     if x >= layer.width || y >= layer.height {
         return (mask, None);
     }
-    let start = layer.pixel_premul(x, y);
+    let sample = match sample_source {
+        Some(buf) => {
+            if buf.len() != w * h * 4 {
+                return (mask, None);
+            }
+            Some(buf)
+        }
+        None => None,
+    };
+    let start = read_sample_pixel(layer, sample, w, x as usize, y as usize);
     let tol = tolerance as i32;
-    let pixels = &layer.pixels;
-    let matches_at = |idx| colors_match_straight(read_pixel(pixels, idx), start, tol);
+    let matches_at = |cx: usize, cy: usize| {
+        colors_match_straight(read_sample_pixel(layer, sample, w, cx, cy), start, tol)
+    };
 
-    let mut stack = vec![(x as usize, y as usize)];
-    while let Some((sx, sy)) = stack.pop() {
-        let row = sy * w;
-        if mask.get(sx, sy) != 0 {
-            continue;
-        }
-        // A previous visit would have claimed the entire matching run.
-        let mut lx = sx;
-        while lx > 0 && matches_at(row + lx - 1) {
-            lx -= 1;
-        }
-        let mut rx = sx;
-        while rx + 1 < w && matches_at(row + rx + 1) {
-            rx += 1;
-        }
-        mask.insert(sy, lx, rx + 1, 1);
-
-        for ny in [sy.checked_sub(1), (sy + 1 < h).then_some(sy + 1)]
-            .into_iter()
-            .flatten()
-        {
-            mask.gaps(ny, lx, rx + 1, false, |a, b| {
-                enqueue_matching_runs(pixels, ny, a..b, &mut stack, |_, px| {
-                    colors_match_straight(px, start, tol)
+    if contiguous {
+        let mut stack = vec![(x as usize, y as usize)];
+        while let Some((sx, sy)) = stack.pop() {
+            if mask.get(sx, sy) != 0 || !matches_at(sx, sy) {
+                continue;
+            }
+            let mut lx = sx;
+            while lx > 0 && mask.get(lx - 1, sy) == 0 && matches_at(lx - 1, sy) {
+                lx -= 1;
+            }
+            let mut rx = sx;
+            while rx + 1 < w && mask.get(rx + 1, sy) == 0 && matches_at(rx + 1, sy) {
+                rx += 1;
+            }
+            mask.insert(sy, lx, rx + 1, 1);
+            for ny in [sy.checked_sub(1), (sy + 1 < h).then_some(sy + 1)]
+                .into_iter()
+                .flatten()
+            {
+                mask.gaps(ny, lx, rx + 1, false, |a, b| {
+                    enqueue_matching_runs_opt(
+                        layer,
+                        sample,
+                        w,
+                        ny,
+                        a..b,
+                        &mut stack,
+                        |_, px| colors_match_straight(px, start, tol),
+                    );
                 });
-            });
+            }
+        }
+    } else {
+        for sy in 0..h {
+            let mut run_start = None;
+            for sx in 0..w {
+                let ok = matches_at(sx, sy);
+                match (run_start, ok) {
+                    (None, true) => run_start = Some(sx),
+                    (Some(a), false) => {
+                        mask.insert(sy, a, sx, 1);
+                        run_start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(a) = run_start {
+                mask.insert(sy, a, w, 1);
+            }
         }
     }
 
@@ -1250,12 +1737,18 @@ pub fn flood_select_mask(
                 let keep = if start[3] == 255 {
                     matches!(
                         estimate_opaque_boundary_coverage(
-                            pixels, |nx, ny| mask.get(nx, ny) == 1, w, h, fx, fy, start,
+                            &layer.pixels,
+                            |nx, ny| mask.get(nx, ny) == 1,
+                            w,
+                            h,
+                            fx,
+                            fy,
+                            start,
                         ),
                         Some((_, t)) if t < 0.50
                     )
                 } else {
-                    matches!(pixels[(fy * w + fx) * 4 + 3], 1..=127)
+                    matches!(layer.pixels[(fy * w + fx) * 4 + 3], 1..=127)
                 };
                 if keep {
                     mask.insert(fy, fx, fx + 1, 2);
@@ -1269,6 +1762,20 @@ pub fn flood_select_mask(
 
     let bbox = mask.tight_bbox();
     (mask, bbox)
+}
+
+/// Connected pixels matching `layer[(x,y)]` within `tolerance` (straight RGBA).
+/// The selected scanlines double as the visited set; the layer stays immutable.
+/// When `tolerance > 0` on opaque or transparent seeds, extends a 2-ring antialiased fringe (`2`)
+/// up to the 50% coverage edge while keeping core pixels marked as `1`.
+#[allow(dead_code)]
+pub fn flood_select_mask(
+    layer: &Layer,
+    x: u32,
+    y: u32,
+    tolerance: u8,
+) -> (RegionMask, Option<DirtyRect>) {
+    flood_select_core(layer, x, y, tolerance, true, None)
 }
 
 /// Uses `hint` when present (caller must guarantee it matches `mask`), else scans the mask.
@@ -1443,11 +1950,16 @@ pub fn clear_region_selection(
     }
 
     if start[3] == 255 {
-        // Evaluate all three rings against the original layer before changing any pixels.
+        // Evaluate the selected rings against the original layer before changing any pixels.
+        // Unmixing is limited to selected pixels (mask != 0) so Delete never alters pixels
+        // outside the selection.
         let mut fringe = Fringe::around_core(mask, (w, h), (x0, y0, x1, y1));
         let mut fringe_updates: Vec<(usize, [u8; 4])> = Vec::new();
         for expand_below in [0.75, 0.55, 0.0] {
             for (fx, fy) in std::mem::take(&mut fringe.pending) {
+                if mask.get(fx, fy) == 0 {
+                    continue;
+                }
                 let idx = fy * w + fx;
                 if let Some((best_l, t)) = estimate_opaque_boundary_coverage(
                     &layer.pixels,
@@ -1640,9 +2152,7 @@ impl FillScratch {
     fn reset(&mut self, width: usize, height: usize, bounds: (usize, usize, usize, usize)) {
         // Both fringe rings can contain visited pixels that did not need repainting.
         let (x0, y0, x1, y1) = bounds;
-        if self.visited.capacity() > 16 * 1024 * 1024 {
-            self.visited = Vec::new();
-        } else {
+        if self.visited.len() >= width * height {
             let left = x0.saturating_sub(2);
             let right = (x1 + 3).min(width);
             for y in y0.saturating_sub(2)..(y1 + 3).min(height) {
@@ -1684,12 +2194,40 @@ fn flood_fill(
 }
 
 /// Report scanline spans and antialiased fringe pixels before mutating the layer.
+#[allow(dead_code)]
 pub fn flood_fill_with_scratch(
+    layer: &mut Layer,
+    seed: (u32, u32),
+    fill_premul: [u8; 4],
+    tolerance: u8,
+    clip: Option<&Selection>,
+    scratch: &mut FillScratch,
+    capture: impl FnMut(&Layer, DirtyRect),
+) -> Option<DirtyRect> {
+    flood_fill_core(
+        layer,
+        seed,
+        fill_premul,
+        tolerance,
+        true,
+        None,
+        clip,
+        false,
+        scratch,
+        capture,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flood_fill_core(
     layer: &mut Layer,
     (x, y): (u32, u32),
     fill_premul: [u8; 4],
     tolerance: u8,
+    contiguous: bool,
+    sample_source: Option<&[u8]>,
     clip: Option<&Selection>,
+    alpha_lock: bool,
     scratch: &mut FillScratch,
     mut capture: impl FnMut(&Layer, DirtyRect),
 ) -> Option<DirtyRect> {
@@ -1698,68 +2236,131 @@ pub fn flood_fill_with_scratch(
     if x >= layer.width || y >= layer.height {
         return None;
     }
+    if fill_premul[3] == 0 {
+        return None;
+    }
+    let sample = match sample_source {
+        Some(buf) => {
+            if buf.len() != w * h * 4 {
+                return None;
+            }
+            Some(buf)
+        }
+        None => None,
+    };
+    let clip_bounds = clip_loop_bounds(w as i32, h as i32, 0, 0, w as i32, h as i32, clip)?;
     if !clip_allows_point(clip, x as i32, y as i32) {
         return None;
     }
-    let start = layer.pixel_premul(x, y);
+    let start = read_sample_pixel(layer, sample, w, x as usize, y as usize);
     let tol = tolerance as i32;
     if fill_premul[3] == 255 && start == fill_premul {
-        return None;
-    }
-    if fill_premul[3] == 0 {
         return None;
     }
     if scratch.visited.len() < w * h {
         scratch.visited = vec![0; w * h];
     }
-    let visited = &mut scratch.visited[..w * h];
-    let stack = &mut scratch.stack;
-    stack.push((x as usize, y as usize));
+    let FillScratch {
+        visited,
+        stack,
+        ring1,
+        ring2,
+        fringe_updates,
+    } = scratch;
+    let visited = &mut visited[..w * h];
+    stack.clear();
 
     let mut min_x = w as i32;
     let mut min_y = h as i32;
     let mut max_x = -1i32;
     let mut max_y = -1i32;
 
-    let eligible = |visited: &[u8], cx: usize, cy: usize| {
-        visited[cy * w + cx] == 0 && clip_allows_point(clip, cx as i32, cy as i32)
-    };
-    let can_fill = |visited: &[u8], cx: usize, cy: usize| {
-        eligible(visited, cx, cy)
-            && colors_match_straight(read_pixel(&layer.pixels, cy * w + cx), start, tol)
+    let matches_at = |cx: usize, cy: usize| {
+        colors_match_straight(read_sample_pixel(layer, sample, w, cx, cy), start, tol)
     };
 
-    while let Some((sx, sy)) = stack.pop() {
-        if !can_fill(visited, sx, sy) {
-            continue;
-        }
-        let mut lx = sx;
-        while lx > 0 && can_fill(visited, lx - 1, sy) {
-            lx -= 1;
-        }
-        let mut rx = sx;
-        while rx + 1 < w && can_fill(visited, rx + 1, sy) {
-            rx += 1;
-        }
-        let row = sy * w;
-        visited[row + lx..=row + rx].fill(1);
-        capture(layer, (lx as i32, sy as i32, (rx - lx + 1) as i32, 1));
-        min_x = min_x.min(lx as i32);
-        max_x = max_x.max(rx as i32);
-        min_y = min_y.min(sy as i32);
-        max_y = max_y.max(sy as i32);
+    if contiguous {
+        stack.push((x as usize, y as usize));
+        while let Some((sx, sy)) = stack.pop() {
+            if visited[sy * w + sx] != 0 || !matches_at(sx, sy) {
+                continue;
+            }
+            let mut span = None;
+            for s in clip_bounds.spans(sy as i32, clip_bounds.x0, clip_bounds.x1) {
+                if s.start <= sx as i32 && (sx as i32) < s.end {
+                    span = Some(s);
+                    break;
+                }
+                if s.start > sx as i32 {
+                    break;
+                }
+            }
+            let Some(span) = span else {
+                continue;
+            };
+            let span_start = span.start as usize;
+            let span_end = span.end as usize;
+            let mut lx = sx;
+            while lx > span_start && visited[sy * w + lx - 1] == 0 && matches_at(lx - 1, sy) {
+                lx -= 1;
+            }
+            let mut rx = sx;
+            while rx + 1 < span_end && visited[sy * w + rx + 1] == 0 && matches_at(rx + 1, sy) {
+                rx += 1;
+            }
+            let row = sy * w;
+            visited[row + lx..=row + rx].fill(1);
+            capture(layer, (lx as i32, sy as i32, (rx - lx + 1) as i32, 1));
+            min_x = min_x.min(lx as i32);
+            max_x = max_x.max(rx as i32);
+            min_y = min_y.min(sy as i32);
+            max_y = max_y.max(sy as i32);
 
-        for ny in [sy.checked_sub(1), (sy + 1 < h).then_some(sy + 1)]
-            .into_iter()
-            .flatten()
-        {
-            enqueue_matching_runs(&layer.pixels, ny, lx..rx + 1, stack, |cx, px| {
-                eligible(visited, cx, ny) && colors_match_straight(px, start, tol)
-            });
+            for ny in [sy.checked_sub(1), (sy + 1 < h).then_some(sy + 1)]
+                .into_iter()
+                .flatten()
+            {
+                for s in clip_bounds.spans(ny as i32, lx as i32, (rx + 1) as i32) {
+                    let a = s.start as usize;
+                    let b = s.end as usize;
+                    enqueue_matching_runs_opt(layer, sample, w, ny, a..b, stack, |cx, px| {
+                        visited[ny * w + cx] == 0 && colors_match_straight(px, start, tol)
+                    });
+                }
+            }
+        }
+    } else {
+        for sy in clip_bounds.y0..clip_bounds.y1 {
+            for s in clip_bounds.spans(sy, clip_bounds.x0, clip_bounds.x1) {
+                let a = s.start as usize;
+                let b = s.end as usize;
+                let mut cx = a;
+                while cx < b {
+                    if !matches_at(cx, sy as usize) {
+                        cx += 1;
+                        continue;
+                    }
+                    let run_start = cx;
+                    while cx < b && matches_at(cx, sy as usize) {
+                        cx += 1;
+                    }
+                    let row = sy as usize * w;
+                    visited[row + run_start..row + cx].fill(1);
+                    capture(
+                        layer,
+                        (run_start as i32, sy, (cx - run_start) as i32, 1),
+                    );
+                    min_x = min_x.min(run_start as i32);
+                    max_x = max_x.max((cx - 1) as i32);
+                    min_y = min_y.min(sy);
+                    max_y = max_y.max(sy);
+                }
+            }
         }
     }
 
     if max_x < min_x {
+        scratch.reset(w, h, (0, 0, 0, 0));
         return None;
     }
 
@@ -1768,7 +2369,6 @@ pub fn flood_fill_with_scratch(
     let scan_x1 = max_x as usize;
     let scan_y1 = max_y as usize;
 
-    let fringe_updates = &mut scratch.fringe_updates;
     let fill_bg_rgb = if fill_premul[3] == 255 {
         [fill_premul[0], fill_premul[1], fill_premul[2]]
     } else {
@@ -1778,7 +2378,6 @@ pub fn flood_fill_with_scratch(
     };
 
     if tolerance > 0 && (start[3] == 255 || start[3] == 0) {
-        let ring1 = &mut scratch.ring1;
         for sy in scan_y0..=scan_y1 {
             let row = sy * w;
             for sx in scan_x0..=scan_x1 {
@@ -1801,13 +2400,18 @@ pub fn flood_fill_with_scratch(
             }
         }
 
-        let ring2 = &mut scratch.ring2;
         if start[3] == 0 {
             for &(fx, fy) in ring1.iter() {
                 let idx = fy * w + fx;
                 let orig = read_pixel(&layer.pixels, idx);
                 if orig[3] > 0 && orig[3] < 255 {
-                    let new_px = blend_dst_over_premul(orig, fill_premul);
+                    let new_px = if alpha_lock {
+                        let mut px = orig;
+                        blend_premul_alpha_lock(&mut px, fill_premul);
+                        px
+                    } else {
+                        blend_dst_over_premul(orig, fill_premul)
+                    };
                     fringe_updates.push((idx, new_px));
                     min_x = min_x.min(fx as i32);
                     max_x = max_x.max(fx as i32);
@@ -1834,7 +2438,13 @@ pub fn flood_fill_with_scratch(
                 let idx = fy * w + fx;
                 let orig = read_pixel(&layer.pixels, idx);
                 if orig[3] > 0 && orig[3] < 255 {
-                    let new_px = blend_dst_over_premul(orig, fill_premul);
+                    let new_px = if alpha_lock {
+                        let mut px = orig;
+                        blend_premul_alpha_lock(&mut px, fill_premul);
+                        px
+                    } else {
+                        blend_dst_over_premul(orig, fill_premul)
+                    };
                     fringe_updates.push((idx, new_px));
                     min_x = min_x.min(fx as i32);
                     max_x = max_x.max(fx as i32);
@@ -1945,15 +2555,33 @@ pub fn flood_fill_with_scratch(
             while idx < end && visited[idx] == 1 {
                 idx += 1;
             }
-            layer.pixels.edit(first * 4..idx * 4, |_, dst| {
-                for px in dst.as_chunks_mut::<4>().0 {
-                    if start[3] == 0 && tolerance > 0 && matches!(px[3], 1..=254) {
-                        *px = blend_dst_over_premul(*px, fill_premul);
-                    } else {
-                        blend_premul_pixel_int(px, fill_premul);
+            if alpha_lock {
+                let x_start = first % w;
+                let x_end = (idx - 1) % w + 1;
+                for cols in tile_spans(x_start..x_end) {
+                    if tile_is_clear(layer, cols.start, sy) {
+                        continue;
                     }
+                    let range = (sy * w + cols.start) * 4..(sy * w + cols.end) * 4;
+                    layer.pixels.edit(range, |_, dst| {
+                        for px in dst.as_chunks_mut::<4>().0 {
+                            if px[3] != 0 {
+                                blend_premul_alpha_lock(px, fill_premul);
+                            }
+                        }
+                    });
                 }
-            });
+            } else {
+                layer.pixels.edit(first * 4..idx * 4, |_, dst| {
+                    for px in dst.as_chunks_mut::<4>().0 {
+                        if start[3] == 0 && tolerance > 0 && matches!(px[3], 1..=254) {
+                            *px = blend_dst_over_premul(*px, fill_premul);
+                        } else {
+                            blend_premul_pixel_int(px, fill_premul);
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -2148,43 +2776,75 @@ pub fn ellipse_outline_segment_count(rx: f64, ry: f64, brush_radius: f64, hardne
 }
 
 /// Closest-point signed distance to an axis-aligned ellipse centered at the origin.
-/// Negative values are inside the ellipse. Uses Newton iteration so high-eccentricity
-/// ellipses keep a uniform outline instead of pinching at the tips.
+/// Negative values are inside the ellipse. Solves the Lagrange-multiplier equation
+/// `u²rx²/(s+D)² + v²ry²/s² = 1` with a safeguarded Newton iteration, which stays
+/// accurate for interior points near the major axis where angular Newton stalls.
 fn ellipse_signed_distance(px: f64, py: f64, rx: f64, ry: f64) -> f64 {
     let rx = rx.abs().max(1e-12);
     let ry = ry.abs().max(1e-12);
     if (rx - ry).abs() <= 1e-12 {
         return (px * px + py * py).sqrt() - rx;
     }
-
+    let (rx, ry, px, py) = if rx >= ry {
+        (rx, ry, px, py)
+    } else {
+        (ry, rx, py, px)
+    };
     let u = px.abs();
     let v = py.abs();
     if u < 1e-12 && v < 1e-12 {
-        return -rx.min(ry);
+        return -ry;
     }
-
-    // Initial angle from the scaled circle mapping.
-    let mut t = (rx * v)
-        .atan2(ry * u)
-        .clamp(0.0, std::f64::consts::FRAC_PI_2);
-    for _ in 0..8 {
-        let ct = t.cos();
-        let st = t.sin();
-        let ex = rx * ct;
-        let ey = ry * st;
-        let dx = ex - u;
-        let dy = ey - v;
-        let fp = -dx * rx * st + dy * ry * ct;
-        let fpp = (rx * st) * (rx * st) - dx * rx * ct + (ry * ct) * (ry * ct) - dy * ry * st;
-        if fpp.abs() < 1e-18 {
-            break;
+    let inside = (u / rx) * (u / rx) + (v / ry) * (v / ry) < 1.0;
+    let dist = if v < 1e-12 {
+        let d = rx * rx - ry * ry;
+        if u * rx >= d {
+            (u - rx).abs()
+        } else {
+            let x = u * rx * rx / d;
+            let y = ry * (1.0 - (x / rx) * (x / rx)).max(0.0).sqrt();
+            ((x - u) * (x - u) + y * y).sqrt()
         }
-        t = (t - fp / fpp).clamp(0.0, std::f64::consts::FRAC_PI_2);
-    }
-    let ex = rx * t.cos();
-    let ey = ry * t.sin();
-    let dist = ((u - ex).powi(2) + (v - ey).powi(2)).sqrt();
-    let inside = (px / rx).powi(2) + (py / ry).powi(2) < 1.0;
+    } else if u < 1e-12 {
+        (v - ry).abs()
+    } else {
+        let d = rx * rx - ry * ry;
+        let a = u * u * rx * rx;
+        let b = v * v * ry * ry;
+        let s0 = (a.sqrt() - d).max(0.0);
+        let mut lo = s0.max(b.sqrt());
+        let mut hi = if a < d * d {
+            (b / (1.0 - a / (d * d))).sqrt()
+        } else {
+            (a + b).sqrt()
+        };
+        if hi <= lo {
+            hi = lo * 1.000001 + 1e-12;
+        }
+        let mut s = lo;
+        for _ in 0..16 {
+            let sp = s + d;
+            let h = a / (sp * sp) + b / (s * s) - 1.0;
+            if h > 0.0 {
+                lo = s;
+            } else {
+                hi = s;
+            }
+            if hi - lo <= 1e-7 * s.max(1e-12) {
+                break;
+            }
+            let hp = -2.0 * a / (sp * sp * sp) - 2.0 * b / (s * s * s);
+            let nxt = if hp != 0.0 { s - h / hp } else { 0.5 * (lo + hi) };
+            s = if nxt > lo && nxt < hi {
+                nxt
+            } else {
+                0.5 * (lo + hi)
+            };
+        }
+        let x = u * rx * rx / (s + d);
+        let y = v * ry * ry / s;
+        ((x - u) * (x - u) + (y - v) * (y - v)).sqrt()
+    };
     if inside {
         -dist
     } else {
@@ -2201,6 +2861,69 @@ fn ellipse_fill_coverage(signed_d: f64) -> u8 {
     } else {
         ((0.5 - signed_d) * 255.0).round().clamp(0.0, 255.0) as u8
     }
+}
+
+/// Fast ellipse coverage: uses the implicit equation to skip deep interior/exterior pixels
+/// and only runs the closest-point solver inside the 1px fill rim or brush-radius outline band.
+#[allow(clippy::too_many_arguments)]
+fn ellipse_pixel_coverage(
+    px: f64,
+    py: f64,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    rmin: f64,
+    r: f64,
+    inv_r: f64,
+    falloff: &BrushFalloffCache,
+    aa: bool,
+    wants_fill: bool,
+    wants_outline: bool,
+) -> (u8, u8) {
+    let u = (px - cx).abs();
+    let v = (py - cy).abs();
+    let q = (u / rx) * (u / rx) + (v / ry) * (v / ry);
+    let f = q - 1.0;
+    let sqrt_q = q.sqrt();
+    let fill_band = if aa { 1.0 / rmin } else { 0.0 };
+    let outline_band = if wants_outline { 2.0 * r / rmin } else { 0.0 };
+    let need_fill_sdf = wants_fill && aa && f >= -fill_band && f <= sqrt_q / rmin;
+    let need_outline_sdf = wants_outline && f >= -outline_band && f <= 2.0 * r * sqrt_q / rmin;
+    let mut fc = 0u8;
+    let mut sc = 0u8;
+    if wants_fill && !need_fill_sdf {
+        if aa {
+            if f < -fill_band {
+                fc = 255;
+            }
+        } else if f <= 0.0 {
+            fc = 255;
+        }
+    }
+    if need_fill_sdf || need_outline_sdf {
+        let signed_d = ellipse_signed_distance(px - cx, py - cy, rx, ry);
+        if wants_fill && need_fill_sdf {
+            fc = if aa {
+                ellipse_fill_coverage(signed_d)
+            } else if signed_d <= 0.0 {
+                255
+            } else {
+                0
+            };
+        }
+        if wants_outline && need_outline_sdf {
+            let d = signed_d.abs();
+            sc = if d >= r {
+                0
+            } else if aa {
+                falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
+            } else {
+                255
+            };
+        }
+    }
+    (fc, sc)
 }
 
 /// Single-pass SDF ellipse (filled or outlined) — fast, uniform stroke width, and uniform alpha.
@@ -2250,20 +2973,30 @@ pub fn draw_ellipse(
     )?;
 
     let falloff = &cache.falloff;
+    let rmin = rx.min(ry);
 
     for iy in bounds.y0..bounds.y1 {
-        let ey = iy as f64 + 0.5 - cy;
+        let py = iy as f64 + 0.5;
         bounds.paint_row(layer, iy, color, eraser, |ix| {
-            let ex = ix as f64 + 0.5 - cx;
-            let signed_d = ellipse_signed_distance(ex, ey, rx, ry);
+            let (fc, sc) = ellipse_pixel_coverage(
+                ix as f64 + 0.5,
+                py,
+                cx,
+                cy,
+                rx,
+                ry,
+                rmin,
+                r,
+                inv_r,
+                falloff,
+                true,
+                filled,
+                !filled,
+            );
             if filled {
-                ellipse_fill_coverage(signed_d)
+                fc
             } else {
-                let d = signed_d.abs();
-                if d >= r {
-                    return 0;
-                }
-                falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
+                sc
             }
         });
     }
@@ -2368,7 +3101,35 @@ pub fn stamp_circle_ex(
         return None;
     }
     cache.prepare(radius, hardness);
-    stamp_circle_with_falloff_ex(layer, cx, cy, radius, color, eraser, cache, clip, alpha_lock)
+    let lw = layer.width as usize;
+    let lh = layer.height as usize;
+    let continuation = matches!(
+        cache.stroke.last_call,
+        LastBrushCall::Spaced { end_x, end_y }
+            if (end_x - cx).abs() <= 1e-6 && (end_y - cy).abs() <= 1e-6
+    ) && cache.stroke.width == lw
+        && cache.stroke.height == lh;
+    if continuation {
+        cache.stroke.started_by_stamp = false;
+    } else {
+        cache.stroke.reset(lw, lh);
+        cache.stroke.started_by_stamp = true;
+    }
+    let dirty = cache.with_mask_and_stroke(cx, cy, |mask, stroke| {
+        stamp_circle_with_mask(
+            layer,
+            cx,
+            cy,
+            color,
+            eraser,
+            alpha_lock,
+            clip,
+            mask,
+            Some(stroke),
+        )
+    });
+    cache.stroke.last_call = LastBrushCall::Stamp { x: cx, y: cy };
+    dirty
 }
 
 pub fn stroke_line_spaced_ex(
@@ -2397,8 +3158,18 @@ pub fn stroke_line_spaced_ex(
     }
     let r1 = radius_end.unwrap_or(radius);
     let spacing = brush_spacing(radius.max(r1), hardness);
+    let lw = layer.width as usize;
+    let lh = layer.height as usize;
     if !next_dab_distance.is_finite() || *next_dab_distance <= 0.0 {
+        if cache.stroke.started_by_stamp && cache.stroke.width == lw && cache.stroke.height == lh {
+            cache.stroke.started_by_stamp = false;
+        } else {
+            cache.stroke.reset(lw, lh);
+            cache.stroke.started_by_stamp = false;
+        }
         *next_dab_distance = spacing;
+    } else {
+        cache.stroke.ensure_size(lw, lh);
     }
     let mut dirty = None;
     let mut d = *next_dab_distance;
@@ -2409,24 +3180,29 @@ pub fn stroke_line_spaced_ex(
         let dab = scale_straight_opacity(color, opacity);
         if r > 0.0 && dab[3] > 0 {
             cache.prepare(r, hardness);
+            let x = x0 + dx * t;
+            let y = y0 + dy * t;
             dirty = union_dirty(
                 dirty,
-                stamp_circle_with_falloff_ex(
-                    layer,
-                    x0 + dx * t,
-                    y0 + dy * t,
-                    r,
-                    dab,
-                    eraser,
-                    cache,
-                    clip,
-                    alpha_lock,
-                ),
+                cache.with_mask_and_stroke(x, y, |mask, stroke| {
+                    stamp_circle_with_mask(
+                        layer,
+                        x,
+                        y,
+                        dab,
+                        eraser,
+                        alpha_lock,
+                        clip,
+                        mask,
+                        Some(stroke),
+                    )
+                }),
             );
         }
         d += brush_spacing(r.max(0.55), hardness);
     }
     *next_dab_distance = d - len;
+    cache.stroke.last_call = LastBrushCall::Spaced { end_x: x1, end_y: y1 };
     dirty
 }
 
@@ -2459,8 +3235,18 @@ pub fn stroke_quadratic_spaced_ex(
     }
     let r1 = radius_end.unwrap_or(radius);
     let spacing = brush_spacing(radius.max(r1), hardness);
+    let lw = layer.width as usize;
+    let lh = layer.height as usize;
     if !next_dab_distance.is_finite() || *next_dab_distance <= 0.0 {
+        if cache.stroke.started_by_stamp && cache.stroke.width == lw && cache.stroke.height == lh {
+            cache.stroke.started_by_stamp = false;
+        } else {
+            cache.stroke.reset(lw, lh);
+            cache.stroke.started_by_stamp = false;
+        }
         *next_dab_distance = spacing;
+    } else {
+        cache.stroke.ensure_size(lw, lh);
     }
     let subdivisions = (approx_len / (spacing * 0.5)).ceil().clamp(4.0, 4096.0) as usize;
     let mut dirty = None;
@@ -2486,19 +3272,23 @@ pub fn stroke_quadratic_spaced_ex(
                 let dab = scale_straight_opacity(color, opacity);
                 if r > 0.0 && dab[3] > 0 {
                     cache.prepare(r, hardness);
+                    let x = px + sx * u;
+                    let y = py + sy * u;
                     dirty = union_dirty(
                         dirty,
-                        stamp_circle_with_falloff_ex(
-                            layer,
-                            px + sx * u,
-                            py + sy * u,
-                            r,
-                            dab,
-                            eraser,
-                            cache,
-                            clip,
-                            alpha_lock,
-                        ),
+                        cache.with_mask_and_stroke(x, y, |mask, stroke| {
+                            stamp_circle_with_mask(
+                                layer,
+                                x,
+                                y,
+                                dab,
+                                eraser,
+                                alpha_lock,
+                                clip,
+                                mask,
+                                Some(stroke),
+                            )
+                        }),
                     );
                 }
                 d += brush_spacing(r.max(0.55), hardness);
@@ -2510,6 +3300,7 @@ pub fn stroke_quadratic_spaced_ex(
         py = qy;
     }
     *next_dab_distance = remaining;
+    cache.stroke.last_call = LastBrushCall::Spaced { end_x: x1, end_y: y1 };
     dirty
 }
 
@@ -2711,47 +3502,6 @@ pub fn paste_rect_ex(layer: &mut Layer, x: i32, y: i32, rw: i32, rh: i32, data: 
     }
 }
 
-fn stamp_disk_binary(
-    layer: &mut Layer,
-    cx: i32,
-    cy: i32,
-    radius: f64,
-    color: [u8; 4],
-    eraser: bool,
-    alpha_lock: bool,
-    clip: Option<&Selection>,
-) -> Option<DirtyRect> {
-    let r = radius.max(0.5);
-    let ri = r.ceil() as i32;
-    let bounds = clip_loop_bounds(
-        layer.width as i32,
-        layer.height as i32,
-        cx - ri,
-        cy - ri,
-        cx + ri + 1,
-        cy + ri + 1,
-        clip,
-    )?;
-    let r2 = r * r;
-    for iy in bounds.y0..bounds.y1 {
-        let dy = iy as f64 + 0.5 - (cy as f64 + 0.5);
-        bounds.paint_row_ex(layer, iy, color, eraser, alpha_lock, |ix| {
-            let dx = ix as f64 + 0.5 - (cx as f64 + 0.5);
-            if dx * dx + dy * dy <= r2 {
-                255
-            } else {
-                0
-            }
-        });
-    }
-    Some((
-        bounds.x0,
-        bounds.y0,
-        bounds.x1 - bounds.x0,
-        bounds.y1 - bounds.y0,
-    ))
-}
-
 fn draw_line_capsule_ex(
     layer: &mut Layer,
     x0: f64,
@@ -2761,6 +3511,7 @@ fn draw_line_capsule_ex(
     radius: f64,
     hardness: f64,
     color: [u8; 4],
+    aa: bool,
     clip: Option<&Selection>,
     alpha_lock: bool,
     cache: &mut BrushStampCache,
@@ -2768,8 +3519,10 @@ fn draw_line_capsule_ex(
     if radius <= 0.0 || color[3] == 0 {
         return None;
     }
-    cache.prepare(radius, hardness);
-    let r = radius.max(0.55);
+    if aa {
+        cache.prepare(radius, hardness);
+    }
+    let r = if aa { radius.max(0.55) } else { radius.max(0.5) };
     let r2 = r * r;
     let inv_r = 1.0 / r;
     let min_x = (x0.min(x1) - r - 1.0).floor() as i32;
@@ -2807,8 +3560,12 @@ fn draw_line_capsule_ex(
             if d2 > r2 {
                 return 0;
             }
-            let u = (1.0 - d2.sqrt() * inv_r).clamp(0.0, 1.0);
-            falloff.sample_u8(u)
+            if aa {
+                let u = (1.0 - d2.sqrt() * inv_r).clamp(0.0, 1.0);
+                falloff.sample_u8(u)
+            } else {
+                255
+            }
         });
     }
     Some((
@@ -2836,36 +3593,19 @@ pub fn draw_line_styled(
     if radius <= 0.0 || color[3] == 0 {
         return None;
     }
-    if aa {
-        return draw_line_capsule_ex(
-            layer, x0, y0, x1, y1, radius, hardness, color, clip, alpha_lock, cache,
-        );
-    }
-    let mut dirty = None;
-    bresenham_visit(
-        x0.floor() as i32,
-        y0.floor() as i32,
-        x1.floor() as i32,
-        y1.floor() as i32,
-        |cx, cy| {
-            dirty = union_dirty(
-                dirty,
-                stamp_disk_binary(layer, cx, cy, radius, color, false, alpha_lock, clip),
-            );
-        },
-    );
-    dirty
+    draw_line_capsule_ex(
+        layer, x0, y0, x1, y1, radius, hardness, color, aa, clip, alpha_lock, cache,
+    )
 }
 
 fn rect_fill_coverage(px: f64, py: f64, min_x: f64, min_y: f64, max_x: f64, max_y: f64, aa: bool) -> u8 {
+    let max_x = if max_x <= min_x { min_x + 1.0 } else { max_x };
+    let max_y = if max_y <= min_y { min_y + 1.0 } else { max_y };
     if aa {
-        if px >= min_x && px <= max_x && py >= min_y && py <= max_y {
-            255
-        } else {
-            0
-        }
-    } else if px >= min_x && px < max_x.max(min_x + 1.0) && py >= min_y && py < max_y.max(min_y + 1.0)
-    {
+        let cov_x = ((px + 0.5).min(max_x) - (px - 0.5).max(min_x)).clamp(0.0, 1.0);
+        let cov_y = ((py + 0.5).min(max_y) - (py - 0.5).max(min_y)).clamp(0.0, 1.0);
+        (cov_x * cov_y * 255.0).round() as u8
+    } else if px >= min_x && px < max_x && py >= min_y && py < max_y {
         255
     } else {
         0
@@ -3072,29 +3812,83 @@ pub fn draw_rect_styled(
         }
         let r = if aa { radius.max(0.55) } else { radius.max(0.5) };
         let inv_r = 1.0 / r;
+        let left_x0 = (min_x - r - 1.0).floor() as i32;
+        let left_x1 = (min_x + r + 1.0).ceil() as i32;
+        let right_x0 = (max_x - r - 1.0).floor() as i32;
+        let right_x1 = (max_x + r + 1.0).ceil() as i32;
+        let top_y0 = (min_y - r - 1.0).floor() as i32;
+        let top_y1 = (min_y + r + 1.0).ceil() as i32;
+        let bottom_y0 = (max_y - r - 1.0).floor() as i32;
+        let bottom_y1 = (max_y + r + 1.0).ceil() as i32;
         let bounds = clip_loop_bounds(
             layer.width as i32,
             layer.height as i32,
-            (min_x - r - 1.0).floor() as i32,
-            (min_y - r - 1.0).floor() as i32,
-            (max_x + r + 1.0).ceil() as i32,
-            (max_y + r + 1.0).ceil() as i32,
+            left_x0,
+            top_y0,
+            right_x1,
+            bottom_y1,
             clip,
         );
         if let Some(bounds) = bounds {
             let falloff = &cache.falloff;
+            let cov = |ix: i32, py: f64| -> u8 {
+                let d = rect_outline_distance(ix as f64 + 0.5, py, min_x, min_y, max_x, max_y);
+                if d >= r {
+                    0
+                } else if aa {
+                    falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
+                } else {
+                    255
+                }
+            };
             for iy in bounds.y0..bounds.y1 {
                 let py = iy as f64 + 0.5;
-                bounds.paint_row_ex(layer, iy, outline_color, false, alpha_lock, |ix| {
-                    let d = rect_outline_distance(ix as f64 + 0.5, py, min_x, min_y, max_x, max_y);
-                    if d >= r {
-                        0
-                    } else if aa {
-                        falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
-                    } else {
-                        255
-                    }
-                });
+                let in_top_bottom =
+                    (iy >= top_y0 && iy < top_y1) || (iy >= bottom_y0 && iy < bottom_y1);
+                if in_top_bottom {
+                    bounds.paint_row_range_ex(
+                        layer,
+                        iy,
+                        left_x0,
+                        right_x1,
+                        outline_color,
+                        false,
+                        alpha_lock,
+                        |ix| cov(ix, py),
+                    );
+                } else if right_x0 <= left_x1 {
+                    bounds.paint_row_range_ex(
+                        layer,
+                        iy,
+                        left_x0,
+                        right_x1,
+                        outline_color,
+                        false,
+                        alpha_lock,
+                        |ix| cov(ix, py),
+                    );
+                } else {
+                    bounds.paint_row_range_ex(
+                        layer,
+                        iy,
+                        left_x0,
+                        left_x1,
+                        outline_color,
+                        false,
+                        alpha_lock,
+                        |ix| cov(ix, py),
+                    );
+                    bounds.paint_row_range_ex(
+                        layer,
+                        iy,
+                        right_x0,
+                        right_x1,
+                        outline_color,
+                        false,
+                        alpha_lock,
+                        |ix| cov(ix, py),
+                    );
+                }
             }
             dirty = union_dirty(
                 dirty,
@@ -3140,6 +3934,9 @@ pub fn draw_ellipse_styled(
         ShapeFillMode::Outline | ShapeFillMode::FillAndOutline
     ) && outline_color[3] > 0
         && radius > 0.0;
+    if !wants_fill && !wants_outline {
+        return None;
+    }
     let r = radius.max(0.55);
     let pad = if !wants_outline { 1.0 } else { r + 1.0 };
     let bounds = clip_loop_bounds(
@@ -3156,10 +3953,11 @@ pub fn draw_ellipse_styled(
     }
     let inv_r = 1.0 / r;
     let falloff = &cache.falloff;
+    let rmin = rx.min(ry);
     if wants_fill && wants_outline {
         let w = layer.width as usize;
         for iy in bounds.y0..bounds.y1 {
-            let ey = iy as f64 + 0.5 - cy;
+            let py = iy as f64 + 0.5;
             let row = iy as usize * w;
             for span in bounds.spans(iy, bounds.x0, bounds.x1) {
                 for cols in tile_spans(span.start as usize..span.end as usize) {
@@ -3170,22 +3968,21 @@ pub fn draw_ellipse_styled(
                     let mut touched = false;
                     let mut cov_pairs = [(0u8, 0u8); SIDE];
                     for (slot, x) in cov_pairs[..cols.len()].iter_mut().zip(cols.clone()) {
-                        let signed_d = ellipse_signed_distance(x as f64 + 0.5 - cx, ey, rx, ry);
-                        let fc = if aa {
-                            ellipse_fill_coverage(signed_d)
-                        } else if signed_d <= 0.0 {
-                            255
-                        } else {
-                            0
-                        };
-                        let ad = signed_d.abs();
-                        let sc = if ad >= r {
-                            0
-                        } else if aa {
-                            falloff.sample_u8((1.0 - ad * inv_r).clamp(0.0, 1.0))
-                        } else {
-                            255
-                        };
+                        let (fc, sc) = ellipse_pixel_coverage(
+                            x as f64 + 0.5,
+                            py,
+                            cx,
+                            cy,
+                            rx,
+                            ry,
+                            rmin,
+                            r,
+                            inv_r,
+                            falloff,
+                            aa,
+                            true,
+                            true,
+                        );
                         if fc != 0 || sc != 0 {
                             touched = true;
                         }
@@ -3213,33 +4010,45 @@ pub fn draw_ellipse_styled(
         }
     } else {
         for iy in bounds.y0..bounds.y1 {
-            let ey = iy as f64 + 0.5 - cy;
+            let py = iy as f64 + 0.5;
             if wants_fill {
                 bounds.paint_row_ex(layer, iy, fill_color, false, alpha_lock, |ix| {
-                    let signed_d = ellipse_signed_distance(ix as f64 + 0.5 - cx, ey, rx, ry);
-                    if aa {
-                        ellipse_fill_coverage(signed_d)
-                    } else if signed_d <= 0.0 {
-                        255
-                    } else {
-                        0
-                    }
+                    ellipse_pixel_coverage(
+                        ix as f64 + 0.5,
+                        py,
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        rmin,
+                        r,
+                        inv_r,
+                        falloff,
+                        aa,
+                        true,
+                        false,
+                    )
+                    .0
                 });
             }
             if wants_outline {
                 bounds.paint_row_ex(layer, iy, outline_color, false, alpha_lock, |ix| {
-                    let d = ellipse_signed_distance(ix as f64 + 0.5 - cx, ey, rx, ry).abs();
-                    if aa {
-                        if d >= r {
-                            0
-                        } else {
-                            falloff.sample_u8((1.0 - d * inv_r).clamp(0.0, 1.0))
-                        }
-                    } else if d < r {
-                        255
-                    } else {
-                        0
-                    }
+                    ellipse_pixel_coverage(
+                        ix as f64 + 0.5,
+                        py,
+                        cx,
+                        cy,
+                        rx,
+                        ry,
+                        rmin,
+                        r,
+                        inv_r,
+                        falloff,
+                        aa,
+                        false,
+                        true,
+                    )
+                    .1
                 });
             }
         }
@@ -3288,25 +4097,36 @@ pub fn draw_quadratic_curve(
             layer, x0, y0, x1, y1, radius, hardness, color, aa, clip, alpha_lock, cache,
         );
     }
-    let steps = (approx_len / 0.75).ceil().clamp(4.0, 4096.0) as usize;
-    let mut dirty = None;
+    let r = if aa { radius.max(0.55) } else { radius.max(0.5) };
+    if aa {
+        cache.prepare(radius, hardness);
+    }
+    let falloff = if aa { Some(&cache.falloff) } else { None };
+    let bounds = clip_loop_bounds(
+        layer.width as i32,
+        layer.height as i32,
+        (x0.min(cx).min(x1) - r - 1.0).floor() as i32,
+        (y0.min(cy).min(y1) - r - 1.0).floor() as i32,
+        (x0.max(cx).max(x1) + r + 1.0).ceil() as i32,
+        (y0.max(cy).max(y1) + r + 1.0).ceil() as i32,
+        clip,
+    )?;
+    let mut buffer = CoverageBuffer::new(layer.width as usize, layer.height as usize);
+    let chord_len = (r * 0.125).max(0.75);
+    let steps = (approx_len / chord_len).ceil().clamp(4.0, 4096.0) as usize;
     let mut px = x0;
     let mut py = y0;
     for i in 1..=steps {
         let t = i as f64 / steps as f64;
         let (qx, qy) = quadratic_point(x0, y0, cx, cy, x1, y1, t);
-        dirty = union_dirty(
-            dirty,
-            draw_line_styled(
-                layer, px, py, qx, qy, radius, hardness, color, aa, clip, alpha_lock, cache,
-            ),
-        );
+        bounds.rasterize_capsule_into(&mut buffer, px, py, qx, qy, r, falloff);
         px = qx;
         py = qy;
     }
-    dirty
+    buffer.composite(layer, color, false, alpha_lock)
 }
 
+#[cfg(test)]
 fn point_in_polygon(points: &[(f64, f64)], px: f64, py: f64) -> bool {
     let mut inside = false;
     let n = points.len();
@@ -3325,20 +4145,135 @@ fn point_in_polygon(points: &[(f64, f64)], px: f64, py: f64) -> bool {
     inside
 }
 
-fn polygon_fill_coverage(points: &[(f64, f64)], px: f64, py: f64, aa: bool) -> u8 {
-    if !aa {
-        return if point_in_polygon(points, px, py) { 255 } else { 0 };
+/// Scanline polygon fill with analytic horizontal coverage and 8 vertical sub-scanlines.
+fn rasterize_polygon_fill(
+    buffer: &mut CoverageBuffer,
+    points: &[(f64, f64)],
+    bounds: &ClipLoopBounds,
+    aa: bool,
+) {
+    let n = points.len();
+    if n < 3 {
+        return;
     }
-    let mut hits = 0u8;
-    for (ox, oy) in [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] {
-        if point_in_polygon(points, px + ox, py + oy) {
-            hits += 1;
+    let edges: Vec<(f64, f64, f64, f64)> = (0..n)
+        .map(|i| {
+            let (x0, y0) = points[i];
+            let (x1, y1) = points[(i + 1) % n];
+            (x0, y0, x1, y1)
+        })
+        .collect();
+    let subsamples = if aa { 8 } else { 1 };
+    let max_w = (bounds.x1 - bounds.x0).max(0) as usize;
+    let mut row_cov: Vec<u16> = vec![0; max_w];
+    let mut diff: Vec<i32> = vec![0; max_w + 1];
+    let mut row_u8: Vec<u8> = vec![0; max_w];
+    let mut crossings: Vec<f64> = Vec::with_capacity(n);
+    for iy in bounds.y0..bounds.y1 {
+        let y_top = iy as f64;
+        let y_bot = (iy + 1) as f64;
+        let mut row_x0 = f64::INFINITY;
+        let mut row_x1 = f64::NEG_INFINITY;
+        for &(x0, y0, x1, y1) in &edges {
+            let ymin = y0.min(y1);
+            let ymax = y0.max(y1);
+            if ymax < y_top || ymin > y_bot {
+                continue;
+            }
+            for y in [y_top, y_bot] {
+                if (y0 > y) != (y1 > y) {
+                    let x = x0 + (y - y0) * (x1 - x0) / (y1 - y0);
+                    row_x0 = row_x0.min(x);
+                    row_x1 = row_x1.max(x);
+                }
+            }
+            if y0 >= y_top && y0 <= y_bot {
+                row_x0 = row_x0.min(x0);
+                row_x1 = row_x1.max(x0);
+            }
+            if y1 >= y_top && y1 <= y_bot {
+                row_x0 = row_x0.min(x1);
+                row_x1 = row_x1.max(x1);
+            }
         }
-    }
-    match hits {
-        0 => 0,
-        4 => 255,
-        n => (n as u16 * 255 / 4) as u8,
+        if row_x0 > row_x1 {
+            continue;
+        }
+        let rx0 = (row_x0.floor() as i32).max(bounds.x0);
+        let rx1 = (row_x1.ceil() as i32).min(bounds.x1);
+        if rx1 <= rx0 {
+            continue;
+        }
+        let rw = (rx1 - rx0) as usize;
+        row_cov[..rw].fill(0);
+        diff[..rw + 1].fill(0);
+        for s in 0..subsamples {
+            let y = if aa {
+                iy as f64 + (s as f64 + 0.5) / subsamples as f64
+            } else {
+                iy as f64 + 0.5
+            };
+            crossings.clear();
+            for &(x0, y0, x1, y1) in &edges {
+                if (y0 > y) != (y1 > y) {
+                    let x = x0 + (y - y0) * (x1 - x0) / (y1 - y0);
+                    crossings.push(x);
+                }
+            }
+            crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut k = 0;
+            while k + 1 < crossings.len() {
+                let xa = crossings[k];
+                let xb = crossings[k + 1];
+                k += 2;
+                if xb <= xa {
+                    continue;
+                }
+                if !aa {
+                    let start = ((xa - 0.5).ceil() as i32).max(rx0);
+                    let end = ((xb - 0.5).ceil() as i32).min(rx1);
+                    if start < end {
+                        row_cov[(start - rx0) as usize..(end - rx0) as usize].fill(255);
+                    }
+                } else {
+                    let a = xa.max(rx0 as f64);
+                    let b = xb.min(rx1 as f64);
+                    if b <= a {
+                        continue;
+                    }
+                    let full_start = (a.ceil() as i32).max(rx0);
+                    let full_end = (b.floor() as i32).min(rx1);
+                    if full_start < full_end {
+                        diff[(full_start - rx0) as usize] += 255;
+                        diff[(full_end - rx0) as usize] -= 255;
+                    }
+                    let p_start = (a.floor() as i32).max(rx0);
+                    let p_end = (b.ceil() as i32).min(rx1);
+                    for ix in p_start..p_end {
+                        if ix >= full_start && ix < full_end {
+                            continue;
+                        }
+                        let overlap = (b.min((ix + 1) as f64) - a.max(ix as f64)).max(0.0);
+                        if overlap > 0.0 {
+                            row_cov[(ix - rx0) as usize] += (overlap * 255.0).round() as u16;
+                        }
+                    }
+                }
+            }
+        }
+        if aa {
+            let mut acc = 0i32;
+            for i in 0..rw {
+                acc += diff[i];
+                let total = row_cov[i] as i32 + acc;
+                row_u8[i] = ((total + subsamples / 2) / subsamples).clamp(0, 255) as u8;
+            }
+        } else {
+            for i in 0..rw {
+                row_u8[i] = if row_cov[i] != 0 { 255 } else { 0 };
+            }
+        }
+        buffer.write_row(iy, rx0, &row_u8[..rw]);
     }
 }
 
@@ -3368,65 +4303,57 @@ pub fn draw_polygon(
         max_x = max_x.max(x);
         max_y = max_y.max(y);
     }
-    let mut dirty = None;
-    if points.len() >= 3
+    let wants_fill = points.len() >= 3
         && matches!(fill_mode, ShapeFillMode::Fill | ShapeFillMode::FillAndOutline)
-        && fill_color[3] > 0
-    {
-        let bounds = clip_loop_bounds(
-            layer.width as i32,
-            layer.height as i32,
-            min_x.floor() as i32 - 1,
-            min_y.floor() as i32 - 1,
-            max_x.ceil() as i32 + 1,
-            max_y.ceil() as i32 + 1,
-            clip,
-        );
-        if let Some(bounds) = bounds {
-            for iy in bounds.y0..bounds.y1 {
-                let py = iy as f64 + 0.5;
-                bounds.paint_row_ex(layer, iy, fill_color, false, alpha_lock, |ix| {
-                    polygon_fill_coverage(points, ix as f64 + 0.5, py, aa)
-                });
-            }
-            dirty = union_dirty(
-                dirty,
-                Some((
-                    bounds.x0,
-                    bounds.y0,
-                    bounds.x1 - bounds.x0,
-                    bounds.y1 - bounds.y0,
-                )),
-            );
-        }
+        && fill_color[3] > 0;
+    let wants_outline = matches!(
+        fill_mode,
+        ShapeFillMode::Outline | ShapeFillMode::FillAndOutline
+    ) && outline_color[3] > 0
+        && radius > 0.0;
+    if !wants_fill && !wants_outline {
+        return None;
     }
-    if matches!(fill_mode, ShapeFillMode::Outline | ShapeFillMode::FillAndOutline)
-        && outline_color[3] > 0
-        && radius > 0.0
-    {
-        for i in 0..points.len() {
+    let r = if aa { radius.max(0.55) } else { radius.max(0.5) };
+    if wants_outline && aa {
+        cache.prepare(radius, hardness);
+    }
+    let falloff = if aa && wants_outline {
+        Some(&cache.falloff)
+    } else {
+        None
+    };
+    let pad = if wants_outline { r + 1.0 } else { 1.0 };
+    let bounds = clip_loop_bounds(
+        layer.width as i32,
+        layer.height as i32,
+        (min_x - pad).floor() as i32,
+        (min_y - pad).floor() as i32,
+        (max_x + pad).ceil() as i32,
+        (max_y + pad).ceil() as i32,
+        clip,
+    )?;
+    let mut fill_buf = CoverageBuffer::new(layer.width as usize, layer.height as usize);
+    if wants_fill {
+        rasterize_polygon_fill(&mut fill_buf, points, &bounds, aa);
+    }
+    let mut outline_buf = CoverageBuffer::new(layer.width as usize, layer.height as usize);
+    if wants_outline {
+        let edge_count = if points.len() == 2 { 1 } else { points.len() };
+        for i in 0..edge_count {
             let (ax, ay) = points[i];
             let (bx, by) = points[(i + 1) % points.len()];
-            dirty = union_dirty(
-                dirty,
-                draw_line_styled(
-                    layer,
-                    ax,
-                    ay,
-                    bx,
-                    by,
-                    radius,
-                    hardness,
-                    outline_color,
-                    aa,
-                    clip,
-                    alpha_lock,
-                    cache,
-                ),
-            );
+            bounds.rasterize_capsule_into(&mut outline_buf, ax, ay, bx, by, r, falloff);
         }
     }
-    dirty
+    match (wants_fill, wants_outline) {
+        (true, true) => {
+            outline_buf.composite_combined(&fill_buf, layer, fill_color, outline_color, alpha_lock)
+        }
+        (true, false) => fill_buf.composite(layer, fill_color, false, alpha_lock),
+        (false, true) => outline_buf.composite(layer, outline_color, false, alpha_lock),
+        (false, false) => None,
+    }
 }
 
 fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
@@ -3458,68 +4385,86 @@ pub fn draw_gradient(
     let vy = y1 - y0;
     let len2 = vx * vx + vy * vy;
     let len = len2.sqrt();
-    let mut dirty = None;
+    let mut any_wrote = false;
+    let mut srcs = [[0u8; 4]; SIDE];
     for iy in bounds.y0..bounds.y1 {
         let py = iy as f64 + 0.5;
         for span in bounds.spans(iy, bounds.x0, bounds.x1) {
-            for ix in span {
-                let px = ix as f64 + 0.5;
-                let t = if len <= 1e-9 {
-                    0.0
-                } else {
-                    match kind {
-                        GradientKind::Linear => (((px - x0) * vx + (py - y0) * vy) / len2).clamp(0.0, 1.0),
-                        GradientKind::Radial => {
-                            let dx = px - x0;
-                            let dy = py - y0;
-                            ((dx * dx + dy * dy).sqrt() / len).clamp(0.0, 1.0)
-                        }
-                    }
-                };
-                let straight = [
-                    lerp_u8(color0[0], color1[0], t),
-                    lerp_u8(color0[1], color1[1], t),
-                    lerp_u8(color0[2], color1[2], t),
-                    lerp_u8(color0[3], color1[3], t),
-                ];
-                if straight[3] == 0 {
+            for cols in tile_spans(span.start as usize..span.end as usize) {
+                if alpha_lock && tile_is_clear(layer, cols.start, iy as usize) {
                     continue;
                 }
-                if alpha_lock {
-                    let i = layer.idx(ix as u32, iy as u32);
-                    let mut wrote = false;
-                    layer.pixels.edit(i..i + 4, |_, dst| {
-                        if dst[3] != 0 {
-                            let src = straight_to_premul_rgba(
-                                straight[0], straight[1], straight[2], straight[3],
-                            );
-                            blend_premul_alpha_lock(dst, src);
+                let mut any_src = false;
+                for (slot, ix) in srcs[..cols.len()].iter_mut().zip(cols.clone()) {
+                    let px = ix as f64 + 0.5;
+                    let t = if len <= 1e-9 {
+                        0.0
+                    } else {
+                        match kind {
+                            GradientKind::Linear => {
+                                (((px - x0) * vx + (py - y0) * vy) / len2).clamp(0.0, 1.0)
+                            }
+                            GradientKind::Radial => {
+                                let dx = px - x0;
+                                let dy = py - y0;
+                                ((dx * dx + dy * dy).sqrt() / len).clamp(0.0, 1.0)
+                            }
+                        }
+                    };
+                    let straight = [
+                        lerp_u8(color0[0], color1[0], t),
+                        lerp_u8(color0[1], color1[1], t),
+                        lerp_u8(color0[2], color1[2], t),
+                        lerp_u8(color0[3], color1[3], t),
+                    ];
+                    if straight[3] == 0 {
+                        *slot = [0; 4];
+                    } else {
+                        *slot = straight_to_premul_rgba(
+                            straight[0], straight[1], straight[2], straight[3],
+                        );
+                        any_src = true;
+                    }
+                }
+                if !any_src {
+                    continue;
+                }
+                let row = iy as usize * layer.width as usize;
+                let range = (row + cols.start) * 4..(row + cols.end) * 4;
+                let mut wrote = false;
+                layer.pixels.edit(range, |_, dst| {
+                    for (px, &src) in dst
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(&srcs[..cols.len()])
+                    {
+                        if src[3] == 0 {
+                            continue;
+                        }
+                        if alpha_lock {
+                            if px[3] != 0 {
+                                blend_premul_alpha_lock(px, src);
+                                wrote = true;
+                            }
+                        } else {
+                            paint_premul_pixel(px, src, false);
                             wrote = true;
                         }
-                    });
-                    if wrote {
-                        dirty = union_dirty(dirty, Some((ix, iy, 1, 1)));
                     }
-                } else {
-                    let src =
-                        straight_to_premul_rgba(straight[0], straight[1], straight[2], straight[3]);
-                    let i = layer.idx(ix as u32, iy as u32);
-                    layer.pixels.edit(i..i + 4, |_, dst| {
-                        paint_premul_pixel(dst, src, false);
-                    });
-                    dirty = union_dirty(dirty, Some((ix, iy, 1, 1)));
+                });
+                if wrote {
+                    any_wrote = true;
                 }
             }
         }
     }
-    dirty.map(|_| {
-        (
-            bounds.x0,
-            bounds.y0,
-            bounds.x1 - bounds.x0,
-            bounds.y1 - bounds.y0,
-        )
-    })
+    any_wrote.then_some((
+        bounds.x0,
+        bounds.y0,
+        bounds.x1 - bounds.x0,
+        bounds.y1 - bounds.y0,
+    ))
 }
 
 fn read_sample_pixel(
@@ -3531,11 +4476,9 @@ fn read_sample_pixel(
 ) -> [u8; 4] {
     if let Some(buf) = sample_source {
         let i = (y * w + x) * 4;
-        if i + 3 < buf.len() {
-            return [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
-        }
+        return [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
     }
-    layer.pixel_premul(x as u32, y as u32)
+    read_pixel(&layer.pixels, y * w + x)
 }
 
 pub fn flood_fill_with_options(
@@ -3549,160 +4492,18 @@ pub fn flood_fill_with_options(
     alpha_lock: bool,
     scratch: &mut FillScratch,
 ) -> Option<DirtyRect> {
-    let (x, y) = seed;
-    let w = layer.width as usize;
-    let h = layer.height as usize;
-    if x >= layer.width || y >= layer.height {
-        return None;
-    }
-    if !clip_allows_point(clip, x as i32, y as i32) {
-        return None;
-    }
-    let sample = sample_source.filter(|buf| buf.len() == w * h * 4);
-    if fill_premul[3] == 0 {
-        return None;
-    }
-    let start = read_sample_pixel(layer, sample, w, x as usize, y as usize);
-    let tol = tolerance as i32;
-    if scratch.visited.len() < w * h {
-        scratch.visited = vec![0; w * h];
-    }
-    let visited = &mut scratch.visited[..w * h];
-    visited.fill(0);
-    let mut min_x = w as i32;
-    let mut min_y = h as i32;
-    let mut max_x = -1i32;
-    let mut max_y = -1i32;
-
-    let mark = |visited: &mut [u8],
-                cx: usize,
-                cy: usize,
-                min_x: &mut i32,
-                min_y: &mut i32,
-                max_x: &mut i32,
-                max_y: &mut i32| {
-        visited[cy * w + cx] = 1;
-        *min_x = (*min_x).min(cx as i32);
-        *max_x = (*max_x).max(cx as i32);
-        *min_y = (*min_y).min(cy as i32);
-        *max_y = (*max_y).max(cy as i32);
-    };
-
-    if contiguous {
-        let stack = &mut scratch.stack;
-        stack.clear();
-        stack.push((x as usize, y as usize));
-        while let Some((sx, sy)) = stack.pop() {
-            if visited[sy * w + sx] != 0 || !clip_allows_point(clip, sx as i32, sy as i32) {
-                continue;
-            }
-            if !colors_match_straight(read_sample_pixel(layer, sample, w, sx, sy), start, tol) {
-                continue;
-            }
-            let mut lx = sx;
-            while lx > 0
-                && visited[sy * w + lx - 1] == 0
-                && clip_allows_point(clip, (lx - 1) as i32, sy as i32)
-                && colors_match_straight(read_sample_pixel(layer, sample, w, lx - 1, sy), start, tol)
-            {
-                lx -= 1;
-            }
-            let mut rx = sx;
-            while rx + 1 < w
-                && visited[sy * w + rx + 1] == 0
-                && clip_allows_point(clip, (rx + 1) as i32, sy as i32)
-                && colors_match_straight(read_sample_pixel(layer, sample, w, rx + 1, sy), start, tol)
-            {
-                rx += 1;
-            }
-            for cx in lx..=rx {
-                mark(visited, cx, sy, &mut min_x, &mut min_y, &mut max_x, &mut max_y);
-            }
-            for ny in [sy.checked_sub(1), (sy + 1 < h).then_some(sy + 1)]
-                .into_iter()
-                .flatten()
-            {
-                for cx in lx..=rx {
-                    if visited[ny * w + cx] == 0
-                        && clip_allows_point(clip, cx as i32, ny as i32)
-                        && colors_match_straight(
-                            read_sample_pixel(layer, sample, w, cx, ny),
-                            start,
-                            tol,
-                        )
-                    {
-                        stack.push((cx, ny));
-                    }
-                }
-            }
-        }
-    } else {
-        for sy in 0..h {
-            for sx in 0..w {
-                if clip_allows_point(clip, sx as i32, sy as i32)
-                    && colors_match_straight(read_sample_pixel(layer, sample, w, sx, sy), start, tol)
-                {
-                    mark(visited, sx, sy, &mut min_x, &mut min_y, &mut max_x, &mut max_y);
-                }
-            }
-        }
-    }
-
-    if max_x < min_x {
-        scratch.reset(w, h, (0, 0, 0, 0));
-        return None;
-    }
-
-    if sample.is_none() && contiguous && !alpha_lock {
-        scratch.visited[..w * h].fill(0);
-        scratch.stack.clear();
-        return flood_fill_with_scratch(
-            layer,
-            seed,
-            fill_premul,
-            tolerance,
-            clip,
-            scratch,
-            |_, _| {},
-        );
-    }
-
-    for sy in min_y as usize..=max_y as usize {
-        let mut idx = sy * w + min_x as usize;
-        let end = sy * w + max_x as usize + 1;
-        while idx < end {
-            if visited[idx] != 1 {
-                idx += 1;
-                continue;
-            }
-            let first = idx;
-            while idx < end && visited[idx] == 1 {
-                idx += 1;
-            }
-            layer.pixels.edit(first * 4..idx * 4, |_, dst| {
-                for px in dst.as_chunks_mut::<4>().0 {
-                    if alpha_lock {
-                        if px[3] != 0 {
-                            blend_premul_alpha_lock(px, fill_premul);
-                        }
-                    } else {
-                        blend_premul_pixel_int(px, fill_premul);
-                    }
-                }
-            });
-        }
-    }
-    scratch.reset(
-        w,
-        h,
-        (
-            min_x as usize,
-            min_y as usize,
-            max_x as usize,
-            max_y as usize,
-        ),
-    );
-    Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    flood_fill_core(
+        layer,
+        seed,
+        fill_premul,
+        tolerance,
+        contiguous,
+        sample_source,
+        clip,
+        alpha_lock,
+        scratch,
+        |_, _| {},
+    )
 }
 
 pub fn flood_select_with_options(
@@ -3713,80 +4514,7 @@ pub fn flood_select_with_options(
     contiguous: bool,
     sample_source: Option<&[u8]>,
 ) -> (RegionMask, Option<DirtyRect>) {
-    if contiguous && sample_source.is_none() {
-        return flood_select_mask(layer, x, y, tolerance);
-    }
-    let w = layer.width as usize;
-    let h = layer.height as usize;
-    let mut mask = RegionMask::new(w, h);
-    if x >= layer.width || y >= layer.height {
-        return (mask, None);
-    }
-    let sample = sample_source.filter(|buf| buf.len() == w * h * 4);
-    let start = read_sample_pixel(layer, sample, w, x as usize, y as usize);
-    let tol = tolerance as i32;
-    if contiguous {
-        let mut stack = vec![(x as usize, y as usize)];
-        while let Some((sx, sy)) = stack.pop() {
-            if mask.get(sx, sy) != 0 {
-                continue;
-            }
-            if !colors_match_straight(read_sample_pixel(layer, sample, w, sx, sy), start, tol) {
-                continue;
-            }
-            let mut lx = sx;
-            while lx > 0
-                && mask.get(lx - 1, sy) == 0
-                && colors_match_straight(read_sample_pixel(layer, sample, w, lx - 1, sy), start, tol)
-            {
-                lx -= 1;
-            }
-            let mut rx = sx;
-            while rx + 1 < w
-                && mask.get(rx + 1, sy) == 0
-                && colors_match_straight(read_sample_pixel(layer, sample, w, rx + 1, sy), start, tol)
-            {
-                rx += 1;
-            }
-            mask.insert(sy, lx, rx + 1, 1);
-            for ny in [sy.checked_sub(1), (sy + 1 < h).then_some(sy + 1)]
-                .into_iter()
-                .flatten()
-            {
-                mask.gaps(ny, lx, rx + 1, false, |a, b| {
-                    for nx in a..b {
-                        if colors_match_straight(
-                            read_sample_pixel(layer, sample, w, nx, ny),
-                            start,
-                            tol,
-                        ) {
-                            stack.push((nx, ny));
-                        }
-                    }
-                });
-            }
-        }
-    } else {
-        for sy in 0..h {
-            let mut run_start = None;
-            for sx in 0..w {
-                let ok = colors_match_straight(read_sample_pixel(layer, sample, w, sx, sy), start, tol);
-                match (run_start, ok) {
-                    (None, true) => run_start = Some(sx),
-                    (Some(a), false) => {
-                        mask.insert(sy, a, sx, 1);
-                        run_start = None;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(a) = run_start {
-                mask.insert(sy, a, w, 1);
-            }
-        }
-    }
-    let bbox = mask.tight_bbox();
-    (mask, bbox)
+    flood_select_core(layer, x, y, tolerance, contiguous, sample_source)
 }
 
 pub fn layer_content_bbox(layer: &Layer) -> Option<(i32, i32, i32, i32)> {
@@ -3800,18 +4528,19 @@ pub fn layer_content_bbox(layer: &Layer) -> Option<(i32, i32, i32, i32)> {
         }
         let (tx, ty, tw, th) = layer.pixels.tile_bounds(index);
         let tile = layer.pixels.tile(index);
+        let row_bytes = tw as usize * 4;
         for row in 0..th as usize {
-            for col in 0..tw as usize {
-                let a = tile[(row * SIDE + col) * 4 + 3];
-                if a != 0 {
-                    let x = tx + col as i32;
-                    let y = ty + row as i32;
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                }
-            }
+            let row_slice = &tile[row * SIDE * 4..row * SIDE * 4 + row_bytes];
+            let row_px = row_slice.as_chunks::<4>().0;
+            let Some(first) = row_px.iter().position(|px| px[3] != 0) else {
+                continue;
+            };
+            let last = row_px.iter().rposition(|px| px[3] != 0).unwrap_or(first);
+            let y = ty + row as i32;
+            min_x = min_x.min(tx + first as i32);
+            max_x = max_x.max(tx + last as i32);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
         }
     }
     (max_x >= min_x).then_some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
@@ -4372,7 +5101,7 @@ mod tests {
     }
 
     #[test]
-    fn magic_select_opaque_copy_keeps_two_rings_delete_reaches_three() {
+    fn magic_select_opaque_copy_and_delete_stay_within_selection() {
         let mut layer = Layer::new(12, 7, "opaque");
         layer.pixels.fill_color([0, 0, 0, 255]);
         for (x, v) in (5..).zip([255, 215, 155, 127, 64]) {
@@ -4385,9 +5114,11 @@ mod tests {
         let copied = copy_region_selection(&layer, &mask, 4, 2, 5, 1, seed);
         assert_eq!(copied, [[0; 4], [255; 4], [215; 4], [155; 4], [0; 4]].concat());
         clear_region_selection(&mut layer, &mask, 5, 2, 3, 1, seed);
-        for (x, alpha) in (5..).zip([0, 40, 100, 128]) {
+        for (x, alpha) in (5..).zip([0, 40, 100]) {
             assert_eq!(layer.pixel_premul(x, 2), [0, 0, 0, alpha]);
         }
+        // Mask value 0 pixels outside the selection must stay untouched.
+        assert_eq!(layer.pixel_premul(8, 2), [127, 127, 127, 255]);
         assert_eq!(layer.pixel_premul(9, 2), [64, 64, 64, 255]);
     }
 
@@ -4805,16 +5536,10 @@ mod tests {
         let _ = std::fs::create_dir_all(dir);
         let _ = img.save(dir.join("magic_select_delete_check.png"));
 
-        // Zero bright/gray halo pixels anywhere inside or along the inner AA edge;
-        // smooth semi-transparent AA edge preserved.
+        // Zero bright/gray halo pixels inside the selection (mask != 0); pixels outside
+        // the selection are left untouched and smooth semi-transparent AA edges preserved.
         let mut saw_semi_alpha = false;
-        let near_selection = |m: &RegionMask, x: usize, y: usize| {
-            m.get(x, y) != 0
-                || m.get(x.wrapping_sub(1), y) == 1
-                || m.get(x + 1, y) == 1
-                || m.get(x, y.wrapping_sub(1)) == 1
-                || m.get(x, y + 1) == 1
-        };
+        let near_selection = |m: &RegionMask, x: usize, y: usize| m.get(x, y) != 0;
         let check_no_gray_halo = |l: &Layer, m: &RegionMask, label: &str| {
             let lw = l.width as usize;
             let lh = l.height as usize;
@@ -5410,6 +6135,821 @@ mod tests {
                 }
             }
             assert_eq!(ell_layer.pixel_premul(19, 19)[3], 128);
+
+            let mut poly_layer = Layer::new(40, 40, "poly");
+            draw_polygon(
+                &mut poly_layer,
+                &[(8.0, 8.0), (32.0, 8.0), (20.0, 32.0)],
+                3.0,
+                1.0,
+                c,
+                c,
+                ShapeFillMode::FillAndOutline,
+                aa,
+                None,
+                false,
+                &mut cache,
+            )
+            .unwrap();
+            for y in 0..40u32 {
+                for x in 0..40u32 {
+                    let a = poly_layer.pixel_premul(x, y)[3];
+                    assert!(a <= 128, "polygon aa={aa} double-blended at ({x},{y}): a={a}");
+                }
+            }
+            assert_eq!(poly_layer.pixel_premul(20, 14)[3], 128);
         }
+    }
+
+    #[test]
+    fn brush_and_eraser_strokes_cap_opacity_once_per_stroke() {
+        let mut cache = BrushStampCache::new();
+        let mut layer = Layer::new(64, 32, "stroke-opacity");
+        let mut next = 0.0;
+        stroke_line_spaced_ex(
+            &mut layer,
+            8.0,
+            16.0,
+            40.0,
+            16.0,
+            4.0,
+            0.85,
+            [255, 0, 0, 255],
+            false,
+            0.5,
+            0.5,
+            None,
+            false,
+            None,
+            &mut next,
+            &mut cache,
+        )
+        .unwrap();
+        let center = layer.pixel_premul(24, 16);
+        assert!(
+            (125..=131).contains(&center[3]),
+            "brush center alpha {}",
+            center[3]
+        );
+        assert!(center[0] > 0);
+
+        let mut joint_layer = Layer::new(64, 32, "joint");
+        let mut joint_next = 0.0;
+        stroke_line_spaced_ex(
+            &mut joint_layer,
+            8.0,
+            16.0,
+            24.0,
+            16.0,
+            4.0,
+            0.85,
+            [255, 0, 0, 255],
+            false,
+            0.5,
+            0.5,
+            None,
+            false,
+            None,
+            &mut joint_next,
+            &mut cache,
+        )
+        .unwrap();
+        stroke_line_spaced_ex(
+            &mut joint_layer,
+            24.0,
+            16.0,
+            40.0,
+            16.0,
+            4.0,
+            0.85,
+            [255, 0, 0, 255],
+            false,
+            0.5,
+            0.5,
+            None,
+            false,
+            None,
+            &mut joint_next,
+            &mut cache,
+        )
+        .unwrap();
+        let joint = joint_layer.pixel_premul(24, 16);
+        assert!(
+            (125..=131).contains(&joint[3]),
+            "joint alpha {}",
+            joint[3]
+        );
+
+        let mut fresh_next = 0.0;
+        stroke_line_spaced_ex(
+            &mut layer,
+            8.0,
+            16.0,
+            40.0,
+            16.0,
+            4.0,
+            0.85,
+            [255, 0, 0, 255],
+            false,
+            0.5,
+            0.5,
+            None,
+            false,
+            None,
+            &mut fresh_next,
+            &mut cache,
+        )
+        .unwrap();
+        let twice = layer.pixel_premul(24, 16)[3];
+        assert!((188..=196).contains(&twice), "two strokes alpha {twice}");
+
+        let mut erased = Layer::new(64, 32, "erase-opacity");
+        erased.pixels.fill_color([255, 255, 255, 255]);
+        let mut erase_next = 0.0;
+        stroke_line_spaced_ex(
+            &mut erased,
+            8.0,
+            16.0,
+            40.0,
+            16.0,
+            4.0,
+            0.85,
+            [0, 0, 0, 255],
+            true,
+            0.5,
+            0.5,
+            None,
+            false,
+            None,
+            &mut erase_next,
+            &mut cache,
+        )
+        .unwrap();
+        let ea = erased.pixel_premul(24, 16)[3];
+        assert!((124..=130).contains(&ea), "eraser center alpha {ea}");
+    }
+
+    #[test]
+    fn wide_ellipse_outline_has_no_major_axis_gaps() {
+        let mut cache = BrushStampCache::new();
+        let mut layer = Layer::new(64, 16, "wide-ellipse");
+        let dirty = draw_ellipse_styled(
+            &mut layer,
+            4.0,
+            6.0,
+            60.0,
+            10.0,
+            2.0,
+            1.0,
+            [0, 0, 0, 255],
+            [0, 0, 0, 0],
+            ShapeFillMode::Outline,
+            true,
+            None,
+            false,
+            &mut cache,
+        );
+        assert!(dirty.is_some());
+        for x in [8u32, 20, 40] {
+            assert!(
+                layer.pixel_premul(x, 8)[3] > 0,
+                "missing outline at ({x},8)"
+            );
+        }
+        for x in 6..58u32 {
+            assert!(layer.pixel_premul(x, 8)[3] > 0, "gap at ({x},8)");
+        }
+        assert!(layer.pixel_premul(32, 6)[3] > 0);
+        assert!(layer.pixel_premul(32, 10)[3] > 0);
+    }
+
+    #[test]
+    fn semitransparent_curve_polygon_and_non_aa_line_blend_once() {
+        let mut cache = BrushStampCache::new();
+        let color = [255, 0, 255, 128];
+        let mut curve = Layer::new(32, 32, "curve-alpha");
+        draw_quadratic_curve(
+            &mut curve,
+            2.0,
+            16.0,
+            16.0,
+            2.0,
+            30.0,
+            16.0,
+            1.2,
+            1.0,
+            color,
+            true,
+            None,
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        let mut max_curve = 0u8;
+        let mut any_curve = false;
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let a = curve.pixel_premul(x, y)[3];
+                max_curve = max_curve.max(a);
+                any_curve |= a > 0;
+            }
+        }
+        assert!(any_curve);
+        assert!(
+            max_curve <= 128,
+            "curve double-blended: max alpha {max_curve}"
+        );
+
+        let mut poly = Layer::new(32, 32, "poly-alpha");
+        let points = [(4.0, 4.0), (28.0, 4.0), (16.0, 28.0)];
+        draw_polygon(
+            &mut poly,
+            &points,
+            1.2,
+            1.0,
+            color,
+            [0, 0, 0, 0],
+            ShapeFillMode::Outline,
+            true,
+            None,
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        let mut max_poly = 0u8;
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                max_poly = max_poly.max(poly.pixel_premul(x, y)[3]);
+            }
+        }
+        assert!(
+            max_poly > 0 && max_poly <= 128,
+            "polygon outline double-blended: max alpha {max_poly}"
+        );
+
+        let mut segment = Layer::new(32, 32, "segment-alpha");
+        draw_polygon(
+            &mut segment,
+            &[(4.0, 16.0), (28.0, 16.0)],
+            2.0,
+            1.0,
+            color,
+            [0, 0, 0, 0],
+            ShapeFillMode::Outline,
+            true,
+            None,
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        let mut max_seg = 0u8;
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                max_seg = max_seg.max(segment.pixel_premul(x, y)[3]);
+            }
+        }
+        assert!(
+            max_seg > 0 && max_seg <= 128,
+            "2-point polygon double-blended: max alpha {max_seg}"
+        );
+
+        let mut line = Layer::new(32, 32, "line-noaa-alpha");
+        draw_line_styled(
+            &mut line,
+            4.0,
+            16.0,
+            28.0,
+            16.0,
+            3.0,
+            1.0,
+            color,
+            false,
+            None,
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        let mut nonzero = 0usize;
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let a = line.pixel_premul(x, y)[3];
+                if a != 0 {
+                    nonzero += 1;
+                    assert_eq!(a, 128, "non-AA line alpha at ({x},{y})");
+                }
+            }
+        }
+        assert!(nonzero > 0);
+    }
+
+    #[test]
+    fn polygon_fill_matches_point_in_polygon_and_has_smooth_aa() {
+        let mut cache = BrushStampCache::new();
+        let points = [(4.0, 4.0), (28.0, 4.0), (20.0, 28.0)];
+        let mut binary = Layer::new(32, 32, "poly-binary");
+        draw_polygon(
+            &mut binary,
+            &points,
+            1.0,
+            1.0,
+            [0, 0, 0, 0],
+            [255, 0, 0, 255],
+            ShapeFillMode::Fill,
+            false,
+            None,
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let inside = point_in_polygon(&points, x as f64 + 0.5, y as f64 + 0.5);
+                assert_eq!(
+                    binary.pixel_premul(x, y)[3] != 0,
+                    inside,
+                    "polygon mismatch at ({x},{y})"
+                );
+            }
+        }
+        let mut aa = Layer::new(32, 32, "poly-aa");
+        draw_polygon(
+            &mut aa,
+            &points,
+            1.0,
+            1.0,
+            [0, 0, 0, 0],
+            [255, 0, 0, 255],
+            ShapeFillMode::Fill,
+            true,
+            None,
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        let mut levels = std::collections::BTreeSet::new();
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let a = aa.pixel_premul(x, y)[3];
+                if a > 0 && a < 255 {
+                    levels.insert(a);
+                }
+            }
+        }
+        assert!(
+            levels.len() > 5,
+            "polygon AA has only {} levels: {levels:?}",
+            levels.len()
+        );
+    }
+
+    #[test]
+    fn filled_rect_aa_uses_fractional_coverage_and_keeps_min_width() {
+        let mut cache = BrushStampCache::new();
+        let mut layer = Layer::new(16, 16, "rect-aa");
+        draw_rect_styled(
+            &mut layer,
+            5.5,
+            5.5,
+            10.5,
+            10.5,
+            1.0,
+            1.0,
+            [0, 0, 0, 0],
+            [255, 0, 0, 255],
+            ShapeFillMode::Fill,
+            true,
+            None,
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(layer.pixel_premul(7, 7), [255, 0, 0, 255]);
+        assert_eq!(layer.pixel_premul(5, 5)[3], 64);
+        assert_eq!(layer.pixel_premul(6, 5)[3], 128);
+        assert_eq!(layer.pixel_premul(9, 5)[3], 128);
+        assert_eq!(layer.pixel_premul(10, 5)[3], 64);
+        assert_eq!(layer.pixel_premul(10, 10)[3], 64);
+        assert_eq!(layer.pixel_premul(4, 7)[3], 0);
+        assert_eq!(layer.pixel_premul(11, 7)[3], 0);
+        assert_eq!(layer.pixel_premul(7, 4)[3], 0);
+        assert_eq!(layer.pixel_premul(7, 11)[3], 0);
+
+        for aa in [false, true] {
+            let mut zero = Layer::new(16, 16, "rect-zero");
+            draw_rect_styled(
+                &mut zero,
+                5.0,
+                5.0,
+                5.0,
+                5.0,
+                1.0,
+                1.0,
+                [0, 0, 0, 0],
+                [255, 0, 0, 255],
+                ShapeFillMode::Fill,
+                aa,
+                None,
+                false,
+                &mut cache,
+            )
+            .unwrap();
+            assert_eq!(
+                zero.pixel_premul(5, 5),
+                [255, 0, 0, 255],
+                "zero-width aa={aa}"
+            );
+            assert_eq!(zero.pixel_premul(4, 5)[3], 0);
+            assert_eq!(zero.pixel_premul(6, 5)[3], 0);
+        }
+
+        let mut thin = Layer::new(16, 16, "rect-thin");
+        draw_rect_styled(
+            &mut thin,
+            5.75,
+            5.0,
+            6.25,
+            6.0,
+            1.0,
+            1.0,
+            [0, 0, 0, 0],
+            [255, 0, 0, 255],
+            ShapeFillMode::Fill,
+            true,
+            None,
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(thin.pixel_premul(5, 5)[3], 64);
+        assert_eq!(thin.pixel_premul(6, 5)[3], 64);
+        assert_eq!(thin.pixel_premul(4, 5)[3], 0);
+        assert_eq!(thin.pixel_premul(7, 5)[3], 0);
+    }
+
+    #[test]
+    fn gradient_alpha_lock_skips_clear_tiles_and_reports_noop() {
+        let mut empty = Layer::new(130, 70, "grad-empty");
+        let dirty = draw_gradient(
+            &mut empty,
+            0.0,
+            0.0,
+            130.0,
+            70.0,
+            GradientKind::Linear,
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+            None,
+            true,
+        );
+        assert!(dirty.is_none());
+        for i in 0..empty.pixels.tile_count() {
+            assert!(
+                empty.pixels.is_clear(i),
+                "tile {i} detached by no-op alpha-locked gradient"
+            );
+        }
+
+        let mut partial = Layer::new(130, 70, "grad-partial");
+        let i = partial.idx(10, 10);
+        partial
+            .pixels
+            .edit(i..i + 4, |_, px| px.copy_from_slice(&[10, 20, 30, 255]));
+        let dirty = draw_gradient(
+            &mut partial,
+            0.0,
+            0.0,
+            130.0,
+            70.0,
+            GradientKind::Linear,
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(dirty.0 <= 10 && dirty.1 <= 10);
+        assert!(dirty.0 + dirty.2 > 10 && dirty.1 + dirty.3 > 10);
+        assert_eq!(partial.pixel_premul(10, 10)[3], 255);
+        assert_ne!(partial.pixel_premul(10, 10), [10, 20, 30, 255]);
+        assert_eq!(partial.pixel_premul(11, 10), [0, 0, 0, 0]);
+        let tiles_per_row = 130usize.div_ceil(SIDE);
+        for ty in 0..2 {
+            for tx in 0..tiles_per_row {
+                let idx = ty * tiles_per_row + tx;
+                if (tx, ty) != (10 / SIDE, 10 / SIDE) {
+                    assert!(
+                        partial.pixels.is_clear(idx),
+                        "clear tile ({tx},{ty}) detached"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_and_select_options_share_aa_fringe_behavior() {
+        let mut base = Layer::new(12, 6, "aa-boundary");
+        base.pixels.fill_color([255, 255, 255, 255]);
+        for y in 0..6u32 {
+            let i = base.idx(8, y);
+            base.pixels
+                .edit(i..i + 4, |_, px| px.copy_from_slice(&[128, 128, 128, 255]));
+            for x in 9..12u32 {
+                let j = base.idx(x, y);
+                base.pixels
+                    .edit(j..j + 4, |_, px| px.copy_from_slice(&[0, 0, 0, 255]));
+            }
+        }
+        let sample = copy_rect(&base, 0, 0, 12, 6);
+        let mut scratch = FillScratch::default();
+        let mut default_fill = base.clone();
+        flood_fill_with_options(
+            &mut default_fill,
+            (2, 3),
+            [255, 128, 0, 255],
+            32,
+            true,
+            None,
+            None,
+            false,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(default_fill.pixel_premul(8, 3), [128, 64, 0, 255]);
+        assert_eq!(default_fill.pixel_premul(9, 3), [0, 0, 0, 255]);
+        for (contiguous, sample_source, alpha_lock) in [
+            (true, Some(sample.as_slice()), false),
+            (false, None, false),
+            (true, None, true),
+        ] {
+            let mut layer = base.clone();
+            flood_fill_with_options(
+                &mut layer,
+                (2, 3),
+                [255, 128, 0, 255],
+                32,
+                contiguous,
+                sample_source,
+                None,
+                alpha_lock,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(
+                layer.pixels,
+                default_fill.pixels,
+                "fill mismatch contiguous={contiguous} sample={} alpha_lock={alpha_lock}",
+                sample_source.is_some()
+            );
+        }
+
+        let (default_mask, _) = flood_select_with_options(&base, 2, 3, 32, true, None);
+        assert_eq!(default_mask.get(2, 3), 1);
+        assert_eq!(default_mask.get(8, 3), 2);
+        assert_eq!(default_mask.get(10, 3), 0);
+        for (contiguous, sample_source) in [
+            (true, Some(sample.as_slice())),
+            (false, None),
+            (false, Some(sample.as_slice())),
+        ] {
+            let (mask, _) = flood_select_with_options(&base, 2, 3, 32, contiguous, sample_source);
+            assert_eq!(mask.get(2, 3), 1);
+            assert_eq!(
+                mask.get(8, 3),
+                2,
+                "missing AA fringe contiguous={contiguous} sample={}",
+                sample_source.is_some()
+            );
+            assert_eq!(mask.get(10, 3), 0);
+        }
+    }
+
+    #[test]
+    fn flood_fill_with_scratch_respects_region_clip() {
+        let mut layer = Layer::new(16, 16, "region-clip");
+        layer.pixels.fill_color([255, 255, 255, 255]);
+        let mut carved = RegionMask::new(16, 16);
+        for y in 4..12 {
+            carved.insert(y, 4, 6, 1);
+            carved.insert(y, 10, 12, 1);
+        }
+        let clip = Selection::Region {
+            width: 16,
+            height: 16,
+            mask: std::sync::Arc::new(carved),
+            tight_bbox: Some((4, 4, 8, 8)),
+            outline_segments: std::sync::Arc::new(Vec::new()),
+            seed_color: None,
+        };
+        let mut scratch = FillScratch::default();
+        let dirty = flood_fill_with_scratch(
+            &mut layer,
+            (5, 5),
+            [255, 0, 0, 255],
+            0,
+            Some(&clip),
+            &mut scratch,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(dirty, (4, 4, 2, 8));
+        assert_eq!(layer.pixel_premul(5, 5), [255, 0, 0, 255]);
+        assert_eq!(layer.pixel_premul(5, 11), [255, 0, 0, 255]);
+        assert_eq!(layer.pixel_premul(11, 5), [255, 255, 255, 255]);
+        assert_eq!(layer.pixel_premul(6, 5), [255, 255, 255, 255]);
+        assert_eq!(layer.pixel_premul(3, 5), [255, 255, 255, 255]);
+        assert_eq!(layer.pixel_premul(12, 5), [255, 255, 255, 255]);
+        assert_eq!(layer.pixel_premul(5, 3), [255, 255, 255, 255]);
+        assert_eq!(layer.pixel_premul(5, 12), [255, 255, 255, 255]);
+        let before = layer.pixels.clone();
+        assert!(flood_fill_with_scratch(
+            &mut layer,
+            (8, 5),
+            [0, 0, 255, 255],
+            0,
+            Some(&clip),
+            &mut scratch,
+            |_, _| {},
+        )
+        .is_none());
+        assert_eq!(layer.pixels, before);
+    }
+
+    #[test]
+    fn fill_scratch_reset_keeps_large_visited_buffer() {
+        let mut scratch = FillScratch::default();
+        let size = 16 * 1024 * 1024 + 1;
+        scratch.visited = vec![1u8; size];
+        scratch.reset(4096, 4096, (10, 10, 20, 20));
+        assert_eq!(scratch.visited.len(), size);
+        assert_eq!(scratch.visited[7 * 4096 + 10], 1);
+        assert_eq!(scratch.visited[10 * 4096 + 7], 1);
+        assert_eq!(scratch.visited[10 * 4096 + 23], 1);
+        assert_eq!(scratch.visited[8 * 4096 + 8], 0);
+        assert_eq!(scratch.visited[22 * 4096 + 22], 0);
+    }
+
+    #[test]
+    fn layer_content_bbox_handles_edges_and_transparent_pixels() {
+        let mut layer = Layer::new(130, 70, "bbox-edges");
+        let i = layer.idx(100, 50);
+        layer
+            .pixels
+            .edit(i..i + 4, |_, px| px.copy_from_slice(&[255, 0, 0, 0]));
+        assert_eq!(layer_content_bbox(&layer), None);
+        let i = layer.idx(0, 0);
+        layer
+            .pixels
+            .edit(i..i + 4, |_, px| px.copy_from_slice(&[1, 2, 3, 255]));
+        assert_eq!(layer_content_bbox(&layer), Some((0, 0, 1, 1)));
+        let j = layer.idx(129, 69);
+        layer
+            .pixels
+            .edit(j..j + 4, |_, px| px.copy_from_slice(&[4, 5, 6, 1]));
+        assert_eq!(layer_content_bbox(&layer), Some((0, 0, 130, 70)));
+        let mut only_far = Layer::new(130, 70, "bbox-far");
+        let k = only_far.idx(70, 66);
+        only_far
+            .pixels
+            .edit(k..k + 4, |_, px| px.copy_from_slice(&[0, 0, 0, 255]));
+        assert_eq!(layer_content_bbox(&only_far), Some((70, 66, 1, 1)));
+    }
+
+    #[test]
+    fn brush_cache_quantizes_radius_and_reuses_mask_buffers() {
+        let mut cache = BrushStampCache::new();
+        cache.prepare(10.0, 0.85);
+        let ptr = {
+            let mask = cache.mask(1.2, 2.3);
+            assert!(mask.width > 0);
+            mask.alpha.as_ptr()
+        };
+        let builds = cache.mask_builds;
+        cache.prepare(10.05, 0.85);
+        let _ = cache.mask(1.2, 2.3);
+        assert_eq!(cache.mask_builds, builds);
+
+        cache.prepare(10.0, 0.5);
+        let rebuilt_ptr = cache.mask(1.2, 2.3).alpha.as_ptr();
+        assert_eq!(cache.mask_builds, builds + 1);
+        assert_eq!(rebuilt_ptr, ptr);
+
+        cache.prepare(12.0, 0.5);
+        let _ = cache.mask(1.2, 2.3);
+        assert_eq!(cache.mask_builds, builds + 2);
+        let (idx, _, _) = BrushStampCache::quantized_index(1.2, 2.3);
+        cache.prepare(14.0, 0.5);
+        assert!(cache.masks[idx].is_some());
+        assert_eq!(cache.mask_builds, builds + 2);
+        let (other, _, _) = BrushStampCache::quantized_index(2.7, 3.8);
+        assert_ne!(other, idx);
+        assert!(cache.masks[other].is_none());
+    }
+
+    #[test]
+    fn ellipse_noop_returns_none_and_outline_only_rect_paints_edges() {
+        let mut cache = BrushStampCache::new();
+        let mut layer = Layer::new(16, 16, "ellipse-noop");
+        assert!(draw_ellipse_styled(
+            &mut layer,
+            2.0,
+            2.0,
+            14.0,
+            14.0,
+            1.0,
+            1.0,
+            [0, 0, 0, 255],
+            [0, 0, 0, 0],
+            ShapeFillMode::Fill,
+            true,
+            None,
+            false,
+            &mut cache,
+        )
+        .is_none());
+        assert!(draw_ellipse_styled(
+            &mut layer,
+            2.0,
+            2.0,
+            14.0,
+            14.0,
+            1.0,
+            1.0,
+            [0, 0, 0, 0],
+            [255, 0, 0, 255],
+            ShapeFillMode::Outline,
+            true,
+            None,
+            false,
+            &mut cache,
+        )
+        .is_none());
+        assert!(draw_ellipse_styled(
+            &mut layer,
+            2.0,
+            2.0,
+            14.0,
+            14.0,
+            0.0,
+            1.0,
+            [0, 0, 0, 255],
+            [0, 0, 0, 0],
+            ShapeFillMode::Outline,
+            true,
+            None,
+            false,
+            &mut cache,
+        )
+        .is_none());
+        assert!(layer.pixels.is_all_clear());
+
+        let mut rect = Layer::new(32, 32, "rect-outline-only");
+        draw_rect_styled(
+            &mut rect,
+            4.0,
+            4.0,
+            28.0,
+            28.0,
+            1.0,
+            1.0,
+            [0, 0, 0, 255],
+            [0, 0, 0, 0],
+            ShapeFillMode::Outline,
+            true,
+            None,
+            false,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(rect.pixel_premul(16, 16)[3], 0);
+        assert!(rect.pixel_premul(4, 16)[3] > 0);
+        assert!(rect.pixel_premul(16, 4)[3] > 0);
+        assert!(rect.pixel_premul(27, 16)[3] > 0);
+        assert!(rect.pixel_premul(16, 27)[3] > 0);
+    }
+
+    #[test]
+    fn sample_source_length_mismatch_is_rejected() {
+        let mut layer = Layer::new(4, 4, "sample-mismatch");
+        layer.pixels.fill_color([10, 20, 30, 255]);
+        let before = layer.pixels.clone();
+        let mut scratch = FillScratch::default();
+        let bad = [0u8; 12];
+        assert!(flood_fill_with_options(
+            &mut layer,
+            (1, 1),
+            [255, 0, 0, 255],
+            0,
+            true,
+            Some(&bad),
+            None,
+            false,
+            &mut scratch,
+        )
+        .is_none());
+        assert_eq!(layer.pixels, before);
+        let (mask, bbox) = flood_select_with_options(&layer, 1, 1, 0, true, Some(&bad));
+        assert!(bbox.is_none());
+        assert!(mask.tight_bbox().is_none());
     }
 }
