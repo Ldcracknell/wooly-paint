@@ -12,7 +12,7 @@ resvg = { version = "0.44", default-features = false }
 winresource = { version = "0.1", default-features = false }
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wayland", "web_screen_reader", "wgpu", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "system_fonts", "wayland", "web_screen_reader", "wgpu", "x11"] }
 egui = "0.38.1"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 arboard = "3.7.0"
@@ -35,6 +35,10 @@ tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["wgpu"] }
+# Test-only: egui_kittest harnesses panic on missing glyphs and several tests build
+# bare egui::Context::default() without install_fonts; keep egui's bundled fonts in
+# test builds while release builds omit them (eframe's default_fonts feature is off).
+egui = { version = "0.38.1", features = ["default_fonts"] }
 tar = { version = "0.4", default-features = false }
 
 [profile.release]
