@@ -904,7 +904,9 @@ fn composite_doc_tiles(layers: &[Layer], width: u32, height: u32) -> Vec<Tile> {
     let cols = (width as usize).div_ceil(SIDE);
     let rows = (height as usize).div_ceil(SIDE);
     let count = cols * rows;
-    let make = |i: usize| -> Tile {
+    let row_bytes = width as usize * 4;
+    let active = composite::ActiveLayers::new(layers);
+    let make = |i: usize, row_buf: &mut Vec<u8>| -> Tile {
         let tx = i % cols;
         let ty = i / cols;
         let tile_w = (width as usize - tx * SIDE).min(SIDE);
@@ -934,18 +936,26 @@ fn composite_doc_tiles(layers: &[Layer], width: u32, height: u32) -> Vec<Tile> {
             }
         }
         let mut tile = [0u8; TILE_BYTES];
-        for layer in layers {
-            if !layer.visible || layer.opacity <= 0.0 || layer.pixels.is_clear(i) {
-                continue;
-            }
-            blend_layer_premul(&mut tile, layer.pixels.tile(i), layer.opacity, layer.blend);
-        }
+        active.composite_tile_band_into(
+            &mut tile,
+            row_buf,
+            width,
+            height,
+            tx * SIDE,
+            ty * SIDE,
+            tile_h,
+            tile_w,
+        );
         classify_result_tile(tile, tile_w, tile_h)
     };
     if count >= 8 {
-        (0..count).into_par_iter().map(make).collect()
+        (0..count)
+            .into_par_iter()
+            .map_init(|| vec![0u8; row_bytes], |row_buf, i| make(i, row_buf))
+            .collect()
     } else {
-        (0..count).map(make).collect()
+        let mut row_buf = vec![0u8; row_bytes];
+        (0..count).map(|i| make(i, &mut row_buf)).collect()
     }
 }
 
@@ -3705,6 +3715,268 @@ mod tests {
         assert_eq!(doc.composite(), before);
     }
 
+    fn c4_pattern_layer(w: u32, h: u32, seed: usize) -> Layer {
+        let mut layer = Layer::new(w, h, format!("P{seed}"));
+        c4_fill_pattern(&mut layer.pixels, w, h, seed);
+        layer
+    }
+
+    #[test]
+    fn flatten_visible_banded_matches_composite_reference() {
+        for (w, h) in [
+            (1u32, 1u32),
+            (7, 5),
+            (64, 64),
+            (65, 65),
+            (130, 130),
+            (200, 200),
+            (300, 300),
+        ] {
+            let mut doc = Document::new(w, h);
+            doc.layers[0] = c4_pattern_layer(w, h, 1);
+            doc.layers[0].opacity = 0.8;
+            doc.add_layer();
+            doc.layers[1] = c4_pattern_layer(w, h, 2);
+            doc.layers[1].blend = BlendMode::Multiply;
+            doc.layers[1].opacity = 0.6;
+            doc.add_layer();
+            doc.layers[2] = c4_pattern_layer(w, h, 3);
+            doc.layers[2].blend = BlendMode::Screen;
+            doc.layers[2].opacity = 0.5;
+            doc.add_layer();
+            doc.layers[3] = c4_pattern_layer(w, h, 4);
+            doc.layers[3].visible = false;
+            doc.active_layer = 2;
+            let before = doc.composite();
+            assert!(doc.flatten_visible());
+            assert_eq!(doc.layers.len(), 1);
+            assert_eq!(doc.layers[0].name, "Background");
+            assert_eq!(doc.active_layer, 0);
+            assert_eq!(doc.layers[0].opacity, 1.0);
+            assert_eq!(doc.layers[0].blend, BlendMode::Normal);
+            assert!(doc.layers[0].visible);
+            let mut raw = vec![0u8; doc.layers[0].pixels.len()];
+            doc.layers[0].pixels.read_into(0, &mut raw);
+            assert_eq!(raw, before, "flatten w={w} h={h}");
+            assert_eq!(doc.composite(), before, "flatten composite w={w} h={h}");
+        }
+    }
+
+    #[test]
+    fn merge_visible_banded_matches_composite_reference() {
+        for (w, h) in [
+            (1u32, 1u32),
+            (7, 5),
+            (64, 64),
+            (65, 65),
+            (130, 130),
+            (200, 200),
+            (300, 300),
+        ] {
+            let mut doc = Document::new(w, h);
+            doc.layers[0] = c4_pattern_layer(w, h, 1);
+            doc.layers[0].opacity = 0.9;
+            doc.add_layer();
+            doc.layers[1] = c4_pattern_layer(w, h, 2);
+            doc.layers[1].visible = false;
+            doc.layers[1].name = "HiddenA".into();
+            doc.add_layer();
+            doc.layers[2] = c4_pattern_layer(w, h, 3);
+            doc.layers[2].blend = BlendMode::Overlay;
+            doc.layers[2].opacity = 0.7;
+            doc.add_layer();
+            doc.layers[3] = c4_pattern_layer(w, h, 4);
+            doc.layers[3].blend = BlendMode::Add;
+            doc.layers[3].opacity = 0.4;
+            doc.add_layer();
+            doc.layers[4] = c4_pattern_layer(w, h, 5);
+            doc.layers[4].visible = false;
+            doc.layers[4].name = "HiddenB".into();
+            doc.active_layer = 2;
+            let before = doc.composite();
+            assert!(doc.merge_visible());
+            assert_eq!(doc.layers.len(), 3);
+            assert_eq!(doc.layers[0].name, "Merged");
+            assert_eq!(doc.layers[1].name, "HiddenA");
+            assert_eq!(doc.layers[2].name, "HiddenB");
+            assert_eq!(doc.active_layer, 0);
+            let mut raw = vec![0u8; doc.layers[0].pixels.len()];
+            doc.layers[0].pixels.read_into(0, &mut raw);
+            assert_eq!(raw, before, "merge_visible w={w} h={h}");
+            assert_eq!(
+                doc.composite(),
+                before,
+                "merge_visible composite w={w} h={h}"
+            );
+        }
+    }
+
+    #[test]
+    fn flatten_merge_banded_all_blend_modes_match_composite() {
+        let (w, h) = (70u32, 70u32);
+        for (idx, mode) in BlendMode::ALL.into_iter().enumerate() {
+            let mut doc = Document::new(w, h);
+            doc.layers[0] = c4_pattern_layer(w, h, idx + 1);
+            doc.layers[0].opacity = 0.85;
+            doc.add_layer();
+            doc.layers[1] = c4_pattern_layer(w, h, idx + 11);
+            doc.layers[1].blend = mode;
+            doc.layers[1].opacity = 0.65;
+            let before = doc.composite();
+            let mut flat = doc.clone();
+            assert!(flat.flatten_visible());
+            let mut raw = vec![0u8; flat.layers[0].pixels.len()];
+            flat.layers[0].pixels.read_into(0, &mut raw);
+            assert_eq!(raw, before, "flatten mode={mode:?}");
+            let mut merged = doc.clone();
+            assert!(merged.merge_visible());
+            let mut raw = vec![0u8; merged.layers[0].pixels.len()];
+            merged.layers[0].pixels.read_into(0, &mut raw);
+            assert_eq!(raw, before, "merge_visible mode={mode:?}");
+        }
+    }
+
+    #[test]
+    fn composite_doc_tiles_matches_composite_and_tile_level_reference() {
+        for (w, h) in [
+            (1u32, 1u32),
+            (7, 5),
+            (64, 64),
+            (65, 65),
+            (130, 130),
+            (300, 300),
+        ] {
+            let mut layers = vec![
+                c4_pattern_layer(w, h, 1),
+                c4_pattern_layer(w, h, 2),
+                c4_pattern_layer(w, h, 3),
+            ];
+            layers[0].opacity = 0.8;
+            layers[1].blend = BlendMode::Multiply;
+            layers[1].opacity = 0.6;
+            layers[2].blend = BlendMode::SoftLight;
+            layers[2].opacity = 0.5;
+            let expected = composite_layers(w, h, &layers);
+            let new_pixels = LayerPixels::from_tiles(w, h, composite_doc_tiles(&layers, w, h));
+            let old_pixels =
+                LayerPixels::from_tiles(w, h, composite_doc_tiles_tile_level(&layers, w, h));
+            let mut new_raw = vec![0u8; new_pixels.len()];
+            new_pixels.read_into(0, &mut new_raw);
+            let mut old_raw = vec![0u8; old_pixels.len()];
+            old_pixels.read_into(0, &mut old_raw);
+            assert_eq!(new_raw, expected, "w={w} h={h}");
+            assert_eq!(old_raw, expected, "w={w} h={h}");
+            for i in 0..new_pixels.tile_count() {
+                assert_eq!(
+                    new_pixels.is_clear(i),
+                    old_pixels.is_clear(i),
+                    "clear sharing w={w} h={h} tile={i}"
+                );
+                assert_eq!(
+                    new_pixels.is_white(i),
+                    old_pixels.is_white(i),
+                    "white sharing w={w} h={h} tile={i}"
+                );
+                for layer in &layers {
+                    assert_eq!(
+                        new_pixels.same_tile(&layer.pixels, i),
+                        old_pixels.same_tile(&layer.pixels, i),
+                        "source sharing w={w} h={h} tile={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flatten_merge_banded_preserves_tile_sharing_and_drops_hidden_rgb() {
+        // White background + clear top layer: every tile shares the background tile.
+        let mut doc = Document::new(130, 130);
+        doc.add_layer();
+        let bg_pixels = doc.layers[0].pixels.clone();
+        let before = doc.composite();
+        assert!(doc.flatten_visible());
+        for i in 0..doc.layers[0].pixels.tile_count() {
+            assert!(
+                doc.layers[0].pixels.same_tile(&bg_pixels, i),
+                "tile {i} should share the background tile"
+            );
+        }
+        assert!(doc.layers[0].pixels.is_white(0));
+        assert_eq!(doc.composite(), before);
+
+        // Clear background + opaque Normal top layer: tiles share the top layer's tiles.
+        let mut doc = Document::new(130, 130);
+        doc.layers[0].pixels.fill_color([0, 0, 0, 0]);
+        doc.add_layer();
+        doc.layers[1].pixels.fill_color([10, 20, 30, 255]);
+        let top_pixels = doc.layers[1].pixels.clone();
+        let before = doc.composite();
+        assert!(doc.flatten_visible());
+        for i in 0..doc.layers[0].pixels.tile_count() {
+            assert!(
+                doc.layers[0].pixels.same_tile(&top_pixels, i),
+                "tile {i} should share the top layer tile"
+            );
+        }
+        assert_eq!(doc.composite(), before);
+
+        // Sparse content across bands: bands without blended tiles skip compositing,
+        // and untouched tiles keep sharing the white background tile.
+        let mut doc = Document::new(130, 130);
+        doc.add_layer();
+        let i = doc.layers[1].idx(5, 5);
+        doc.layers[1].pixels[i..i + 4].copy_from_slice(&[10, 20, 30, 255]);
+        let j = doc.layers[1].idx(129, 129);
+        doc.layers[1].pixels[j..j + 4].copy_from_slice(&[40, 50, 60, 128]);
+        let before = doc.composite();
+        assert!(doc.flatten_visible());
+        assert!(doc.layers[0].pixels.is_white(1), "middle band stays shared");
+        assert_eq!(doc.composite(), before);
+
+        // Hidden RGB is dropped rather than shared from the single contributor.
+        let mut doc = Document::new(130, 130);
+        doc.layers[0].pixels.fill_color([0, 0, 0, 0]);
+        doc.add_layer();
+        doc.layers[1] = c4_pattern_layer(130, 130, 9);
+        let top_pixels = doc.layers[1].pixels.clone();
+        let before = doc.composite();
+        assert!(doc.flatten_visible());
+        let mut raw = vec![0u8; doc.layers[0].pixels.len()];
+        doc.layers[0].pixels.read_into(0, &mut raw);
+        assert_eq!(raw, before);
+        assert!(
+            !doc.layers[0].pixels.same_tile(&top_pixels, 0),
+            "hidden-RGB tile must not be shared"
+        );
+        let hidden_rgb_px = (37 * 4) as usize;
+        assert_eq!(&raw[hidden_rgb_px..hidden_rgb_px + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn flatten_merge_banded_handles_empty_and_hidden_documents() {
+        let mut doc = Document::new(130, 130);
+        doc.layers[0].visible = false;
+        doc.add_layer();
+        doc.layers[1].visible = false;
+        doc.layers[1].pixels.fill_color([1, 2, 3, 255]);
+        assert!(!doc.merge_visible());
+        assert!(doc.flatten_visible());
+        assert_eq!(doc.layers.len(), 1);
+        assert!(doc.layers[0].visible);
+        assert!(doc.layers[0].pixels.is_all_clear());
+        assert!(doc.composite().iter().all(|&b| b == 0));
+
+        let mut doc = Document::new(130, 130);
+        doc.layers[0].pixels.fill_color([0, 0, 0, 0]);
+        doc.add_layer();
+        doc.layers[1].pixels.fill_color([0, 0, 0, 0]);
+        assert!(doc.merge_visible());
+        assert_eq!(doc.layers.len(), 1);
+        assert_eq!(doc.layers[0].name, "Merged");
+        assert!(doc.layers[0].pixels.is_all_clear());
+    }
+
     #[test]
     fn large_semi_transparent_png_save_roundtrips_parallel_unpremultiply() {
         let temp_dir = std::env::temp_dir().join(format!(
@@ -3916,5 +4188,176 @@ mod tests {
         let size = std::fs::metadata(&path).unwrap().len();
         println!("bench ora recovery save 4096 2 layers: {elapsed:?} size={size}");
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    fn c4_fill_pattern(pixels: &mut LayerPixels, w: u32, h: u32, seed: usize) {
+        let width = w as usize;
+        let height = h as usize;
+        let len = pixels.len();
+        let mut x = 0usize;
+        let mut y = 0usize;
+        pixels.edit(0..len, |_, slice| {
+            for px in slice.as_chunks_mut::<4>().0 {
+                let a = match (x / 37 + y / 41 + seed) % 5 {
+                    0 => 0,
+                    1 => 128,
+                    _ => 255,
+                };
+                px[0] = ((x * 7 + y * 3 + seed) & 0xff) as u8;
+                px[1] = ((x * 3 + y * 11 + seed) & 0xff) as u8;
+                px[2] = ((x ^ y) + seed) as u8;
+                px[3] = a;
+                x += 1;
+                if x == width {
+                    x = 0;
+                    y += 1;
+                }
+            }
+        });
+        debug_assert_eq!(y, height);
+    }
+
+    fn c4_bench_doc(w: u32, h: u32) -> Document {
+        let mut doc = Document::new(w, h);
+        doc.add_layer();
+        c4_fill_pattern(&mut doc.layers[1].pixels, w, h, 0);
+        doc.add_layer();
+        doc.layers[2].pixels.fill_color([10, 120, 200, 128]);
+        doc.layers[2].opacity = 0.6;
+        doc.layers[2].blend = BlendMode::Multiply;
+        doc.add_layer();
+        c4_fill_pattern(&mut doc.layers[3].pixels, w, h, 3);
+        doc.layers[3].opacity = 0.5;
+        doc.layers[3].blend = BlendMode::Screen;
+        doc
+    }
+
+    fn c4_print_mem(label: &str) {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if line.starts_with("VmHWM:") || line.starts_with("VmRSS:") {
+                    println!("C4 mem[{label}] {line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_c4_flatten_visible_4096() {
+        let doc = c4_bench_doc(4096, 4096);
+        c4_print_mem("after build");
+        for run in 0..3 {
+            let mut d = doc.clone();
+            let t = std::time::Instant::now();
+            assert!(d.flatten_visible());
+            println!(
+                "bench flatten_visible 4096 4-layer run {run}: {:?}",
+                t.elapsed()
+            );
+            std::hint::black_box(&d);
+            c4_print_mem("after flatten");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_c4_merge_visible_4096() {
+        let doc = c4_bench_doc(4096, 4096);
+        c4_print_mem("after build");
+        for run in 0..3 {
+            let mut d = doc.clone();
+            let t = std::time::Instant::now();
+            assert!(d.merge_visible());
+            println!(
+                "bench merge_visible 4096 4-layer run {run}: {:?}",
+                t.elapsed()
+            );
+            std::hint::black_box(&d);
+            c4_print_mem("after merge_visible");
+        }
+    }
+
+    fn composite_doc_tiles_tile_level(layers: &[Layer], width: u32, height: u32) -> Vec<Tile> {
+        let cols = (width as usize).div_ceil(SIDE);
+        let rows = (height as usize).div_ceil(SIDE);
+        let count = cols * rows;
+        let make = |i: usize| -> Tile {
+            let tx = i % cols;
+            let ty = i / cols;
+            let tile_w = (width as usize - tx * SIDE).min(SIDE);
+            let tile_h = (height as usize - ty * SIDE).min(SIDE);
+            let mut single: Option<&Layer> = None;
+            let mut contributors = 0usize;
+            for layer in layers {
+                if !layer.visible || layer.opacity <= 0.0 || layer.pixels.is_clear(i) {
+                    continue;
+                }
+                contributors += 1;
+                single = Some(layer);
+                if contributors > 1 {
+                    break;
+                }
+            }
+            if contributors == 0 {
+                return CLEAR.clone();
+            }
+            if contributors == 1 {
+                let layer = single.expect("single contributor");
+                if layer.opacity >= 1.0 && layer.blend == BlendMode::Normal {
+                    let tile = layer.pixels.tile(i);
+                    if layer.pixels.is_white(i) || !tile_has_hidden_rgb(tile) {
+                        return layer.pixels.tile_arc(i).clone();
+                    }
+                }
+            }
+            let mut tile = [0u8; TILE_BYTES];
+            for layer in layers {
+                if !layer.visible || layer.opacity <= 0.0 || layer.pixels.is_clear(i) {
+                    continue;
+                }
+                blend_layer_premul(&mut tile, layer.pixels.tile(i), layer.opacity, layer.blend);
+            }
+            classify_result_tile(tile, tile_w, tile_h)
+        };
+        if count >= 8 {
+            (0..count).into_par_iter().map(make).collect()
+        } else {
+            (0..count).map(make).collect()
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_c4_compare_4096() {
+        let doc = c4_bench_doc(4096, 4096);
+        c4_print_mem("after build");
+        let time = |label: &str, f: &dyn Fn() -> usize| {
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                let n = f();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(n);
+                if ms < best {
+                    best = ms;
+                }
+            }
+            println!("bench compare {label}: {best:.2} ms");
+        };
+        time("composite_layers", &|| {
+            composite_layers(doc.width, doc.height, &doc.layers).len()
+        });
+        time("tile_level", &|| {
+            composite_doc_tiles_tile_level(&doc.layers, doc.width, doc.height).len()
+        });
+        time("composite_doc_tiles", &|| {
+            composite_doc_tiles(&doc.layers, doc.width, doc.height).len()
+        });
+        time("flatten_visible", &|| {
+            let mut d = doc.clone();
+            d.flatten_visible();
+            d.layers.len()
+        });
     }
 }
