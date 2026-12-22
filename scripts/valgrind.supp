@@ -28,25 +28,11 @@
    obj:*wooly*paint*
 }
 
-# Fontconfig / Pango / HarfBuzz: exit-time font stack caches (main thread + Pango worker).
+# Fontconfig: exit-time font caches.
 {
-   wooly-fontconfig-fc-pattern-malloc
+   wooly-fontconfig-fc-pattern
    Memcheck:Leak
    match-leak-kinds: definite
-   fun:malloc
+   ...
    fun:FcPatternObjectInsertElt
-}
-{
-   wooly-fontconfig-fc-pattern-realloc
-   Memcheck:Leak
-   match-leak-kinds: definite
-   fun:realloc
-   fun:FcPatternObjectInsertElt
-}
-{
-   wooly-harfbuzz-hb-blob-calloc
-   Memcheck:Leak
-   match-leak-kinds: definite
-   fun:calloc
-   fun:hb_blob_create_from_file_or_fail
 }

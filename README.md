@@ -17,7 +17,7 @@ i have not read a single line of the code. mostly tested on arch, barely on wind
 - layers with opacity, blend modes, locks, merge, reorder
 - colour picker (hsv / rgb / hex), two colours on left and right click
 - palettes, with import / export of hex files
-- open png, jpg, webp, gif, bmp, ora. save as png or ora (ora keeps layers)
+- open png, jpg, webp, gif, bmp, ora. save as png, jpg, webp, bmp, gif or ora (ora keeps layers)
 - custom keybinds, pixel grid, rotate / flip canvas
 - GPU compositing option
 - checks github for updates
@@ -29,11 +29,11 @@ get the linux `.tar.gz` or windows `.zip` from [releases](https://github.com/Ldc
 ## build
 
 ```bash
-cargo build --release
+cargo build --release --locked
 ./target/release/wooly-paint
 ```
 
-on linux you need vulkan, wayland/x11 and libxkbcommon dev libs. `./scripts/install-desktop-user.sh` adds a menu entry.
+on linux you need rust 1.96+, a c compiler (gcc) and vulkan drivers (`mesa-vulkan-drivers` on debian/ubuntu); wayland/x11 and libxkbcommon are loaded at runtime. `./scripts/install-desktop-user.sh` adds a menu entry.
 
 ## credits
 
