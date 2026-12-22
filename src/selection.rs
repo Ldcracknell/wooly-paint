@@ -15,6 +15,34 @@ struct Span {
     value: u8,
 }
 
+fn row_gaps(
+    row: &[Span],
+    x0: usize,
+    x1: usize,
+    core_only: bool,
+    mut visit: impl FnMut(usize, usize),
+) {
+    let first = row.partition_point(|s| s.end <= x0);
+    let mut x = x0;
+    for span in &row[first..] {
+        if span.start >= x1 {
+            break;
+        }
+        if core_only && span.value != 1 {
+            continue;
+        }
+        let a = span.start.max(x0);
+        let b = span.end.min(x1);
+        if x < a {
+            visit(x, a);
+        }
+        x = b;
+    }
+    if x < x1 {
+        visit(x, x1);
+    }
+}
+
 impl RegionMask {
     pub(crate) fn new(width: usize, height: usize) -> Self {
         Self {
@@ -44,6 +72,7 @@ impl RegionMask {
         }
     }
 
+    #[inline]
     pub(crate) fn get(&self, x: usize, y: usize) -> u8 {
         let Some(row) = self.rows.get(&y) else {
             return 0;
@@ -53,6 +82,7 @@ impl RegionMask {
     }
 
     /// Return selected spans clipped to [x0, x1).
+    #[inline]
     pub(crate) fn spans(
         &self,
         y: usize,
@@ -75,21 +105,10 @@ impl RegionMask {
         x0: usize,
         x1: usize,
         core_only: bool,
-        mut visit: impl FnMut(usize, usize),
+        visit: impl FnMut(usize, usize),
     ) {
-        let mut x = x0;
-        for (a, b, value) in self.spans(y, x0, x1) {
-            if core_only && value != 1 {
-                continue;
-            }
-            if x < a {
-                visit(x, a);
-            }
-            x = b;
-        }
-        if x < x1 {
-            visit(x, x1);
-        }
+        let row = self.rows.get(&y).map_or(&[][..], Vec::as_slice);
+        row_gaps(row, x0, x1, core_only, visit);
     }
 
     pub(crate) fn size(&self) -> (usize, usize) {
@@ -195,7 +214,12 @@ fn selection_to_mask(sel: &Selection, doc_w: u32, doc_h: u32) -> RegionMask {
     mask
 }
 
-fn selection_from_mask(mask: RegionMask, doc_w: u32, doc_h: u32) -> Option<Selection> {
+fn selection_from_mask(
+    mask: RegionMask,
+    doc_w: u32,
+    doc_h: u32,
+    seed_color: Option<[u8; 4]>,
+) -> Option<Selection> {
     let tight = mask.tight_bbox()?;
     let outline = region_mask_outline_segments(&mask, doc_w, doc_h);
     Some(Selection::Region {
@@ -204,87 +228,160 @@ fn selection_from_mask(mask: RegionMask, doc_w: u32, doc_h: u32) -> Option<Selec
         mask: Arc::new(mask),
         tight_bbox: Some(tight),
         outline_segments: Arc::new(outline),
-        seed_color: None,
+        seed_color,
     })
 }
 
-fn mask_covers_document(mask: &RegionMask, doc_w: u32, doc_h: u32) -> bool {
-    if mask.size() != (doc_w as usize, doc_h as usize) {
-        return false;
-    }
-    for y in 0..doc_h as usize {
+fn mask_covers_rect(mask: &RegionMask, w: u32, h: u32) -> bool {
+    for y in 0..h as usize {
         let mut covered = 0usize;
-        for (a, b, _) in mask.spans(y, 0, doc_w as usize) {
+        for (a, b, _) in mask.spans(y, 0, w as usize) {
             if a != covered {
                 return false;
             }
             covered = b;
         }
-        if covered != doc_w as usize {
+        if covered != w as usize {
             return false;
         }
     }
     true
 }
 
-fn selection_is_full(sel: &Selection, doc_w: u32, doc_h: u32) -> bool {
+fn selection_seed_color(sel: &Selection) -> Option<[u8; 4]> {
+    match sel {
+        Selection::Region { seed_color, .. } => *seed_color,
+        Selection::Rect(..) => None,
+    }
+}
+
+fn region_matches_doc(sel: &Selection, doc_w: u32, doc_h: u32) -> bool {
+    match sel {
+        Selection::Region {
+            width,
+            height,
+            mask,
+            ..
+        } => {
+            *width == doc_w
+                && *height == doc_h
+                && mask.matches_size(doc_w as usize, doc_h as usize)
+                && !mask.is_empty()
+        }
+        Selection::Rect(..) => false,
+    }
+}
+
+fn selection_clipped_bbox(
+    sel: &Selection,
+    doc_w: u32,
+    doc_h: u32,
+) -> Option<(i32, i32, i32, i32)> {
     match sel {
         Selection::Rect(x, y, w, h) => {
-            *x <= 0
-                && *y <= 0
-                && x.saturating_add(*w) >= doc_w as i32
-                && y.saturating_add(*h) >= doc_h as i32
+            if *w <= 0 || *h <= 0 {
+                return None;
+            }
+            let (x0, x1) = clamp_doc_span(*x, x.saturating_add(*w), doc_w)?;
+            let y0 = (*y).max(0);
+            let y1 = y.saturating_add(*h).min(doc_h as i32).max(0);
+            (y0 < y1).then_some((x0 as i32, y0, (x1 - x0) as i32, y1 - y0))
         }
-        Selection::Region { .. } => mask_covers_document(&selection_to_mask(sel, doc_w, doc_h), doc_w, doc_h),
+        Selection::Region {
+            width,
+            height,
+            mask,
+            ..
+        } => {
+            if !mask.matches_size(*width as usize, *height as usize) {
+                return None;
+            }
+            let (x, y, w, h) = mask.tight_bbox()?;
+            let x0 = x.max(0);
+            let y0 = y.max(0);
+            let x1 = x.saturating_add(w).min(doc_w as i32);
+            let y1 = y.saturating_add(h).min(doc_h as i32);
+            (x0 < x1 && y0 < y1).then_some((x0, y0, x1 - x0, y1 - y0))
+        }
     }
 }
 
-fn insert_merged_runs(mask: &mut RegionMask, y: usize, runs: &[(usize, usize)]) {
-    for &(a, b) in runs {
-        if a < b {
-            mask.insert(y, a, b, 1);
-        }
-    }
+fn bboxes_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    let (ax, ay, aw, ah) = a;
+    let (bx, by, bw, bh) = b;
+    ax < bx.saturating_add(bw)
+        && bx < ax.saturating_add(aw)
+        && ay < by.saturating_add(bh)
+        && by < ay.saturating_add(ah)
 }
 
-fn union_runs(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut events: Vec<(usize, i32)> = Vec::with_capacity((a.len() + b.len()) * 2);
-    for &(s, e) in a.iter().chain(b.iter()) {
-        events.push((s, 1));
-        events.push((e, -1));
+fn push_valued_run(out: &mut Vec<(usize, usize, u8)>, a: usize, b: usize, value: u8) {
+    if a >= b {
+        return;
     }
-    events.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    for (x, delta) in events {
-        if depth == 0 && delta > 0 {
-            start = x;
+    if let Some(last) = out.last_mut() {
+        if last.1 == a && last.2 == value {
+            last.1 = b;
+            return;
         }
-        depth += delta;
-        if depth == 0 {
-            if start < x {
-                if let Some(last) = out.last_mut() {
-                    if last.1 == start {
-                        last.1 = x;
-                        continue;
-                    }
-                }
-                out.push((start, x));
+    }
+    out.push((a, b, value));
+}
+
+fn union_valued_runs(
+    a: &[(usize, usize, u8)],
+    b: &[(usize, usize, u8)],
+) -> Vec<(usize, usize, u8)> {
+    let mut events: Vec<(usize, i32, u8)> = Vec::with_capacity((a.len() + b.len()) * 2);
+    for &(s, e, value) in a.iter().chain(b.iter()) {
+        events.push((s, 1, value));
+        events.push((e, -1, value));
+    }
+    events.sort_unstable_by_key(|&(x, _, _)| x);
+    let mut out: Vec<(usize, usize, u8)> = Vec::new();
+    let mut core = 0i32;
+    let mut fringe = 0i32;
+    let mut prev_x = events[0].0;
+    let mut i = 0usize;
+    while i < events.len() {
+        let x = events[i].0;
+        if prev_x < x {
+            let value = if core > 0 {
+                1
+            } else if fringe > 0 {
+                2
+            } else {
+                0
+            };
+            if value != 0 {
+                push_valued_run(&mut out, prev_x, x, value);
             }
         }
+        while i < events.len() && events[i].0 == x {
+            let (_, delta, value) = events[i];
+            if value == 1 {
+                core += delta;
+            } else {
+                fringe += delta;
+            }
+            i += 1;
+        }
+        prev_x = x;
     }
     out
 }
 
-fn intersect_runs(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)> {
+fn intersect_valued_runs(
+    a: &[(usize, usize, u8)],
+    b: &[(usize, usize, u8)],
+) -> Vec<(usize, usize, u8)> {
     let mut out = Vec::new();
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
         let start = a[i].0.max(b[j].0);
         let end = a[i].1.min(b[j].1);
         if start < end {
-            out.push((start, end));
+            push_valued_run(&mut out, start, end, a[i].2.min(b[j].2));
         }
         if a[i].1 < b[j].1 {
             i += 1;
@@ -295,21 +392,24 @@ fn intersect_runs(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usi
     out
 }
 
-fn subtract_runs(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)> {
+fn subtract_valued_runs(
+    a: &[(usize, usize, u8)],
+    b: &[(usize, usize, u8)],
+) -> Vec<(usize, usize, u8)> {
     let mut out = Vec::new();
     let mut j = 0usize;
-    for &(mut start, end) in a {
+    for &(mut start, end, value) in a {
         while j < b.len() && b[j].1 <= start {
             j += 1;
         }
         let mut k = j;
         while start < end {
             if k >= b.len() || b[k].0 >= end {
-                out.push((start, end));
+                push_valued_run(&mut out, start, end, value);
                 break;
             }
             if start < b[k].0 {
-                out.push((start, b[k].0.min(end)));
+                push_valued_run(&mut out, start, b[k].0.min(end), value);
             }
             start = start.max(b[k].1);
             if b[k].1 <= start {
@@ -322,17 +422,11 @@ fn subtract_runs(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usiz
     out
 }
 
-fn row_runs(mask: &RegionMask, y: usize) -> Vec<(usize, usize)> {
+fn row_valued_runs(mask: &RegionMask, y: usize) -> Vec<(usize, usize, u8)> {
     let w = mask.size().0;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (a, b, _) in mask.spans(y, 0, w) {
-        if let Some(last) = runs.last_mut() {
-            if last.1 == a {
-                last.1 = b;
-                continue;
-            }
-        }
-        runs.push((a, b));
+    let mut runs: Vec<(usize, usize, u8)> = Vec::new();
+    for (a, b, value) in mask.spans(y, 0, w) {
+        push_valued_run(&mut runs, a, b, value);
     }
     runs
 }
@@ -365,23 +459,21 @@ fn combine_masks(
     let x0 = x0.max(0) as usize;
     let x1 = (x1 as usize).min(doc_w as usize);
     for y in y0.max(0) as usize..(y1 as usize).min(doc_h as usize) {
-        let er = row_runs(existing, y);
-        let ir = row_runs(incoming, y);
+        let er = row_valued_runs(existing, y);
+        let ir = row_valued_runs(incoming, y);
         let runs = match op {
             SelectionOp::Replace => ir,
-            SelectionOp::Add => union_runs(&er, &ir),
-            SelectionOp::Subtract => subtract_runs(&er, &ir),
-            SelectionOp::Intersect => intersect_runs(&er, &ir),
+            SelectionOp::Add => union_valued_runs(&er, &ir),
+            SelectionOp::Subtract => subtract_valued_runs(&er, &ir),
+            SelectionOp::Intersect => intersect_valued_runs(&er, &ir),
         };
-        let clipped: Vec<(usize, usize)> = runs
-            .into_iter()
-            .filter_map(|(a, b)| {
-                let a = a.max(x0);
-                let b = b.min(x1);
-                (a < b).then_some((a, b))
-            })
-            .collect();
-        insert_merged_runs(&mut out, y, &clipped);
+        for (a, b, value) in runs {
+            let a = a.max(x0);
+            let b = b.min(x1);
+            if a < b {
+                out.insert(y, a, b, value);
+            }
+        }
     }
     out
 }
@@ -401,21 +493,54 @@ fn ellipse_row_span(cx: f64, cy: f64, rx: f64, ry: f64, y: usize, doc_w: u32) ->
     clamp_doc_span(x0, x1, doc_w)
 }
 
-fn polygon_row_spans(points: &[(f64, f64)], y: usize, doc_w: u32) -> Vec<(usize, usize)> {
-    let py = y as f64 + 0.5;
-    let mut xs = Vec::new();
+struct PolygonEdge {
+    y_start: i64,
+    y_end: i64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+fn polygon_edges(points: &[(f64, f64)]) -> Vec<PolygonEdge> {
     let n = points.len();
+    let mut edges = Vec::with_capacity(n);
     for i in 0..n {
         let (x0, y0) = points[i];
         let (x1, y1) = points[(i + 1) % n];
-        if (y0 <= py && y1 > py) || (y1 <= py && y0 > py) {
-            let t = (py - y0) / (y1 - y0);
-            xs.push(x0 + t * (x1 - x0));
+        if y0 == y1 {
+            continue;
         }
+        let (y_low, y_high) = if y0 < y1 { (y0, y1) } else { (y1, y0) };
+        let y_start = (y_low - 0.5).ceil() as i64;
+        let y_end = (y_high - 0.5).ceil() as i64;
+        if y_end <= y_start {
+            continue;
+        }
+        edges.push(PolygonEdge {
+            y_start,
+            y_end,
+            x0,
+            y0,
+            x1,
+            y1,
+        });
+    }
+    edges.sort_unstable_by_key(|e| e.y_start);
+    edges
+}
+
+fn polygon_row_spans(edges: &[PolygonEdge], active: &[usize], y: usize, doc_w: u32) -> Vec<(usize, usize)> {
+    let py = y as f64 + 0.5;
+    let mut xs = Vec::with_capacity(active.len());
+    for &ei in active {
+        let e = &edges[ei];
+        let t = (py - e.y0) / (e.y1 - e.y0);
+        xs.push(e.x0 + t * (e.x1 - e.x0));
     }
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    for pair in xs.chunks_exact(2) {
+    for pair in xs.as_chunks::<2>().0 {
         let xa = pair[0];
         let xb = pair[1];
         if xb <= xa {
@@ -473,7 +598,7 @@ impl Selection {
                 mask.insert(y, a, b, 1);
             }
         }
-        selection_from_mask(mask, doc_w, doc_h)
+        selection_from_mask(mask, doc_w, doc_h, None)
     }
 
     pub fn from_polygon(points: &[(f64, f64)], doc_w: u32, doc_h: u32) -> Option<Selection> {
@@ -482,20 +607,34 @@ impl Selection {
         }
         let mut min_y = f64::INFINITY;
         let mut max_y = f64::NEG_INFINITY;
-        for &(_, y) in points {
+        for &(x, y) in points {
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
             min_y = min_y.min(y);
             max_y = max_y.max(y);
         }
-        if !min_y.is_finite() || !max_y.is_finite() {
-            return None;
-        }
         let y_start = (min_y.floor() as i32).max(0) as usize;
         let y_end = (max_y.ceil() as i32).min(doc_h as i32).max(0) as usize;
+        let edges = polygon_edges(points);
         let mut mask = RegionMask::new(doc_w as usize, doc_h as usize);
+        let mut active: Vec<usize> = Vec::new();
+        let mut next_edge = 0usize;
         for y in y_start..y_end {
-            insert_merged_runs(&mut mask, y, &polygon_row_spans(points, y, doc_w));
+            let yi = y as i64;
+            while next_edge < edges.len() && edges[next_edge].y_start <= yi {
+                active.push(next_edge);
+                next_edge += 1;
+            }
+            active.retain(|&ei| edges[ei].y_end > yi);
+            if active.is_empty() {
+                continue;
+            }
+            for (a, b) in polygon_row_spans(&edges, &active, y, doc_w) {
+                mask.insert(y, a, b, 1);
+            }
         }
-        selection_from_mask(mask, doc_w, doc_h)
+        selection_from_mask(mask, doc_w, doc_h, None)
     }
 
     pub fn invert(existing: Option<&Selection>, doc_w: u32, doc_h: u32) -> Option<Selection> {
@@ -505,17 +644,48 @@ impl Selection {
         let Some(existing) = existing else {
             return Some(Selection::Rect(0, 0, doc_w as i32, doc_h as i32));
         };
-        if selection_is_full(existing, doc_w, doc_h) {
-            return None;
-        }
-        let src = selection_to_mask(existing, doc_w, doc_h);
         let mut mask = RegionMask::new(doc_w as usize, doc_h as usize);
-        for y in 0..doc_h as usize {
-            src.gaps(y, 0, doc_w as usize, false, |a, b| {
-                mask.insert(y, a, b, 1);
-            });
+        match existing {
+            Selection::Rect(x, y, w, h) => {
+                if *x <= 0
+                    && *y <= 0
+                    && x.saturating_add(*w) >= doc_w as i32
+                    && y.saturating_add(*h) >= doc_h as i32
+                {
+                    return None;
+                }
+                let src = selection_to_mask(existing, doc_w, doc_h);
+                for y in 0..doc_h as usize {
+                    src.gaps(y, 0, doc_w as usize, false, |a, b| {
+                        mask.insert(y, a, b, 1);
+                    });
+                }
+            }
+            Selection::Region {
+                width,
+                height,
+                mask: src,
+                ..
+            } => {
+                if !src.matches_size(*width as usize, *height as usize) {
+                    for y in 0..doc_h as usize {
+                        mask.insert(y, 0, doc_w as usize, 1);
+                    }
+                    return selection_from_mask(mask, doc_w, doc_h, None);
+                }
+                if *width >= doc_w && *height >= doc_h && mask_covers_rect(src, doc_w, doc_h) {
+                    return None;
+                }
+                // Inverting selects the complement of the selected set: fringe pixels
+                // were selected, so they become unselected and the result has no fringe.
+                for y in 0..doc_h as usize {
+                    src.gaps(y, 0, doc_w as usize, false, |a, b| {
+                        mask.insert(y, a, b, 1);
+                    });
+                }
+            }
         }
-        selection_from_mask(mask, doc_w, doc_h)
+        selection_from_mask(mask, doc_w, doc_h, None)
     }
 
     pub fn combine(
@@ -528,32 +698,48 @@ impl Selection {
         if doc_w == 0 || doc_h == 0 {
             return None;
         }
+        let incoming_seed = selection_seed_color(&incoming);
+        let existing_seed = existing.and_then(selection_seed_color);
         match op {
             SelectionOp::Replace => {
+                if region_matches_doc(&incoming, doc_w, doc_h) {
+                    return Some(incoming);
+                }
                 let mask = selection_to_mask(&incoming, doc_w, doc_h);
-                selection_from_mask(mask, doc_w, doc_h)
+                selection_from_mask(mask, doc_w, doc_h, incoming_seed)
             }
             SelectionOp::Add => {
+                if existing.is_none() && region_matches_doc(&incoming, doc_w, doc_h) {
+                    return Some(incoming);
+                }
                 let incoming_mask = selection_to_mask(&incoming, doc_w, doc_h);
                 if incoming_mask.is_empty() {
-                    return existing.and_then(|sel| {
-                        selection_from_mask(selection_to_mask(sel, doc_w, doc_h), doc_w, doc_h)
-                    });
+                    return existing
+                        .filter(|sel| selection_clipped_bbox(sel, doc_w, doc_h).is_some())
+                        .cloned();
                 }
                 let Some(existing) = existing else {
-                    return selection_from_mask(incoming_mask, doc_w, doc_h);
+                    return selection_from_mask(incoming_mask, doc_w, doc_h, incoming_seed);
                 };
                 let existing_mask = selection_to_mask(existing, doc_w, doc_h);
                 selection_from_mask(
                     combine_masks(&existing_mask, &incoming_mask, SelectionOp::Add, doc_w, doc_h),
                     doc_w,
                     doc_h,
+                    existing_seed.or(incoming_seed),
                 )
             }
             SelectionOp::Subtract => {
                 let existing = existing?;
-                let existing_mask = selection_to_mask(existing, doc_w, doc_h);
+                let existing_bbox = selection_clipped_bbox(existing, doc_w, doc_h)?;
                 let incoming_mask = selection_to_mask(&incoming, doc_w, doc_h);
+                let Some(incoming_bbox) = incoming_mask.tight_bbox() else {
+                    return Some(existing.clone());
+                };
+                if !bboxes_overlap(existing_bbox, incoming_bbox) {
+                    return Some(existing.clone());
+                }
+                let existing_mask = selection_to_mask(existing, doc_w, doc_h);
                 selection_from_mask(
                     combine_masks(
                         &existing_mask,
@@ -564,12 +750,18 @@ impl Selection {
                     ),
                     doc_w,
                     doc_h,
+                    existing_seed,
                 )
             }
             SelectionOp::Intersect => {
                 let existing = existing?;
-                let existing_mask = selection_to_mask(existing, doc_w, doc_h);
+                let existing_bbox = selection_clipped_bbox(existing, doc_w, doc_h)?;
                 let incoming_mask = selection_to_mask(&incoming, doc_w, doc_h);
+                let incoming_bbox = incoming_mask.tight_bbox()?;
+                if !bboxes_overlap(existing_bbox, incoming_bbox) {
+                    return None;
+                }
+                let existing_mask = selection_to_mask(existing, doc_w, doc_h);
                 selection_from_mask(
                     combine_masks(
                         &existing_mask,
@@ -580,6 +772,7 @@ impl Selection {
                     ),
                     doc_w,
                     doc_h,
+                    existing_seed.or(incoming_seed),
                 )
             }
         }
@@ -607,6 +800,10 @@ impl Selection {
     }
 }
 
+/// Above this many spans, skip exact boundary tracing and return the tight bbox
+/// outline instead so fragmented selections do not allocate millions of segments.
+const MAX_OUTLINE_SPANS: usize = 65_536;
+
 /// Visit only occupied runs inside the tight bbox, including holes. Keep the
 /// original top/bottom/left/right segment order and merge across AA boundaries.
 pub fn region_mask_outline_segments(
@@ -617,11 +814,30 @@ pub fn region_mask_outline_segments(
     if !mask.matches_size(rw as usize, rh as usize) {
         return Vec::new();
     }
+    let span_count: usize = mask.rows.values().map(Vec::len).sum();
+    if span_count > MAX_OUTLINE_SPANS {
+        let Some((x, y, w, h)) = mask.tight_bbox() else {
+            return Vec::new();
+        };
+        let (x0, y0, x1, y1) = (x, y, x + w, y + h);
+        return vec![
+            (x0, y0, x1, y0),
+            (x0, y1, x1, y1),
+            (x0, y0, x0, y1),
+            (x1, y0, x1, y1),
+        ];
+    }
     let mut out = Vec::new();
     let mut bottom = Vec::new();
     let mut left = Vec::new();
     let mut right = Vec::new();
-    for (&y, row) in &mask.rows {
+    let mut rows = mask.rows.iter().peekable();
+    let mut prev_row: &[Span] = &[];
+    while let Some((&y, row)) = rows.next() {
+        let next_row: &[Span] = match rows.peek() {
+            Some(&(&ny, nr)) if ny == y + 1 => nr.as_slice(),
+            _ => &[],
+        };
         let mut spans = row.iter().peekable();
         while let Some(span) = spans.next() {
             let x0 = span.start;
@@ -631,15 +847,16 @@ pub fn region_mask_outline_segments(
             }
             let top_y = y as i32;
             let bottom_y = top_y + 1;
-            mask.gaps(y.wrapping_sub(1), x0, x1, false, |a, b| {
+            row_gaps(prev_row, x0, x1, false, |a, b| {
                 out.push((a as i32, top_y, b as i32, top_y));
             });
-            mask.gaps(y + 1, x0, x1, false, |a, b| {
+            row_gaps(next_row, x0, x1, false, |a, b| {
                 bottom.push((a as i32, bottom_y, b as i32, bottom_y));
             });
             left.push((x0 as i32, top_y));
             right.push((x1 as i32, top_y));
         }
+        prev_row = row.as_slice();
     }
     out.extend(bottom);
     for mut edges in [left, right] {
@@ -658,15 +875,15 @@ pub fn region_mask_outline_segments(
 
 /// Chain unordered boundary segments into closed polyline loops (preferring 90° turns at degree-4 vertices).
 pub fn chain_outline_loops(segments: &[RegionOutlineSegment]) -> Vec<Vec<(i32, i32)>> {
-    use std::collections::HashMap;
     if segments.is_empty() {
         return Vec::new();
     }
-    let mut adj: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    let mut adj: Vec<((i32, i32), usize)> = Vec::with_capacity(segments.len() * 2);
     for (i, &(x0, y0, x1, y1)) in segments.iter().enumerate() {
-        adj.entry((x0, y0)).or_default().push(i);
-        adj.entry((x1, y1)).or_default().push(i);
+        adj.push(((x0, y0), i));
+        adj.push(((x1, y1), i));
     }
+    adj.sort_unstable();
     let mut used = vec![false; segments.len()];
     let mut loops = Vec::new();
     for start_idx in 0..segments.len() {
@@ -680,13 +897,15 @@ pub fn chain_outline_loops(segments: &[RegionOutlineSegment]) -> Vec<Vec<(i32, i
         let mut cur = (x1, y1);
         let mut pts = vec![start, cur];
         while cur != start {
-            let Some(cands) = adj.get(&cur) else {
+            let lo = adj.partition_point(|&(v, _)| v < cur);
+            let hi = adj.partition_point(|&(v, _)| v <= cur);
+            if lo == hi {
                 break;
-            };
+            }
             let dir_x = (cur.0 - prev.0).signum();
             let dir_y = (cur.1 - prev.1).signum();
             let mut chosen: Option<(usize, (i32, i32))> = None;
-            for &si in cands {
+            for &(_, si) in &adj[lo..hi] {
                 if used[si] {
                     continue;
                 }
@@ -1014,5 +1233,385 @@ mod tests {
         let two_loops = chain_outline_loops(&two_segs);
         assert_eq!(two_loops.len(), 2);
         assert!(two_loops.iter().all(|l| l.first() == l.last() && l.len() == 5));
+    }
+
+    fn region_mask_value(sel: &Selection, x: usize, y: usize) -> u8 {
+        match sel {
+            Selection::Region { mask, .. } => mask.get(x, y),
+            Selection::Rect(..) => panic!("expected region"),
+        }
+    }
+
+    fn region_seed(sel: &Selection) -> Option<[u8; 4]> {
+        match sel {
+            Selection::Region { seed_color, .. } => *seed_color,
+            Selection::Rect(..) => None,
+        }
+    }
+
+    fn fringe_region(doc_w: u32, doc_h: u32, seed: Option<[u8; 4]>) -> Selection {
+        let mut mask = RegionMask::new(doc_w as usize, doc_h as usize);
+        mask.insert(1, 1, 3, 1);
+        mask.insert(1, 3, 4, 2);
+        mask.insert(2, 1, 2, 1);
+        mask.insert(2, 2, 4, 2);
+        selection_from_mask(mask, doc_w, doc_h, seed).unwrap()
+    }
+
+    #[test]
+    fn combine_preserves_fringe_values_and_seed_color() {
+        let seed = Some([255, 255, 255, 255]);
+        let existing = fringe_region(8, 8, seed);
+
+        let added = Selection::combine(
+            Some(&existing),
+            Selection::Rect(0, 0, 2, 4),
+            SelectionOp::Add,
+            8,
+            8,
+        )
+        .unwrap();
+        assert_eq!(region_seed(&added), seed);
+        assert_eq!(region_mask_value(&added, 0, 0), 1);
+        assert_eq!(region_mask_value(&added, 1, 1), 1);
+        assert_eq!(region_mask_value(&added, 3, 1), 2);
+        assert_eq!(region_mask_value(&added, 2, 2), 2);
+        assert_eq!(region_mask_value(&added, 3, 2), 2);
+
+        let subtracted = Selection::combine(
+            Some(&existing),
+            Selection::Rect(1, 1, 1, 1),
+            SelectionOp::Subtract,
+            8,
+            8,
+        )
+        .unwrap();
+        assert_eq!(region_seed(&subtracted), seed);
+        assert_eq!(region_mask_value(&subtracted, 1, 1), 0);
+        assert_eq!(region_mask_value(&subtracted, 2, 1), 1);
+        assert_eq!(region_mask_value(&subtracted, 3, 1), 2);
+
+        let intersected = Selection::combine(
+            Some(&existing),
+            Selection::Rect(0, 1, 4, 1),
+            SelectionOp::Intersect,
+            8,
+            8,
+        )
+        .unwrap();
+        assert_eq!(region_seed(&intersected), seed);
+        assert_eq!(region_mask_value(&intersected, 1, 1), 1);
+        assert_eq!(region_mask_value(&intersected, 3, 1), 1);
+        assert_eq!(region_mask_value(&intersected, 1, 2), 0);
+
+        let incoming_seed = Some([10, 20, 30, 255]);
+        let incoming = fringe_region(8, 8, incoming_seed);
+        let replaced =
+            Selection::combine(Some(&existing), incoming.clone(), SelectionOp::Replace, 8, 8)
+                .unwrap();
+        assert_eq!(region_seed(&replaced), incoming_seed);
+        assert_eq!(region_mask_value(&replaced, 3, 1), 2);
+
+        let from_rect = Selection::combine(
+            Some(&Selection::Rect(0, 0, 2, 2)),
+            incoming.clone(),
+            SelectionOp::Add,
+            8,
+            8,
+        )
+        .unwrap();
+        assert_eq!(region_seed(&from_rect), incoming_seed);
+        assert_eq!(region_mask_value(&from_rect, 3, 1), 2);
+
+        let rect_sub = Selection::combine(
+            Some(&existing),
+            Selection::Rect(0, 0, 1, 1),
+            SelectionOp::Subtract,
+            8,
+            8,
+        )
+        .unwrap();
+        assert_eq!(region_seed(&rect_sub), seed);
+
+        let other = fringe_region(8, 8, Some([1, 2, 3, 255]));
+        let intersected_two =
+            Selection::combine(Some(&existing), other, SelectionOp::Intersect, 8, 8).unwrap();
+        assert_eq!(region_seed(&intersected_two), seed);
+        assert_eq!(region_mask_value(&intersected_two, 3, 1), 2);
+    }
+
+    #[test]
+    fn combine_masks_preserves_values_for_multi_span_rows() {
+        let mut existing = RegionMask::new(12, 2);
+        existing.insert(0, 1, 3, 1);
+        existing.insert(0, 5, 8, 2);
+        existing.insert(0, 8, 10, 1);
+        let mut incoming = RegionMask::new(12, 2);
+        incoming.insert(0, 2, 6, 1);
+        incoming.insert(0, 7, 9, 2);
+
+        let spans = |mask: &RegionMask| mask.spans(0, 0, 12).collect::<Vec<_>>();
+        assert_eq!(
+            spans(&combine_masks(&existing, &incoming, SelectionOp::Add, 12, 2)),
+            vec![(1, 6, 1), (6, 8, 2), (8, 10, 1)]
+        );
+        assert_eq!(
+            spans(&combine_masks(
+                &existing,
+                &incoming,
+                SelectionOp::Intersect,
+                12,
+                2
+            )),
+            vec![(2, 3, 1), (5, 6, 1), (7, 8, 2), (8, 9, 1)]
+        );
+        assert_eq!(
+            spans(&combine_masks(
+                &existing,
+                &incoming,
+                SelectionOp::Subtract,
+                12,
+                2
+            )),
+            vec![(1, 2, 1), (6, 7, 2), (9, 10, 1)]
+        );
+        assert_eq!(
+            spans(&combine_masks(
+                &existing,
+                &incoming,
+                SelectionOp::Replace,
+                12,
+                2
+            )),
+            vec![(2, 6, 1), (7, 9, 2)]
+        );
+    }
+
+    #[test]
+    fn invert_region_drops_fringe_and_preserves_complement() {
+        let seed = Some([255, 255, 255, 255]);
+        let region = fringe_region(4, 3, seed);
+        let inv = Selection::invert(Some(&region), 4, 3).unwrap();
+        assert_eq!(region_seed(&inv), None);
+        assert!(!inv.contains_point(1.0, 1.0));
+        assert!(!inv.contains_point(3.0, 1.0));
+        assert!(!inv.contains_point(2.0, 2.0));
+        assert!(!inv.contains_point(3.0, 2.0));
+        assert!(inv.contains_point(0.0, 0.0));
+        assert!(inv.contains_point(0.0, 2.0));
+        if let Selection::Region { mask, .. } = &inv {
+            for y in 0..3 {
+                for (_, _, value) in mask.spans(y, 0, 4) {
+                    assert_eq!(value, 1);
+                }
+            }
+        } else {
+            panic!("expected region");
+        }
+        assert_eq!(selected_count(&inv), 12 - 6);
+
+        let mut full = RegionMask::new(4, 3);
+        for y in 0..3 {
+            full.insert(y, 0, 4, 1);
+        }
+        let full_sel = selection_from_mask(full, 4, 3, None).unwrap();
+        assert!(Selection::invert(Some(&full_sel), 4, 3).is_none());
+
+        let mut small = RegionMask::new(2, 2);
+        small.insert(0, 0, 1, 1);
+        let small_sel = selection_from_mask(small, 2, 2, None).unwrap();
+        let inv_small = Selection::invert(Some(&small_sel), 4, 3).unwrap();
+        assert!(!inv_small.contains_point(0.0, 0.0));
+        assert!(inv_small.contains_point(3.0, 2.0));
+        assert_eq!(selected_count(&inv_small), 11);
+    }
+
+    #[test]
+    fn chain_outline_loops_diagonal_touch_makes_separate_loops() {
+        let mut diag = RegionMask::new(4, 4);
+        diag.insert(1, 1, 2, 1);
+        diag.insert(2, 2, 3, 1);
+        let segs = region_mask_outline_segments(&diag, 4, 4);
+        assert_eq!(segs.len(), 8);
+        let loops = chain_outline_loops(&segs);
+        assert_eq!(loops.len(), 2);
+        for lp in &loops {
+            assert_eq!(lp.first(), lp.last());
+            assert_eq!(lp.len(), 5);
+        }
+    }
+
+    #[test]
+    fn outline_falls_back_to_bbox_for_fragmented_masks() {
+        let mut mask = RegionMask::new(512, 300);
+        for y in 0..300 {
+            for x in (0..512).step_by(2) {
+                mask.insert(y, x, x + 1, 1);
+            }
+        }
+        let span_count: usize = mask.rows.values().map(Vec::len).sum();
+        assert!(span_count > MAX_OUTLINE_SPANS);
+        let segs = region_mask_outline_segments(&mask, 512, 300);
+        assert_eq!(
+            segs,
+            vec![
+                (0, 0, 511, 0),
+                (0, 300, 511, 300),
+                (0, 0, 0, 300),
+                (511, 0, 511, 300)
+            ]
+        );
+        let loops = chain_outline_loops(&segs);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].len(), 5);
+    }
+
+    #[test]
+    fn from_polygon_many_points_matches_simple_polygon() {
+        let mut points = Vec::new();
+        let corners = [(1.0, 1.0), (7.0, 1.0), (7.0, 7.0), (1.0, 7.0)];
+        for i in 0..4 {
+            let (x0, y0) = corners[i];
+            let (x1, y1) = corners[(i + 1) % 4];
+            for step in 0..1000 {
+                let t = step as f64 / 1000.0;
+                points.push((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t));
+            }
+        }
+        let sel = Selection::from_polygon(&points, 8, 8).unwrap();
+        assert_eq!(selected_count(&sel), 36);
+        assert!(sel.contains_point(1.0, 1.0));
+        assert!(sel.contains_point(6.0, 6.0));
+        assert!(!sel.contains_point(0.0, 1.0));
+        assert!(!sel.contains_point(7.0, 7.0));
+        assert!(
+            Selection::from_polygon(&[(0.0, 0.0), (f64::NAN, 1.0), (1.0, 1.0)], 8, 8).is_none()
+        );
+    }
+
+    #[test]
+    fn ellipse_and_polygon_fractional_edges_clip_to_document() {
+        let ellipse = Selection::from_ellipse(0.5, 0.5, 7.5, 7.5, 8, 8).unwrap();
+        let (x, y, w, h) = ellipse.bounds().unwrap();
+        assert!(x >= 0 && y >= 0 && x + w <= 8 && y + h <= 8);
+        assert!(ellipse.contains_point(4.0, 4.0));
+        assert!(!ellipse.contains_point(0.0, 0.0));
+        assert!(!ellipse.contains_point(7.0, 7.0));
+
+        let poly = Selection::from_polygon(
+            &[(1.5, 1.5), (5.5, 1.5), (5.5, 5.5), (1.5, 5.5)],
+            8,
+            8,
+        )
+        .unwrap();
+        assert_eq!(selected_count(&poly), 20);
+        assert!(poly.contains_point(1.0, 1.0));
+        assert!(poly.contains_point(5.0, 4.0));
+        assert!(!poly.contains_point(0.0, 1.0));
+        assert!(!poly.contains_point(6.0, 1.0));
+        assert!(!poly.contains_point(1.0, 5.0));
+
+        let clipped =
+            Selection::from_polygon(&[(-0.5, -0.5), (8.5, 2.5), (2.5, 8.5)], 8, 8).unwrap();
+        let (x, y, w, h) = clipped.bounds().unwrap();
+        assert!(x >= 0 && y >= 0 && x + w <= 8 && y + h <= 8);
+        assert!(selected_count(&clipped) > 0);
+    }
+
+    #[test]
+    fn combine_short_circuits_noop_and_non_overlapping_ops() {
+        let seed = Some([255, 255, 255, 255]);
+        let existing = fringe_region(8, 8, seed);
+        let (mask_ptr, outline_ptr) = match &existing {
+            Selection::Region {
+                mask,
+                outline_segments,
+                ..
+            } => (Arc::as_ptr(mask), Arc::as_ptr(outline_segments)),
+            _ => panic!("expected region"),
+        };
+        let same_region = |sel: &Selection| match sel {
+            Selection::Region {
+                mask,
+                outline_segments,
+                ..
+            } => {
+                Arc::as_ptr(mask) == mask_ptr && Arc::as_ptr(outline_segments) == outline_ptr
+            }
+            _ => false,
+        };
+
+        let no_overlap_sub = Selection::combine(
+            Some(&existing),
+            Selection::Rect(6, 6, 2, 2),
+            SelectionOp::Subtract,
+            8,
+            8,
+        )
+        .unwrap();
+        assert!(same_region(&no_overlap_sub));
+        assert_eq!(region_seed(&no_overlap_sub), seed);
+
+        let empty_sub = Selection::combine(
+            Some(&existing),
+            Selection::Rect(0, 0, 0, 0),
+            SelectionOp::Subtract,
+            8,
+            8,
+        )
+        .unwrap();
+        assert!(same_region(&empty_sub));
+
+        let empty_add = Selection::combine(
+            Some(&existing),
+            Selection::Rect(0, 0, 0, 0),
+            SelectionOp::Add,
+            8,
+            8,
+        )
+        .unwrap();
+        assert!(same_region(&empty_add));
+
+        assert!(Selection::combine(
+            Some(&existing),
+            Selection::Rect(6, 6, 2, 2),
+            SelectionOp::Intersect,
+            8,
+            8
+        )
+        .is_none());
+
+        let incoming = fringe_region(8, 8, Some([1, 2, 3, 255]));
+        let incoming_mask_ptr = match &incoming {
+            Selection::Region { mask, .. } => Arc::as_ptr(mask),
+            _ => panic!("expected region"),
+        };
+        let replaced =
+            Selection::combine(Some(&existing), incoming, SelectionOp::Replace, 8, 8).unwrap();
+        match &replaced {
+            Selection::Region {
+                mask, seed_color, ..
+            } => {
+                assert_eq!(Arc::as_ptr(mask), incoming_mask_ptr);
+                assert_eq!(*seed_color, Some([1, 2, 3, 255]));
+            }
+            _ => panic!("expected region"),
+        }
+
+        let incoming2 = fringe_region(8, 8, Some([4, 5, 6, 255]));
+        let incoming2_mask_ptr = match &incoming2 {
+            Selection::Region { mask, .. } => Arc::as_ptr(mask),
+            _ => panic!("expected region"),
+        };
+        let added = Selection::combine(None, incoming2, SelectionOp::Add, 8, 8).unwrap();
+        match &added {
+            Selection::Region {
+                mask, seed_color, ..
+            } => {
+                assert_eq!(Arc::as_ptr(mask), incoming2_mask_ptr);
+                assert_eq!(*seed_color, Some([4, 5, 6, 255]));
+            }
+            _ => panic!("expected region"),
+        }
     }
 }
