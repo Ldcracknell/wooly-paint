@@ -189,7 +189,7 @@ fn windows_target() -> bool {
 /// Embed `src/assets/icon.ico` so the `.exe` has a shell icon when pinned or when the app is not running.
 fn embed_windows_exe_icon() {
     println!("cargo:rerun-if-changed=src/assets/icon.ico");
-    let mut res = winres::WindowsResource::new();
+    let mut res = winresource::WindowsResource::new();
     res.set_icon("src/assets/icon.ico");
     if let Err(e) = res.compile() {
         panic!(

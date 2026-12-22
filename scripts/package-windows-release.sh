@@ -10,14 +10,21 @@ if [[ ! -f "$EXE" ]]; then
   exit 1
 fi
 VER=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+if [[ -n "${GITHUB_REF_NAME:-}" && "$GITHUB_REF_NAME" == v* && "v${VER}" != "$GITHUB_REF_NAME" ]]; then
+  echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version v$VER" >&2
+  exit 1
+fi
 NAME="wooly-paint-${VER}-windows-x86_64"
 EXEDIR="dist/$NAME"
 rm -rf "$EXEDIR" "dist/${NAME}.zip"
-mkdir -p "$EXEDIR"
+mkdir -p "$EXEDIR/licenses"
 
 cp "$EXE" "$EXEDIR/"
 cp packaging/windows-portable.txt "$EXEDIR/README.txt"
 cp src/assets/icon.ico "$EXEDIR/" 2>/dev/null || true
+cp assets/fonts/LICENSE "$EXEDIR/licenses/fonts-LICENSE.txt"
+cp assets/cursors/THIRD_PARTY_NOTICES.txt "$EXEDIR/licenses/cursors-THIRD_PARTY_NOTICES.txt"
+cp assets/menu/THIRD_PARTY_NOTICES.txt "$EXEDIR/licenses/menu-THIRD_PARTY_NOTICES.txt"
 
 if command -v zip >/dev/null 2>&1; then
   (cd dist && zip -r -q "${NAME}.zip" "$NAME")

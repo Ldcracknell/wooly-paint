@@ -14,12 +14,13 @@ if [[ -z "$BIN" ]]; then
   fi
 fi
 
-if [[ ! -f "$BIN" ]]; then
-  echo "No binary found. Build first, or pass the path: $0 /path/to/wooly-paint" >&2
+if [[ ! -x "$BIN" ]]; then
+  echo "No executable binary found. Build first, or pass the path: $0 /path/to/wooly-paint" >&2
   exit 1
 fi
 
 BIN_DIR="$(cd "$(dirname "$BIN")" && pwd)"
+BIN="$BIN_DIR/$(basename "$BIN")"
 ICON_SRC=""
 if [[ -f "$ROOT/src/assets/icon.png" ]]; then
   ICON_SRC="$ROOT/src/assets/icon.png"

@@ -5,7 +5,8 @@ cd /src
 export CARGO_TERM_COLOR=always
 
 # eframe + wgpu + winit + rfd (Wayland file dialogs) + arboard (X11/Wayland clipboard)
-pacman -Sy --noconfirm --needed \
+# Full upgrade (-Syu): Arch does not support partial upgrades (-Sy) on a rolling base image.
+pacman -Syu --noconfirm --needed \
   base-devel pkgconf curl \
   libxkbcommon wayland libx11 libxcursor libxi \
   vulkan-icd-loader
@@ -16,7 +17,7 @@ fi
 # shellcheck source=/dev/null
 source "$HOME/.cargo/env"
 
-cargo build --verbose --release
+cargo build --verbose --release --locked
 bash ./scripts/package-linux-release.sh
 
 # Restore ownership on the mounted workspace so the host runner can read artifacts.
