@@ -16,7 +16,7 @@ i have not read a single line of the code. mostly tested on arch, barely on wind
 - selections: rectangle, ellipse, lasso, magic select. move / scale / rotate them, drawing stays inside them
 - layers with opacity, blend modes, locks, merge, reorder
 - colour picker (hsv / rgb / hex), two colours on left and right click
-- palettes, with import / export of hex files
+- palettes, with import / export of hex, gpl, ase and pal files
 - open png, jpg, webp, gif, bmp, ora. save as png, jpg, webp, bmp, gif or ora (ora keeps layers)
 - custom keybinds, pixel grid, rotate / flip canvas
 - GPU compositing option

@@ -24,8 +24,8 @@ Runtime on Arch (GPU + desktop integration)
   sudo pacman -S --needed libxkbcommon wayland libx11 libxcursor libxi vulkan-icd-loader mesa
 
 Other distributions need equivalent packages: Vulkan or Mesa/OpenGL drivers,
-Wayland and/or X11 client libraries, and libxkbcommon. File dialogs use rfd’s
-Wayland backend (no GTK required). Clipboard uses X11 or Wayland via arboard.
+Wayland and/or X11 client libraries, and libxkbcommon. File dialogs use
+xdg-desktop-portal (no GTK required). Clipboard uses X11 or Wayland via arboard.
 
 Build from source (Arch)
   Install the runtime packages above plus base-devel pkgconf, then run:
