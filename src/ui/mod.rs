@@ -13,6 +13,7 @@ mod widgets;
 pub use theme::{apply_theme, ThemeColors};
 
 use crate::assets_embed::{install_fonts, IconAtlas};
+use crate::document::pixels::LayerPixels;
 use crate::document::{Document, ScaleFilter};
 use crate::palette::parse_palette_bytes;
 use crate::recovery::RecoveryEntry;
@@ -340,6 +341,7 @@ impl WoolyApp {
         d.document_visual_revision = d.document_visual_revision.wrapping_add(1);
         d.layers_stack_revision = d.layers_stack_revision.wrapping_add(1);
         d.save_revision = d.save_revision.wrapping_add(1);
+        self.state.trim_global_history();
         true
     }
 
@@ -2203,6 +2205,7 @@ impl WoolyApp {
             tab_id: self.state.active_tab_id,
             was_modified: self.state.modified,
             before: layer.pixels.clone(),
+            preview: None,
         });
         self.modal = Some(modal);
     }
@@ -2210,20 +2213,32 @@ impl WoolyApp {
     fn preview_live_filter(
         &mut self,
         spec: LiveFilterSpec,
-        f: impl FnOnce(&mut crate::document::Layer, Option<&Selection>) -> Option<DirtyRect>,
+        f: impl FnOnce(&LayerPixels, &mut LayerPixels, bool, Option<&Selection>) -> Option<DirtyRect>,
     ) {
-        let Some(backup) = self.state.live_filter_backup.as_ref() else {
-            return;
-        };
-        let idx = backup.layer_index;
-        let before = backup.before.clone();
         let prev_bounds = self.live_filter_preview_bounds;
-        let clip = self.state.selection.as_ref();
-        let Some(layer) = self.state.doc.layers.get_mut(idx) else {
-            return;
+        let (idx, bounds) = {
+            let Some(backup) = self.state.live_filter_backup.as_mut() else {
+                return;
+            };
+            let idx = backup.layer_index;
+            let clip = self.state.selection.as_ref();
+            let Some(layer) = self.state.doc.layers.get_mut(idx) else {
+                return;
+            };
+            let alpha_lock = layer.alpha_lock;
+            if backup.preview.is_none() {
+                let mut preview = backup.before.clone();
+                preview.detach_directory();
+                backup.preview = Some(preview);
+            }
+            let preview = backup.preview.as_mut().expect("preview initialized");
+            // Drop the layer's reference to the previous preview directory so the
+            // preview buffer is uniquely owned while the filter writes into it.
+            layer.pixels = backup.before.clone();
+            let bounds = f(&backup.before, preview, alpha_lock, clip);
+            layer.pixels = preview.clone();
+            (idx, bounds)
         };
-        layer.pixels = before;
-        let bounds = f(layer, clip);
         self.state.modified = true;
         self.live_filter_preview_spec = Some(spec);
         self.live_filter_preview_applied = true;
@@ -2238,7 +2253,7 @@ impl WoolyApp {
     fn commit_live_filter(
         &mut self,
         spec: LiveFilterSpec,
-        f: impl FnOnce(&mut crate::document::Layer, Option<&Selection>) -> Option<DirtyRect>,
+        f: impl FnOnce(&LayerPixels, &mut LayerPixels, bool, Option<&Selection>) -> Option<DirtyRect>,
     ) {
         self.modal = None;
         let reuse = self.live_filter_preview_applied
@@ -2246,23 +2261,44 @@ impl WoolyApp {
         self.live_filter_preview_spec = None;
         self.live_filter_preview_bounds = None;
         self.live_filter_preview_applied = false;
-        let Some(backup) = self.state.live_filter_backup.take() else {
+        let Some(mut backup) = self.state.live_filter_backup.take() else {
             return;
         };
         let idx = backup.layer_index;
         let clip = self.state.selection.as_ref();
-        let Some(layer) = self.state.doc.layers.get_mut(idx) else {
+        let alpha_lock = self
+            .state
+            .doc
+            .layers
+            .get(idx)
+            .is_some_and(|layer| layer.alpha_lock);
+        if let Some(layer) = self.state.doc.layers.get_mut(idx) {
+            layer.pixels = backup.before.clone();
+        }
+        if !reuse || backup.preview.is_none() {
+            if backup.preview.is_none() {
+                let mut preview = backup.before.clone();
+                preview.detach_directory();
+                backup.preview = Some(preview);
+            } else if let Some(preview) = backup.preview.as_mut() {
+                preview.share_tiles_from(&backup.before);
+            }
+            let preview = backup.preview.as_mut().expect("preview initialized");
+            let _ = f(&backup.before, preview, alpha_lock, clip);
+        }
+        let Some(mut preview) = backup.preview else {
+            self.state.modified = backup.was_modified;
+            self.state.bump_layer_pixels(idx);
             return;
         };
-        if !reuse {
-            layer.pixels = backup.before.clone();
-            let _ = f(layer, clip);
-        }
-        if let Some(bounds) = self
+        let committed = self
             .state
             .history
-            .commit_pixels(idx, &backup.before, &mut layer.pixels)
-        {
+            .commit_pixels(idx, &backup.before, &mut preview);
+        if let Some(bounds) = committed {
+            if let Some(layer) = self.state.doc.layers.get_mut(idx) {
+                layer.pixels = preview;
+            }
             self.state.finish_history_mutation();
             self.state.bump_layer_pixels_bounds(idx, bounds);
             self.state.add_stroke_dirty_rect(Some(bounds));
@@ -2949,9 +2985,9 @@ impl WoolyApp {
                         brightness,
                         contrast,
                     },
-                    |layer, clip| {
-                        crate::document::filters::adjust_brightness_contrast(
-                            layer, brightness, contrast, clip,
+                    |src, dst, _alpha_lock, clip| {
+                        crate::document::filters::adjust_brightness_contrast_from(
+                            src, dst, brightness, contrast, clip,
                         )
                     },
                 );
@@ -2965,9 +3001,9 @@ impl WoolyApp {
                         brightness,
                         contrast,
                     },
-                    |layer, clip| {
-                        crate::document::filters::adjust_brightness_contrast(
-                            layer, brightness, contrast, clip,
+                    |src, dst, _alpha_lock, clip| {
+                        crate::document::filters::adjust_brightness_contrast_from(
+                            src, dst, brightness, contrast, clip,
                         )
                     },
                 );
@@ -2983,9 +3019,9 @@ impl WoolyApp {
                         saturation,
                         lightness,
                     },
-                    |layer, clip| {
-                        crate::document::filters::adjust_hsl(
-                            layer, hue, saturation, lightness, clip,
+                    |src, dst, _alpha_lock, clip| {
+                        crate::document::filters::adjust_hsl_from(
+                            src, dst, hue, saturation, lightness, clip,
                         )
                     },
                 );
@@ -3001,22 +3037,32 @@ impl WoolyApp {
                         saturation,
                         lightness,
                     },
-                    |layer, clip| {
-                        crate::document::filters::adjust_hsl(
-                            layer, hue, saturation, lightness, clip,
+                    |src, dst, _alpha_lock, clip| {
+                        crate::document::filters::adjust_hsl_from(
+                            src, dst, hue, saturation, lightness, clip,
                         )
                     },
                 );
             }
             DialogOutcome::PreviewGaussianBlur { radius } => {
-                self.preview_live_filter(LiveFilterSpec::GaussianBlur { radius }, |layer, clip| {
-                    crate::document::filters::gaussian_blur(layer, radius, clip)
-                });
+                self.preview_live_filter(
+                    LiveFilterSpec::GaussianBlur { radius },
+                    |src, dst, alpha_lock, clip| {
+                        crate::document::filters::gaussian_blur_from(
+                            src, dst, alpha_lock, radius, clip,
+                        )
+                    },
+                );
             }
             DialogOutcome::ApplyGaussianBlur { radius } => {
-                self.commit_live_filter(LiveFilterSpec::GaussianBlur { radius }, |layer, clip| {
-                    crate::document::filters::gaussian_blur(layer, radius, clip)
-                });
+                self.commit_live_filter(
+                    LiveFilterSpec::GaussianBlur { radius },
+                    |src, dst, alpha_lock, clip| {
+                        crate::document::filters::gaussian_blur_from(
+                            src, dst, alpha_lock, radius, clip,
+                        )
+                    },
+                );
             }
             DialogOutcome::CancelLiveFilter => {
                 self.cancel_live_filter();
@@ -5528,14 +5574,18 @@ mod visual_tests {
             brightness: 25.0,
             contrast: 10.0,
         };
-        app.preview_live_filter(spec, |layer, clip| {
-            crate::document::filters::adjust_brightness_contrast(layer, 25.0, 10.0, clip)
+        app.preview_live_filter(spec, |src, dst, _alpha_lock, clip| {
+            crate::document::filters::adjust_brightness_contrast_from(
+                src, dst, 25.0, 10.0, clip,
+            )
         });
         let mut reference = crate::document::Layer::new(16, 16, "ref");
         reference.pixels = before;
         crate::document::filters::adjust_brightness_contrast(&mut reference, 25.0, 10.0, None);
         assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
-        app.commit_live_filter(spec, |_, _| panic!("commit must reuse the previewed pixels"));
+        app.commit_live_filter(spec, |_, _, _, _| {
+            panic!("commit must reuse the previewed pixels")
+        });
         assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
         assert!(app.state.history.can_undo());
     }
@@ -5557,7 +5607,11 @@ mod visual_tests {
                 brightness: 30.0,
                 contrast: 0.0,
             },
-            |layer, clip| crate::document::filters::adjust_brightness_contrast(layer, 30.0, 0.0, clip),
+            |src, dst, _alpha_lock, clip| {
+                crate::document::filters::adjust_brightness_contrast_from(
+                    src, dst, 30.0, 0.0, clip,
+                )
+            },
         );
         assert_ne!(app.state.doc.layers[0].pixels, before);
         assert!(app.state.modified);
@@ -5587,9 +5641,11 @@ mod visual_tests {
             brightness: 15.0,
             contrast: 0.0,
         };
-        app.commit_live_filter(spec, |layer, clip| {
+        app.commit_live_filter(spec, |src, dst, _alpha_lock, clip| {
             calls += 1;
-            crate::document::filters::adjust_brightness_contrast(layer, 15.0, 0.0, clip)
+            crate::document::filters::adjust_brightness_contrast_from(
+                src, dst, 15.0, 0.0, clip,
+            )
         });
         assert_eq!(calls, 1);
         let mut reference = crate::document::Layer::new(16, 16, "ref");
@@ -5609,7 +5665,11 @@ mod visual_tests {
                 brightness: 10.0,
                 contrast: 0.0,
             },
-            |layer, clip| crate::document::filters::adjust_brightness_contrast(layer, 10.0, 0.0, clip),
+            |src, dst, _alpha_lock, clip| {
+                crate::document::filters::adjust_brightness_contrast_from(
+                    src, dst, 10.0, 0.0, clip,
+                )
+            },
         );
         let mut calls = 0;
         app.commit_live_filter(
@@ -5617,9 +5677,11 @@ mod visual_tests {
                 brightness: 20.0,
                 contrast: 0.0,
             },
-            |layer, clip| {
+            |src, dst, _alpha_lock, clip| {
                 calls += 1;
-                crate::document::filters::adjust_brightness_contrast(layer, 20.0, 0.0, clip)
+                crate::document::filters::adjust_brightness_contrast_from(
+                    src, dst, 20.0, 0.0, clip,
+                )
             },
         );
         assert_eq!(calls, 1);
@@ -5657,11 +5719,11 @@ mod visual_tests {
             brightness: 1.0,
             contrast: 0.0,
         };
-        app.preview_live_filter(spec, |_, _| Some((0, 0, 4, 4)));
+        app.preview_live_filter(spec, |_, _, _, _| Some((0, 0, 4, 4)));
         assert_eq!(app.state.stroke_dirty_rect, Some((0, 0, 4, 4)));
         app.state.take_stroke_dirty_rect();
         let rev = app.state.document_visual_revision;
-        app.preview_live_filter(spec, |_, _| Some((10, 10, 4, 4)));
+        app.preview_live_filter(spec, |_, _, _, _| Some((10, 10, 4, 4)));
         assert_eq!(
             app.state.change_since(rev),
             crate::state::VisualChange::Pixels {
@@ -5673,7 +5735,7 @@ mod visual_tests {
         app.state.take_stroke_dirty_rect();
 
         let rev = app.state.document_visual_revision;
-        app.preview_live_filter(spec, |_, _| None);
+        app.preview_live_filter(spec, |_, _, _, _| None);
         assert_eq!(
             app.state.change_since(rev),
             crate::state::VisualChange::Pixels {
@@ -5683,10 +5745,260 @@ mod visual_tests {
         );
         app.state.take_stroke_dirty_rect();
         let rev = app.state.document_visual_revision;
-        app.preview_live_filter(spec, |_, _| None);
+        app.preview_live_filter(spec, |_, _, _, _| None);
         assert_eq!(app.state.document_visual_revision, rev);
         assert!(app.state.stroke_dirty_rect.is_none());
         assert!(app.state.modified);
+    }
+
+    #[test]
+    fn live_filter_preview_reuses_owned_buffer_and_matches_commit_and_cancel() {
+        let mut state = AppState::new();
+        state.doc = Document::new(131, 69);
+        let len = state.doc.layers[0].pixels.len();
+        let mut raw = vec![0u8; len];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(5);
+        }
+        state.doc.layers[0].pixels.copy_from_slice(&raw);
+        state.selection = Some(Selection::Rect(13, 9, 71, 43));
+        let before = state.doc.layers[0].pixels.clone();
+        let mut app = WoolyApp::new_for_test(state);
+        app.open_live_filter(ModalDialog::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+            last_applied: (0.0, 0.0),
+        });
+        assert!(app
+            .state
+            .live_filter_backup
+            .as_ref()
+            .unwrap()
+            .preview
+            .is_none());
+        let spec = LiveFilterSpec::BrightnessContrast {
+            brightness: 20.0,
+            contrast: 10.0,
+        };
+        app.preview_live_filter(spec, |src, dst, _alpha_lock, clip| {
+            crate::document::filters::adjust_brightness_contrast_from(
+                src, dst, 20.0, 10.0, clip,
+            )
+        });
+        let preview_ptrs = {
+            let backup = app.state.live_filter_backup.as_ref().unwrap();
+            let preview = backup.preview.as_ref().unwrap();
+            assert!(!preview.same_tile(&backup.before, 0));
+            preview.tile_ptrs()
+        };
+        let mut reference = crate::document::Layer::new(131, 69, "ref");
+        reference.pixels = before.clone();
+        crate::document::filters::adjust_brightness_contrast(
+            &mut reference,
+            20.0,
+            10.0,
+            Some(&Selection::Rect(13, 9, 71, 43)),
+        );
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+        assert_eq!(
+            &app.state.doc.layers[0].pixels,
+            app.state
+                .live_filter_backup
+                .as_ref()
+                .unwrap()
+                .preview
+                .as_ref()
+                .unwrap()
+        );
+
+        let spec2 = LiveFilterSpec::BrightnessContrast {
+            brightness: 35.0,
+            contrast: 0.0,
+        };
+        app.preview_live_filter(spec2, |src, dst, _alpha_lock, clip| {
+            crate::document::filters::adjust_brightness_contrast_from(
+                src, dst, 35.0, 0.0, clip,
+            )
+        });
+        assert_eq!(
+            app.state
+                .live_filter_backup
+                .as_ref()
+                .unwrap()
+                .preview
+                .as_ref()
+                .unwrap()
+                .tile_ptrs(),
+            preview_ptrs,
+            "preview ticks must overwrite preview tiles in place"
+        );
+        let mut reference2 = crate::document::Layer::new(131, 69, "ref");
+        reference2.pixels = before.clone();
+        crate::document::filters::adjust_brightness_contrast(
+            &mut reference2,
+            35.0,
+            0.0,
+            Some(&Selection::Rect(13, 9, 71, 43)),
+        );
+        assert_eq!(app.state.doc.layers[0].pixels, reference2.pixels);
+
+        let spec0 = LiveFilterSpec::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+        };
+        app.preview_live_filter(spec0, |src, dst, _alpha_lock, clip| {
+            crate::document::filters::adjust_brightness_contrast_from(
+                src, dst, 0.0, 0.0, clip,
+            )
+        });
+        assert_eq!(app.state.doc.layers[0].pixels, before);
+
+        app.preview_live_filter(spec2, |src, dst, _alpha_lock, clip| {
+            crate::document::filters::adjust_brightness_contrast_from(
+                src, dst, 35.0, 0.0, clip,
+            )
+        });
+        app.commit_live_filter(spec2, |_, _, _, _| {
+            panic!("commit must reuse the previewed pixels")
+        });
+        assert_eq!(app.state.doc.layers[0].pixels, reference2.pixels);
+        assert!(app.state.history.can_undo());
+        assert!(app.state.live_filter_backup.is_none());
+        assert!(app.state.undo());
+        assert_eq!(app.state.doc.layers[0].pixels, before);
+
+        app.state.doc.layers[0].pixels = before.clone();
+        app.state.modified = false;
+        app.open_live_filter(ModalDialog::GaussianBlur {
+            radius: 0.0,
+            last_applied: 0.0,
+        });
+        let blur_spec = LiveFilterSpec::GaussianBlur { radius: 2.0 };
+        app.preview_live_filter(blur_spec, |src, dst, alpha_lock, clip| {
+            crate::document::filters::gaussian_blur_from(src, dst, alpha_lock, 2.0, clip)
+        });
+        assert_ne!(app.state.doc.layers[0].pixels, before);
+        app.cancel_live_filter();
+        assert_eq!(app.state.doc.layers[0].pixels, before);
+        assert!(!app.state.modified);
+        assert!(app.state.live_filter_backup.is_none());
+    }
+
+    #[test]
+    fn live_filter_hue_and_blur_preview_commit_match_reference() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(64, 64);
+        let len = state.doc.layers[0].pixels.len();
+        let mut raw = vec![0u8; len];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+        }
+        state.doc.layers[0].pixels.copy_from_slice(&raw);
+        state.selection = Some(Selection::Rect(8, 8, 32, 32));
+        let before = state.doc.layers[0].pixels.clone();
+        let mut app = WoolyApp::new_for_test(state);
+
+        app.handle_top_bar_action(&ctx, TopBarAction::FilterHueSaturation);
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::PreviewHueSaturation {
+                hue: 30.0,
+                saturation: 10.0,
+                lightness: -5.0,
+            },
+        );
+        let mut reference = crate::document::Layer::new(64, 64, "ref");
+        reference.pixels = before.clone();
+        crate::document::filters::adjust_hsl(
+            &mut reference,
+            30.0,
+            10.0,
+            -5.0,
+            Some(&Selection::Rect(8, 8, 32, 32)),
+        );
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::ApplyHueSaturation {
+                hue: 30.0,
+                saturation: 10.0,
+                lightness: -5.0,
+            },
+        );
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+        assert!(app.state.history.can_undo());
+        assert!(app.state.undo());
+        assert_eq!(app.state.doc.layers[0].pixels, before);
+
+        app.handle_top_bar_action(&ctx, TopBarAction::FilterGaussianBlur);
+        app.handle_dialog_outcome(&ctx, DialogOutcome::PreviewGaussianBlur { radius: 2.0 });
+        let mut reference = crate::document::Layer::new(64, 64, "ref");
+        reference.pixels = before.clone();
+        crate::document::filters::gaussian_blur(
+            &mut reference,
+            2.0,
+            Some(&Selection::Rect(8, 8, 32, 32)),
+        );
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+        app.handle_dialog_outcome(&ctx, DialogOutcome::ApplyGaussianBlur { radius: 2.0 });
+        assert_eq!(app.state.doc.layers[0].pixels, reference.pixels);
+        assert!(app.state.history.can_undo());
+        assert!(app.state.undo());
+        assert_eq!(app.state.doc.layers[0].pixels, before);
+    }
+
+    #[test]
+    fn commit_floating_for_tab_trims_global_history() {
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        let mut heavy = Document::new(1024, 1024);
+        let len = heavy.layers[0].pixels.len();
+        heavy.layers[0].pixels.edit(0..len, |_, dst| {
+            for (i, b) in dst.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(31).wrapping_add(1);
+            }
+        });
+        let layer = heavy.layers[0].clone();
+        for _ in 1..140 {
+            heavy.layers.push(layer.clone());
+        }
+        let heavy_id = state.add_tab(heavy, false, false, false);
+        let snapshot_bytes = {
+            let slot = state.tabs.iter_mut().find(|t| t.id == heavy_id).unwrap();
+            let d = slot.inactive.as_mut().unwrap();
+            let snapshot = d.doc.clone();
+            d.history.push_document_snapshot(&snapshot);
+            d.floating = Some(FloatingSelection::new_pasted(
+                2,
+                2,
+                [255, 0, 0, 255].repeat(4),
+                0.0,
+                0.0,
+            ));
+            d.history.retained_bytes()
+        };
+        assert!(
+            snapshot_bytes > 512 * 1024 * 1024,
+            "snapshot bytes {snapshot_bytes}"
+        );
+        let mut app = WoolyApp::new_for_test(state);
+        assert!(app.commit_floating_for_tab(heavy_id));
+        let retained = app
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == heavy_id)
+            .unwrap()
+            .inactive
+            .as_ref()
+            .unwrap()
+            .history
+            .retained_bytes();
+        assert!(
+            retained < 1024 * 1024,
+            "global history trim should evict the oversized snapshot, retained {retained}"
+        );
     }
 
     #[test]
@@ -6817,60 +7129,83 @@ mod visual_tests {
     #[test]
     #[ignore = "timing benchmark; run with --ignored --nocapture bench_"]
     fn bench_live_filter_preview_4096() {
-        let (ctx, mut app) = bench_app_4096();
-        app.state.selection = Some(Selection::Rect(1024, 1024, 512, 512));
-        run_bench_frame(&ctx, &mut app);
-        run_bench_frame(&ctx, &mut app);
-        app.handle_top_bar_action(&ctx, TopBarAction::FilterBrightnessContrast);
-        let mut preview_ms = Vec::new();
-        let mut frame_ms = Vec::new();
-        let mut frame_allocs = Vec::new();
-        for tick in 1..=6 {
-            let brightness = tick as f32 * 8.0;
-            let rev_before = app.state.document_visual_revision;
-            let preview_start = std::time::Instant::now();
-            app.handle_dialog_outcome(
-                &ctx,
-                DialogOutcome::PreviewBrightnessContrast {
-                    brightness,
-                    contrast: 0.0,
-                },
-            );
-            preview_ms.push(preview_start.elapsed().as_secs_f64() * 1000.0);
-            let change = app.state.change_since(rev_before);
-            let ((), alloc_count, alloc_bytes) = measure_allocs(|| {
-                let start = std::time::Instant::now();
-                run_bench_frame(&ctx, &mut app);
-                frame_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        for (label, selection) in [
+            ("rect", Some(Selection::Rect(1024, 1024, 512, 512))),
+            ("full", None),
+        ] {
+            let (ctx, mut app) = bench_app_4096();
+            app.state.selection = selection;
+            run_bench_frame(&ctx, &mut app);
+            run_bench_frame(&ctx, &mut app);
+            app.handle_top_bar_action(&ctx, TopBarAction::FilterBrightnessContrast);
+            let mut preview_ms = Vec::new();
+            let mut preview_allocs = Vec::new();
+            let mut frame_ms = Vec::new();
+            let mut frame_allocs = Vec::new();
+            for tick in 1..=6 {
+                let brightness = tick as f32 * 8.0;
+                let rev_before = app.state.document_visual_revision;
+                let preview_start = std::time::Instant::now();
+                let ((), alloc_count, alloc_bytes) = measure_allocs(|| {
+                    app.handle_dialog_outcome(
+                        &ctx,
+                        DialogOutcome::PreviewBrightnessContrast {
+                            brightness,
+                            contrast: 0.0,
+                        },
+                    );
+                });
+                preview_ms.push(preview_start.elapsed().as_secs_f64() * 1000.0);
+                preview_allocs.push((alloc_count, alloc_bytes));
+                let change = app.state.change_since(rev_before);
+                let ((), frame_alloc_count, frame_alloc_bytes) = measure_allocs(|| {
+                    let start = std::time::Instant::now();
+                    run_bench_frame(&ctx, &mut app);
+                    frame_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                });
+                frame_allocs.push((frame_alloc_count, frame_alloc_bytes));
+                println!(
+                    "BENCH[{label}] tick {tick}: preview={:.2}ms preview_allocs={} preview_mb={:.1} frame={:.2}ms frame_allocs={} frame_mb={:.1} change={change:?} dirty={:?}",
+                    preview_ms.last().unwrap(),
+                    alloc_count,
+                    alloc_bytes as f64 / (1024.0 * 1024.0),
+                    frame_ms.last().unwrap(),
+                    frame_alloc_count,
+                    frame_alloc_bytes as f64 / (1024.0 * 1024.0),
+                    app.state.stroke_dirty_rect,
+                );
+            }
+            let apply_start = std::time::Instant::now();
+            let ((), apply_allocs, apply_bytes) = measure_allocs(|| {
+                app.handle_dialog_outcome(
+                    &ctx,
+                    DialogOutcome::ApplyBrightnessContrast {
+                        brightness: 48.0,
+                        contrast: 0.0,
+                    },
+                );
             });
-            frame_allocs.push((alloc_count, alloc_bytes));
+            let apply_ms = apply_start.elapsed().as_secs_f64() * 1000.0;
+            run_bench_frame(&ctx, &mut app);
+            preview_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            frame_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let median_preview = preview_ms[preview_ms.len() / 2];
+            let median_frame = frame_ms[frame_ms.len() / 2];
+            let median_preview_alloc = preview_allocs[preview_allocs.len() / 2];
+            let median_frame_alloc = frame_allocs[frame_allocs.len() / 2];
             println!(
-                "BENCH tick {tick}: preview={:.2}ms frame={:.2}ms allocs={} alloc_mb={:.1} change={change:?} dirty={:?}",
-                preview_ms.last().unwrap(),
-                frame_ms.last().unwrap(),
-                alloc_count,
-                alloc_bytes as f64 / (1024.0 * 1024.0),
-                app.state.stroke_dirty_rect,
+                "BENCH[{label}] live_filter_preview_4096 median_preview_ms={median_preview:.2} median_preview_allocs={} median_preview_mb={:.1} median_frame_ms={median_frame:.2} median_frame_allocs={} apply_ms={apply_ms:.2} apply_allocs={apply_allocs} apply_mb={:.1}",
+                median_preview_alloc.0,
+                median_preview_alloc.1 as f64 / (1024.0 * 1024.0),
+                median_frame_alloc.0,
+                apply_bytes as f64 / (1024.0 * 1024.0),
             );
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                if let Some(line) = status.lines().find(|l| l.starts_with("VmHWM:")) {
+                    println!("BENCH[{label}] {line}");
+                }
+            }
         }
-        let apply_start = std::time::Instant::now();
-        app.handle_dialog_outcome(
-            &ctx,
-            DialogOutcome::ApplyBrightnessContrast {
-                brightness: 48.0,
-                contrast: 0.0,
-            },
-        );
-        let apply_ms = apply_start.elapsed().as_secs_f64() * 1000.0;
-        run_bench_frame(&ctx, &mut app);
-        preview_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        frame_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let median_preview = preview_ms[preview_ms.len() / 2];
-        let median_frame = frame_ms[frame_ms.len() / 2];
-        let median_alloc = frame_allocs[frame_allocs.len() / 2].0;
-        println!(
-            "BENCH live_filter_preview_4096 median_preview_ms={median_preview:.2} median_frame_ms={median_frame:.2} median_frame_allocs={median_alloc} apply_ms={apply_ms:.2}"
-        );
     }
 
     #[test]

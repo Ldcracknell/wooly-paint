@@ -206,6 +206,8 @@ pub struct LiveFilterBackup {
     pub tab_id: u64,
     pub layer_index: usize,
     pub before: LayerPixels,
+    /// Dedicated owned preview buffer, allocated lazily on the first preview tick.
+    pub preview: Option<LayerPixels>,
     pub was_modified: bool,
 }
 
@@ -2545,6 +2547,7 @@ mod tests {
             tab_id: tab_a,
             layer_index: 0,
             before: state.doc.layers[0].pixels.clone(),
+            preview: None,
             was_modified: false,
         });
         state.doc.layers[0].pixels.fill_color([200, 200, 200, 255]);
@@ -2562,6 +2565,7 @@ mod tests {
             tab_id: tab_a,
             layer_index: 0,
             before: state.doc.layers[0].pixels.clone(),
+            preview: None,
             was_modified: false,
         });
         state.doc.layers[0].pixels.fill_color([220, 220, 220, 255]);
