@@ -1,4 +1,5 @@
 use super::layer::{BlendMode, Layer};
+use super::pixels::{SIDE, TILE_BYTES};
 use rayon::prelude::*;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -249,6 +250,75 @@ fn composite_layers_from_below_region_inner(
             });
     } else {
         rows.chunks_exact_mut(stride).enumerate().for_each(render);
+    }
+}
+
+/// Active (visible, non-zero-opacity) layers in bottom → top order, with the
+/// AVX2 capability resolved once. Reused across tiles by `composite_doc_tiles`.
+pub(crate) struct ActiveLayers<'a> {
+    layers: Vec<ActiveLayer<'a>>,
+    avx2: bool,
+}
+
+impl<'a> ActiveLayers<'a> {
+    pub(crate) fn new(layers: &'a [Layer]) -> Self {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let avx2 = false;
+        Self {
+            layers: layers.iter().filter_map(active_layer).collect(),
+            avx2,
+        }
+    }
+
+    /// Composite one tile column (`x..x + tile_w`) of document rows `y0..y0 + rows`
+    /// into `tile` (64×64 padded tile storage), using `row_buf` (length `width * 4`)
+    /// as a reusable full-width scanline scratch buffer. Runs on the calling thread.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn composite_tile_band_into(
+        &self,
+        tile: &mut [u8; TILE_BYTES],
+        row_buf: &mut [u8],
+        width: u32,
+        height: u32,
+        x: usize,
+        y0: usize,
+        rows: usize,
+        tile_w: usize,
+    ) {
+        let stride = width as usize * 4;
+        assert_eq!(row_buf.len(), stride);
+        assert!(x + tile_w <= width as usize);
+        assert!(y0 + rows <= height as usize);
+        if rows == 0 || tile_w == 0 {
+            return;
+        }
+        let row_bytes = tile_w * 4;
+        let x_off = x * 4;
+        if self.layers.is_empty() {
+            for row in 0..rows {
+                let dst_start = row * SIDE * 4;
+                tile[dst_start..dst_start + row_bytes].fill(0);
+            }
+            return;
+        }
+        for row in 0..rows {
+            let doc_row = y0 + row;
+            row_buf[x_off..x_off + row_bytes].fill(0);
+            for desc in &self.layers {
+                debug_assert_eq!((desc.layer.width, desc.layer.height), (width, height));
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if self.avx2 {
+                    blend_layer_row_avx2(*desc, row_buf, doc_row, x, tile_w);
+                    continue;
+                }
+                blend_layer_row_scalar(*desc, row_buf, doc_row, x, tile_w);
+            }
+            let dst_start = row * SIDE * 4;
+            tile[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&row_buf[x_off..x_off + row_bytes]);
+        }
     }
 }
 
@@ -1522,6 +1592,209 @@ mod tests {
             );
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn tile_band_composite_matches_full_composite_for_all_tiles() {
+        let cases = [
+            (1u32, 1u32),
+            (7, 5),
+            (64, 64),
+            (65, 65),
+            (130, 130),
+            (72, 10),
+            (200, 200),
+        ];
+        for (w, h) in cases {
+            let mut bottom = Layer::new(w, h, "bottom");
+            for p in 0..(w * h) as usize {
+                let a = ((p * 13 + 5) % 256) as u8;
+                bottom.pixels[p * 4..p * 4 + 4].copy_from_slice(&[a / 2, a, a / 3, a]);
+            }
+            bottom.opacity = 0.75;
+            let mut middle = Layer::new(w, h, "middle");
+            for p in 0..(w * h) as usize {
+                let a = ((p * 29 + 91) % 256) as u8;
+                middle.pixels[p * 4..p * 4 + 4].copy_from_slice(&[a, a / 4, a / 2, a]);
+            }
+            middle.blend = BlendMode::Multiply;
+            middle.opacity = 0.5;
+            let mut top = Layer::new(w, h, "top");
+            for p in 0..(w * h) as usize {
+                let a = ((p * 7 + 3) % 256) as u8;
+                top.pixels[p * 4..p * 4 + 4].copy_from_slice(&[a / 3, a / 2, a, a]);
+            }
+            top.blend = BlendMode::Screen;
+            top.opacity = 0.8;
+            let mut hidden = Layer::new(w, h, "hidden");
+            hidden.pixels.fill_color([10, 20, 30, 255]);
+            hidden.visible = false;
+            let layers = vec![bottom, middle, top, hidden];
+
+            let full = composite_layers(w, h, &layers);
+            let cols = (w as usize).div_ceil(SIDE);
+            let rows = (h as usize).div_ceil(SIDE);
+            for ty in 0..rows {
+                for tx in 0..cols {
+                    let tile_w = (w as usize - tx * SIDE).min(SIDE);
+                    let tile_h = (h as usize - ty * SIDE).min(SIDE);
+                    let mut tile = [0xAAu8; TILE_BYTES];
+                    let mut row_buf = vec![0xAAu8; w as usize * 4];
+                    ActiveLayers::new(&layers).composite_tile_band_into(
+                        &mut tile,
+                        &mut row_buf,
+                        w,
+                        h,
+                        tx * SIDE,
+                        ty * SIDE,
+                        tile_h,
+                        tile_w,
+                    );
+                    for r in 0..tile_h {
+                        let src = ((ty * SIDE + r) * w as usize + tx * SIDE) * 4;
+                        let dst = r * SIDE * 4;
+                        assert_eq!(
+                            &tile[dst..dst + tile_w * 4],
+                            &full[src..src + tile_w * 4],
+                            "w={w} h={h} tile=({tx},{ty}) row={r}"
+                        );
+                        assert!(
+                            tile[dst + tile_w * 4..dst + SIDE * 4]
+                                .iter()
+                                .all(|&b| b == 0xAA),
+                            "padding modified w={w} h={h} tile=({tx},{ty}) row={r}"
+                        );
+                    }
+                    for r in tile_h..SIDE {
+                        let dst = r * SIDE * 4;
+                        assert!(tile[dst..dst + SIDE * 4].iter().all(|&b| b == 0xAA));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_band_composite_zeroes_tile_when_no_active_layers() {
+        let w = 70u32;
+        let h = 66u32;
+        let mut hidden = Layer::new(w, h, "hidden");
+        hidden.pixels.fill_color([10, 20, 30, 255]);
+        hidden.visible = false;
+        let mut zero_opacity = Layer::new(w, h, "zero");
+        zero_opacity.pixels.fill_color([40, 50, 60, 255]);
+        zero_opacity.opacity = 0.0;
+        let layers = vec![hidden, zero_opacity];
+        let mut row_buf = vec![0xAAu8; w as usize * 4];
+        let mut tile = [0xAAu8; TILE_BYTES];
+        ActiveLayers::new(&layers).composite_tile_band_into(
+            &mut tile,
+            &mut row_buf,
+            w,
+            h,
+            64,
+            64,
+            2,
+            6,
+        );
+        for r in 0..2 {
+            let dst = r * SIDE * 4;
+            assert!(tile[dst..dst + 6 * 4].iter().all(|&b| b == 0));
+            assert!(tile[dst + 6 * 4..dst + SIDE * 4].iter().all(|&b| b == 0xAA));
+        }
+        for r in 2..SIDE {
+            let dst = r * SIDE * 4;
+            assert!(tile[dst..dst + SIDE * 4].iter().all(|&b| b == 0xAA));
+        }
+    }
+
+    #[test]
+    fn tile_band_composite_drops_hidden_rgb_like_full_composite() {
+        let w = 130u32;
+        let h = 66u32;
+        let mut bottom = Layer::new(w, h, "bottom");
+        bottom.pixels.fill_color([0, 0, 0, 0]);
+        let mut top = Layer::new(w, h, "top");
+        for p in 0..(w * h) as usize {
+            let a = if p % 3 == 0 { 0 } else { 255 };
+            top.pixels[p * 4..p * 4 + 4].copy_from_slice(&[90, 80, 70, a]);
+        }
+        let layers = vec![bottom, top];
+        let full = composite_layers(w, h, &layers);
+        let active = ActiveLayers::new(&layers);
+        let mut row_buf = vec![0u8; w as usize * 4];
+        for (tx, ty, tile_w, tile_h) in [(0usize, 0usize, 64usize, 64usize), (2, 1, 2, 2)] {
+            let mut tile = [0u8; TILE_BYTES];
+            active.composite_tile_band_into(
+                &mut tile,
+                &mut row_buf,
+                w,
+                h,
+                tx * SIDE,
+                ty * SIDE,
+                tile_h,
+                tile_w,
+            );
+            for r in 0..tile_h {
+                let src = ((ty * SIDE + r) * w as usize + tx * SIDE) * 4;
+                let dst = r * SIDE * 4;
+                assert_eq!(
+                    &tile[dst..dst + tile_w * 4],
+                    &full[src..src + tile_w * 4],
+                    "tile=({tx},{ty}) row={r}"
+                );
+            }
+        }
+        let mut tile = [0u8; TILE_BYTES];
+        active.composite_tile_band_into(&mut tile, &mut row_buf, w, h, 0, 0, 64, 64);
+        assert_eq!(&tile[0..4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn tile_band_composite_matches_full_composite_for_all_blend_modes() {
+        let w = 70u32;
+        let h = 70u32;
+        for (idx, mode) in BlendMode::ALL.into_iter().enumerate() {
+            let mut bottom = Layer::new(w, h, "bottom");
+            for p in 0..(w * h) as usize {
+                let a = ((p * 11 + idx * 17 + 3) % 256) as u8;
+                bottom.pixels[p * 4..p * 4 + 4].copy_from_slice(&[a, a / 2, a / 3, a]);
+            }
+            bottom.opacity = 0.85;
+            let mut top = Layer::new(w, h, "top");
+            for p in 0..(w * h) as usize {
+                let a = ((p * 23 + idx * 13 + 7) % 256) as u8;
+                top.pixels[p * 4..p * 4 + 4].copy_from_slice(&[a / 2, a / 4, a, a]);
+            }
+            top.blend = mode;
+            top.opacity = 0.65;
+            let layers = vec![bottom, top];
+            let full = composite_layers(w, h, &layers);
+            let active = ActiveLayers::new(&layers);
+            let mut row_buf = vec![0u8; w as usize * 4];
+            for (tx, ty, tile_w, tile_h) in [(0usize, 0usize, 64usize, 64usize), (1, 1, 6, 6)] {
+                let mut tile = [0u8; TILE_BYTES];
+                active.composite_tile_band_into(
+                    &mut tile,
+                    &mut row_buf,
+                    w,
+                    h,
+                    tx * SIDE,
+                    ty * SIDE,
+                    tile_h,
+                    tile_w,
+                );
+                for r in 0..tile_h {
+                    let src = ((ty * SIDE + r) * w as usize + tx * SIDE) * 4;
+                    let dst = r * SIDE * 4;
+                    assert_eq!(
+                        &tile[dst..dst + tile_w * 4],
+                        &full[src..src + tile_w * 4],
+                        "mode={mode:?} tile=({tx},{ty}) row={r}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
