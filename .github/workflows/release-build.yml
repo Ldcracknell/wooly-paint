@@ -9,10 +9,46 @@ permissions:
   contents: read
 
 jobs:
-  linux-arch:
+  verify-version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          ver="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
+          if [[ "v${ver}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${ver}" >&2
+            exit 1
+          fi
+
+  test:
+    needs: [verify-version]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.96.0
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxi-dev libvulkan-dev mesa-vulkan-drivers
+
+      - name: Run tests
+        run: cargo test --all-targets --locked
+
+  linux-arch:
+    needs: [verify-version]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build and package (Arch Linux container)
         run: |
@@ -22,20 +58,23 @@ jobs:
             -e "HOST_GID=$(id -g)" \
             -v "${{ github.workspace }}:/src:rw" \
             -w /src \
-            archlinux:latest \
+            archlinux:base-20261220.0.641360@sha256:eb37f58646a901dc7727cf448cae36daaefaba79de33b5058dab79aa4c04aefb \
             bash /src/scripts/ci-arch-container-build.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wooly-paint-linux-arch
           path: dist/*.tar.gz
 
   windows:
+    needs: [verify-version]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.96.0
 
       - name: Build and package
         env:
@@ -43,22 +82,22 @@ jobs:
         shell: bash
         run: |
           cd "${GITHUB_WORKSPACE}"
-          cargo build --verbose --release
+          cargo build --verbose --release --locked
           bash scripts/package-windows-release.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wooly-paint-windows-x86_64
           path: dist/*.zip
 
   release:
-    needs: [linux-arch, windows]
+    needs: [verify-version, test, linux-arch, windows]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
 
@@ -69,7 +108,7 @@ jobs:
             | sed 's|[^ ]*/||' > SHA256SUMS.txt
 
       - name: Upload release assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             artifacts/wooly-paint-linux-arch/*.tar.gz

@@ -130,13 +130,20 @@ pub fn apply_theme(ctx: &egui::Context, theme: &ThemeColors) {
     visuals.widgets.open.fg_stroke = Stroke::new(1.0, theme.text_primary);
     visuals.widgets.open.corner_radius = widget_radius;
 
-    ctx.set_visuals(visuals.clone());
-    ctx.global_style_mut(|style| {
+    // egui keeps separate dark/light style slots selected by `ctx.theme()`. Apply the
+    // Darkline style to both so fixed Light/Dark preferences and OS theme switches never
+    // fall back to the default egui style, and align the active theme with the applied one.
+    ctx.set_theme(if theme.dark {
+        egui::ThemePreference::Dark
+    } else {
+        egui::ThemePreference::Light
+    });
+    ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(6.0, 6.0);
         style.spacing.button_padding = egui::vec2(8.0, 4.0);
         style.spacing.window_margin = egui::Margin::same(10);
         style.spacing.menu_margin = egui::Margin::same(6);
-        style.visuals = visuals;
+        style.visuals = visuals.clone();
         style.text_styles.insert(
             TextStyle::Body,
             FontId::new(13.0, FontFamily::Proportional),
@@ -158,4 +165,42 @@ pub fn apply_theme(ctx: &egui::Context, theme: &ThemeColors) {
             FontId::new(12.0, FontFamily::Monospace),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_theme_styles_both_dark_and_light_slots() {
+        let ctx = egui::Context::default();
+        let theme = ThemeColors::dark();
+        apply_theme(&ctx, &theme);
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        for slot in [egui::Theme::Dark, egui::Theme::Light] {
+            let style = ctx.style_of(slot);
+            assert_eq!(style.visuals.panel_fill, theme.bg_base);
+            assert_eq!(style.visuals.window_fill, theme.bg_surface);
+            assert_eq!(style.visuals.override_text_color, Some(theme.text_primary));
+            assert_eq!(style.spacing.item_spacing, egui::vec2(6.0, 6.0));
+            assert_eq!(
+                style.text_styles.get(&TextStyle::Body),
+                Some(&FontId::new(13.0, FontFamily::Proportional))
+            );
+        }
+    }
+
+    #[test]
+    fn apply_theme_light_styles_both_slots() {
+        let ctx = egui::Context::default();
+        let theme = ThemeColors::light();
+        apply_theme(&ctx, &theme);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        for slot in [egui::Theme::Dark, egui::Theme::Light] {
+            let style = ctx.style_of(slot);
+            assert_eq!(style.visuals.panel_fill, theme.bg_base);
+            assert_eq!(style.visuals.window_fill, theme.bg_surface);
+            assert!(!style.visuals.dark_mode);
+        }
+    }
 }

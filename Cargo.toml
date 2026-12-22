@@ -2,13 +2,14 @@
 name = "wooly-paint"
 version = "2.1.0"
 edition = "2021"
+rust-version = "1.96"
 repository = "https://github.com/Ldcracknell/wooly-paint"
 
 [build-dependencies]
 resvg = "0.44"
 tiny-skia = "0.11"
 usvg = "0.44"
-winres = "0.1"
+winresource = "0.1"
 
 [dependencies]
 eframe = "0.38.1"
@@ -18,7 +19,7 @@ arboard = "3.7.0"
 # Raster import: decode to RGBA via `image` (flat files). ORA stays a separate path (layers + zip).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 anyhow = "1.0"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rayon = "1.10"

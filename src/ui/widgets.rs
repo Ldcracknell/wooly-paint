@@ -102,52 +102,6 @@ fn icon_button_sized(
     response.on_hover_text(tooltip)
 }
 
-#[allow(dead_code)]
-pub fn labeled_icon_button(
-    ui: &mut Ui,
-    atlas: &mut IconAtlas,
-    theme: &ThemeColors,
-    icon: UiIcon,
-    label: &str,
-    active: bool,
-) -> Response {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        egui::FontId::proportional(13.0),
-        theme.text_primary,
-    );
-    let width = 8.0 + ICON_PX + 6.0 + galley.size().x + 8.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ICON_BTN), Sense::click());
-    let fill = if active {
-        theme.bg_active
-    } else if response.hovered() {
-        theme.bg_hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    if fill != Color32::TRANSPARENT {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), fill);
-    }
-    let tint = if active || response.hovered() {
-        theme.text_primary
-    } else {
-        theme.text_secondary
-    };
-    let image = atlas.image(ui.ctx(), icon, ICON_PX, tint);
-    let icon_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.left() + 8.0, rect.center().y - ICON_PX * 0.5),
-        Vec2::splat(ICON_PX),
-    );
-    image.paint_at(ui, icon_rect);
-    ui.painter().galley(
-        egui::pos2(icon_rect.right() + 6.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        tint,
-    );
-    response
-}
-
 pub fn segmented_control(
     ui: &mut Ui,
     theme: &ThemeColors,
@@ -423,10 +377,15 @@ pub fn tab_pill(
     active: bool,
     modified: bool,
 ) -> (Response, bool) {
+    let text_color = if active {
+        theme.text_primary
+    } else {
+        theme.text_secondary
+    };
     let galley = ui.painter().layout_no_wrap(
         title.to_owned(),
         egui::FontId::proportional(12.0),
-        theme.text_primary,
+        text_color,
     );
     let icon_px = 13.0;
     let close_px = 12.0;
@@ -442,11 +401,6 @@ pub fn tab_pill(
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(6), fill);
-    let text_color = if active {
-        theme.text_primary
-    } else {
-        theme.text_secondary
-    };
     let icon_tint = if active || response.hovered() {
         theme.text_secondary
     } else {
@@ -523,76 +477,6 @@ pub fn hairline_frame(theme: &ThemeColors) -> Frame {
         .inner_margin(egui::Margin::same(6))
 }
 
-#[allow(dead_code)]
-pub fn stepper_f64(
-    ui: &mut Ui,
-    atlas: &mut IconAtlas,
-    theme: &ThemeColors,
-    value: &mut f64,
-    step: f64,
-    min: f64,
-    max: f64,
-) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        if icon_button(ui, atlas, theme, UiIcon::Minus, false, "Decrease").clicked() {
-            *value = (*value - step).clamp(min, max);
-            changed = true;
-        }
-        let decimals = if step < 1.0 { 2 } else { 0 };
-        let drag = ui.add(
-            egui::DragValue::new(value)
-                .range(min..=max)
-                .speed(step.max(0.1))
-                .max_decimals(decimals)
-                .min_decimals(0),
-        );
-        if drag.changed() {
-            *value = value.clamp(min, max);
-            changed = true;
-        }
-        if icon_button(ui, atlas, theme, UiIcon::Plus, false, "Increase").clicked() {
-            *value = (*value + step).clamp(min, max);
-            changed = true;
-        }
-    });
-    changed
-}
-
-#[allow(dead_code)]
-pub fn stepper_i32(
-    ui: &mut Ui,
-    atlas: &mut IconAtlas,
-    theme: &ThemeColors,
-    value: &mut i32,
-    step: i32,
-    min: i32,
-    max: i32,
-) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        if icon_button(ui, atlas, theme, UiIcon::Minus, false, "Decrease").clicked() {
-            *value = (*value - step).clamp(min, max);
-            changed = true;
-        }
-        let drag = ui.add(
-            egui::DragValue::new(value)
-                .range(min..=max)
-                .speed(step.max(1) as f64)
-                .max_decimals(0),
-        );
-        if drag.changed() {
-            *value = (*value).clamp(min, max);
-            changed = true;
-        }
-        if icon_button(ui, atlas, theme, UiIcon::Plus, false, "Increase").clicked() {
-            *value = (*value + step).clamp(min, max);
-            changed = true;
-        }
-    });
-    changed
-}
-
 pub fn section_label(ui: &mut Ui, theme: &ThemeColors, text: &str) {
     ui.label(
         egui::RichText::new(text)
@@ -600,4 +484,43 @@ pub fn section_label(ui: &mut Ui, theme: &ThemeColors, text: &str) {
             .color(theme.text_muted)
             .strong(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::epaint::Shape;
+
+    fn find_text_color(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<Color32> {
+        fn visit(shape: &Shape, text: &str) -> Option<Color32> {
+            match shape {
+                Shape::Text(text_shape) if text_shape.galley.job.text == text => {
+                    text_shape.galley.job.sections.first().map(|s| s.format.color)
+                }
+                Shape::Vec(shapes) => shapes.iter().find_map(|s| visit(s, text)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|clipped| visit(&clipped.shape, text))
+    }
+
+    #[test]
+    fn tab_pill_uses_secondary_color_for_inactive_title() {
+        let ctx = egui::Context::default();
+        let theme = ThemeColors::dark();
+        let mut atlas = IconAtlas::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = tab_pill(ui, &mut atlas, &theme, "inactive-tab", "", false, false);
+            let _ = tab_pill(ui, &mut atlas, &theme, "active-tab", "", true, false);
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            find_text_color(&output.shapes, "inactive-tab"),
+            Some(theme.text_secondary)
+        );
+        assert_eq!(
+            find_text_color(&output.shapes, "active-tab"),
+            Some(theme.text_primary)
+        );
+    }
 }
