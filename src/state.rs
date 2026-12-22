@@ -1601,6 +1601,7 @@ impl AppState {
         self.stroke_paint_clip = None;
         self.stroke_dirty_rect = None;
         self.stroke_accum_dirty = None;
+        self.brush_stamp_cache.finish_stroke();
         self.composite_cache_at_revision = u64::MAX;
         self.below_cache_revision = u64::MAX;
         self.below_cache_active_layer = usize::MAX;
