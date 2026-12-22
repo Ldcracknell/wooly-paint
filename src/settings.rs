@@ -5,15 +5,18 @@ use crate::state::AppState;
 use crate::tools::ToolKind;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Max paths kept in File → Recent Files and in settings.json.
 pub const MAX_RECENT_FILES: usize = 5;
 
 const CONFIG_DIR: &str = "wooly-paint";
 const SETTINGS_FILE: &str = "settings.json";
+const PALETTE_SCHEMA_VERSION: u32 = 2;
+static SETTINGS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Appearance preference stored as `"default"`, `"light"`, or `"dark"`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ColorTheme {
     #[default]
     System,
@@ -51,7 +54,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize)]
 struct FileSettings {
     #[serde(default)]
     color_scheme: String,
@@ -69,6 +72,8 @@ struct FileSettings {
     gpu_compositing: bool,
     #[serde(default)]
     deleted_builtin_palettes: Vec<String>,
+    #[serde(default)]
+    palette_schema: u32,
     #[serde(default = "default_left_sidebar_width")]
     left_sidebar_width: f32,
     #[serde(default = "default_right_sidebar_width")]
@@ -79,6 +84,27 @@ struct FileSettings {
     pressure_opacity: bool,
     #[serde(default = "default_true")]
     check_updates_on_launch: bool,
+}
+
+impl Default for FileSettings {
+    fn default() -> Self {
+        Self {
+            color_scheme: String::new(),
+            tool_keybinds: Vec::new(),
+            recent_files: Vec::new(),
+            palettes: Vec::new(),
+            active_palette: 0,
+            show_pixel_grid: false,
+            gpu_compositing: false,
+            deleted_builtin_palettes: Vec::new(),
+            palette_schema: 0,
+            left_sidebar_width: default_left_sidebar_width(),
+            right_sidebar_width: default_right_sidebar_width(),
+            pressure_size: default_true(),
+            pressure_opacity: false,
+            check_updates_on_launch: default_true(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,23 +175,6 @@ fn tool_from_name(s: &str) -> Option<ToolKind> {
     }
 }
 
-fn parse_saved_color_scheme(bytes: &[u8]) -> &'static str {
-    let Ok(parsed) = serde_json::from_slice::<FileSettings>(bytes) else {
-        return "default";
-    };
-    ColorTheme::from_storage(parsed.color_scheme.trim()).to_storage()
-}
-
-/// Read only the stored appearance value (`"default"`, `"light"`, or `"dark"`) without touching [`AppState`].
-#[allow(dead_code)]
-pub fn saved_color_scheme_menu_value() -> &'static str {
-    let path = config_path();
-    let Ok(bytes) = std::fs::read(&path) else {
-        return "default";
-    };
-    parse_saved_color_scheme(&bytes)
-}
-
 fn merge_keybinds(stored: &[StoredBind]) -> Vec<(ToolKind, Option<char>)> {
     let mut out = AppState::default_tool_keybinds();
     if stored.is_empty() {
@@ -180,7 +189,7 @@ fn merge_keybinds(stored: &[StoredBind]) -> Vec<(ToolKind, Option<char>)> {
             .as_ref()
             .and_then(|s| s.chars().next())
             .map(|c| c.to_ascii_lowercase())
-            .filter(|c| !c.is_control() && !c.is_whitespace());
+            .filter(|c| !c.is_control() && !c.is_whitespace() && *c != '[' && *c != ']');
         if let Some(idx) = out.iter().position(|(t, _)| *t == tool) {
             out[idx].1 = key;
         }
@@ -204,11 +213,42 @@ fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (ColorTheme, bool) {
     if !parsed.tool_keybinds.is_empty() {
         state.tool_keybinds = merge_keybinds(&parsed.tool_keybinds);
     }
+    let had_valid_palettes = parsed
+        .palettes
+        .iter()
+        .any(|p| !p.name.is_empty() && !p.colors.is_empty());
     if !parsed.palettes.is_empty() {
         state.palette_book = PaletteBook::from_loaded(parsed.palettes, parsed.active_palette);
     }
     state.palette_book.deleted_builtin_palettes = parsed.deleted_builtin_palettes;
-    let merged_presets = state.palette_book.merge_missing_builtin_presets();
+    let mut merged_presets = if parsed.palette_schema < PALETTE_SCHEMA_VERSION {
+        state.palette_book.merge_missing_builtin_presets()
+    } else {
+        false
+    };
+    if !had_valid_palettes && !state.palette_book.deleted_builtin_palettes.is_empty() {
+        let deleted = state.palette_book.deleted_builtin_palettes.clone();
+        let before = state.palette_book.entries.len();
+        state
+            .palette_book
+            .entries
+            .retain(|p| !deleted.iter().any(|n| n == &p.name));
+        if state.palette_book.entries.len() != before {
+            merged_presets = true;
+            if state.palette_book.entries.is_empty() {
+                let mut fallback = PaletteBook::new_builtin_only();
+                fallback
+                    .entries
+                    .retain(|p| !deleted.iter().any(|n| n == &p.name));
+                if fallback.entries.is_empty() {
+                    fallback = PaletteBook::new_builtin_only();
+                    fallback.entries.truncate(1);
+                }
+                state.palette_book.entries = fallback.entries;
+            }
+            state.palette_book.clamp_active();
+        }
+    }
     state.show_pixel_grid = parsed.show_pixel_grid;
     state.gpu_compositing = parsed.gpu_compositing;
     state.left_sidebar_width = if parsed.left_sidebar_width.is_finite() {
@@ -250,27 +290,41 @@ pub fn load_into(state: &mut AppState) -> ColorTheme {
 }
 
 fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(SETTINGS_FILE);
-    let tmp = parent.join(format!(".{file_name}.tmp"));
-    std::fs::write(&tmp, contents)?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            // Windows cannot rename over an existing file.
-            let _ = std::fs::remove_file(path);
-            match std::fs::rename(&tmp, path) {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    Err(e)
-                }
-            }
+    let n = SETTINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{file_name}.wooly-tmp-{}-{n}",
+        std::process::id()
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        if path.exists() && !path.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination is not a regular file",
+            ));
         }
+        std::fs::rename(&tmp, path)?;
+        #[cfg(not(windows))]
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+    result
 }
 
 fn file_settings(state: &AppState) -> FileSettings {
@@ -296,6 +350,7 @@ fn file_settings(state: &AppState) -> FileSettings {
         show_pixel_grid: state.show_pixel_grid,
         gpu_compositing: state.gpu_compositing,
         deleted_builtin_palettes: state.palette_book.deleted_builtin_palettes.clone(),
+        palette_schema: PALETTE_SCHEMA_VERSION,
         left_sidebar_width: state.left_sidebar_width.clamp(196.0, 360.0),
         right_sidebar_width: state.right_sidebar_width.clamp(196.0, 360.0),
         pressure_size: state.pressure_size,
@@ -304,7 +359,25 @@ fn file_settings(state: &AppState) -> FileSettings {
     }
 }
 
-/// Write current preferences to disk (best-effort; logs I/O errors to stderr).
+#[cfg(not(test))]
+fn log_error(message: &str) {
+    #[cfg(debug_assertions)]
+    eprintln!("{message}");
+    let path = config_path().with_file_name("wooly-paint.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+/// Write current preferences to disk (best-effort; logs I/O errors to a log file).
 pub fn persist(state: &AppState) {
     #[cfg(test)]
     {
@@ -317,25 +390,25 @@ pub fn persist(state: &AppState) {
         let path = config_path();
         if let Some(parent) = path.parent() {
             if let Err(err) = std::fs::create_dir_all(parent) {
-                eprintln!(
+                log_error(&format!(
                     "wooly-paint: failed to create settings dir {}: {err}",
                     parent.display()
-                );
+                ));
                 return;
             }
         }
         let json = match serde_json::to_string_pretty(&data) {
             Ok(json) => json,
             Err(err) => {
-                eprintln!("wooly-paint: failed to serialize settings: {err}");
+                log_error(&format!("wooly-paint: failed to serialize settings: {err}"));
                 return;
             }
         };
         if let Err(err) = atomic_write(&path, &json) {
-            eprintln!(
+            log_error(&format!(
                 "wooly-paint: failed to persist settings to {}: {err}",
                 path.display()
-            );
+            ));
         }
     }
 }
@@ -345,13 +418,6 @@ pub fn record_recent_open_no_persist(state: &mut AppState, path: PathBuf) {
     state.recent_files.retain(|p| p != &path);
     state.recent_files.insert(0, path);
     state.recent_files.truncate(MAX_RECENT_FILES);
-}
-
-/// Move `path` to the front of the recent list (deduped), cap at [`MAX_RECENT_FILES`], persist.
-#[allow(dead_code)]
-pub fn record_recent_open(state: &mut AppState, path: PathBuf) {
-    record_recent_open_no_persist(state, path);
-    persist(state);
 }
 
 #[cfg(test)]
@@ -486,17 +552,79 @@ mod tests {
     }
 
     #[test]
-    fn t06_parse_color_scheme_valid_and_invalid() {
-        assert_eq!(
-            parse_saved_color_scheme(br#"{"color_scheme": "  light  "}"#),
-            "light"
-        );
-        assert_eq!(parse_saved_color_scheme(br#"{"color_scheme": "dark"}"#), "dark");
-        assert_eq!(
-            parse_saved_color_scheme(br#"{"color_scheme": "system"}"#),
-            "default"
-        );
-        assert_eq!(parse_saved_color_scheme(b"{not valid json"), "default");
+    fn merge_keybinds_rejects_reserved_bracket_keys() {
+        let stored = vec![
+            StoredBind {
+                tool: "Brush".to_string(),
+                key: Some("[".to_string()),
+            },
+            StoredBind {
+                tool: "Pixel".to_string(),
+                key: Some("]".to_string()),
+            },
+            StoredBind {
+                tool: "Eraser".to_string(),
+                key: Some("e".to_string()),
+            },
+        ];
+        let result = merge_keybinds(&stored);
+        assert_eq!(result[0], (ToolKind::Brush, None));
+        assert_eq!(result[1], (ToolKind::Pixel, None));
+        assert_eq!(result[2], (ToolKind::Eraser, Some('e')));
+    }
+
+    #[test]
+    fn file_settings_default_matches_serde_defaults() {
+        let default_value = serde_json::to_value(FileSettings::default()).unwrap();
+        let parsed: FileSettings = serde_json::from_str("{}").unwrap();
+        let parsed_value = serde_json::to_value(parsed).unwrap();
+        assert_eq!(default_value, parsed_value);
+        assert_eq!(FileSettings::default().left_sidebar_width, 236.0);
+        assert_eq!(FileSettings::default().right_sidebar_width, 228.0);
+        assert!(FileSettings::default().pressure_size);
+        assert!(FileSettings::default().check_updates_on_launch);
+    }
+
+    #[test]
+    fn palette_schema_prevents_resurrecting_renamed_builtin() {
+        let mut state = AppState::default();
+        let settings = serde_json::json!({
+            "palette_schema": PALETTE_SCHEMA_VERSION,
+            "palettes": [
+                {"name": "Default", "colors": [[0, 0, 0, 255]]},
+                {"name": "Retro", "colors": [[255, 0, 0, 255]]}
+            ],
+            "active_palette": 0
+        });
+        let (_theme, merged) = load_from_bytes(&mut state, settings.to_string().as_bytes());
+        assert!(!merged);
+        assert!(state.palette_book.entries.iter().any(|p| p.name == "Retro"));
+        assert!(!state.palette_book.entries.iter().any(|p| p.name == "Pico-8"));
+    }
+
+    #[test]
+    fn palette_schema_round_trips_in_file_settings() {
+        let mut state = AppState::new();
+        let bytes = serde_json::to_vec(&file_settings(&state)).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["palette_schema"], PALETTE_SCHEMA_VERSION);
+        load_from_bytes(&mut state, &bytes);
+        assert!(state.palette_book.entries.iter().any(|p| p.name == "Pico-8"));
+    }
+
+    #[test]
+    fn fallback_palette_load_respects_deleted_builtins() {
+        let mut state = AppState::default();
+        let settings = serde_json::json!({
+            "palette_schema": PALETTE_SCHEMA_VERSION,
+            "palettes": [],
+            "deleted_builtin_palettes": ["Pico-8", "Game Boy"]
+        });
+        let (_theme, merged) = load_from_bytes(&mut state, settings.to_string().as_bytes());
+        assert!(merged);
+        assert!(!state.palette_book.entries.iter().any(|p| p.name == "Pico-8"));
+        assert!(!state.palette_book.entries.iter().any(|p| p.name == "Game Boy"));
+        assert!(state.palette_book.entries.iter().any(|p| p.name == "Default"));
     }
 
     #[test]
@@ -619,6 +747,24 @@ mod tests {
         fs::write(&path, b"old").unwrap();
         atomic_write(&path, "new-contents").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "new-contents");
+        let leftovers: Vec<_> = fs::read_dir(&temp_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn atomic_write_rejects_directory_destination() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("wooly_paint_t06_atomic_dir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(temp_dir.join("settings.json")).unwrap();
+        let err = atomic_write(&temp_dir.join("settings.json"), "x").unwrap_err();
+        assert!(err.to_string().contains("not a regular file"));
+        assert!(temp_dir.join("settings.json").is_dir());
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
