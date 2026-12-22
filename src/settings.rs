@@ -6,7 +6,8 @@ use crate::tools::ToolKind;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 /// Max paths kept in File → Recent Files and in settings.json.
 pub const MAX_RECENT_FILES: usize = 5;
@@ -408,11 +409,14 @@ fn log_error(message: &str) {
     }
 }
 
-/// Serialize `state` and write it to `path` atomically unless the file already holds those bytes.
+fn serialize_settings(state: &AppState) -> Result<String, String> {
+    serde_json::to_string_pretty(&file_settings_ref(state))
+        .map_err(|err| format!("wooly-paint: failed to serialize settings: {err}"))
+}
+
+/// Write serialized settings to `path` atomically unless the file already holds those bytes.
 /// Returns `Ok(true)` when the file was written, `Ok(false)` when the write was skipped.
-fn persist_to_path(state: &AppState, path: &Path) -> Result<bool, String> {
-    let json = serde_json::to_string_pretty(&file_settings_ref(state))
-        .map_err(|err| format!("wooly-paint: failed to serialize settings: {err}"))?;
+fn write_settings_bytes(path: &Path, json: &str) -> Result<bool, String> {
     if std::fs::read(path).ok().as_deref() == Some(json.as_bytes()) {
         return Ok(false);
     }
@@ -426,7 +430,7 @@ fn persist_to_path(state: &AppState, path: &Path) -> Result<bool, String> {
             })?;
         }
     }
-    atomic_write(path, &json).map_err(|err| {
+    atomic_write(path, json).map_err(|err| {
         format!(
             "wooly-paint: failed to persist settings to {}: {err}",
             path.display()
@@ -435,7 +439,184 @@ fn persist_to_path(state: &AppState, path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Serialize `state` and write it to `path` atomically unless the file already holds those bytes.
+/// Returns `Ok(true)` when the file was written, `Ok(false)` when the write was skipped.
+#[cfg(test)]
+fn persist_to_path(state: &AppState, path: &Path) -> Result<bool, String> {
+    let json = serialize_settings(state)?;
+    write_settings_bytes(path, &json)
+}
+
+type SettingsWriteFn = Box<dyn Fn(&Path, &str) -> Result<bool, String> + Send + Sync>;
+type SettingsErrorLogger = Box<dyn Fn(&str) + Send + Sync>;
+
+struct WriterState {
+    pending: Option<(u64, String)>,
+    submitted: u64,
+    completed: u64,
+    worker_alive: bool,
+    shutdown: bool,
+}
+
+struct WriterShared {
+    path: PathBuf,
+    state: Mutex<WriterState>,
+    condvar: Condvar,
+    write: SettingsWriteFn,
+    log_error: SettingsErrorLogger,
+}
+
+fn lock_writer_state(mutex: &Mutex<WriterState>) -> std::sync::MutexGuard<'_, WriterState> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn wait_writer_state<'a>(
+    condvar: &Condvar,
+    guard: std::sync::MutexGuard<'a, WriterState>,
+) -> std::sync::MutexGuard<'a, WriterState> {
+    condvar
+        .wait(guard)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn settings_writer_loop(shared: Arc<WriterShared>) {
+    struct ExitGuard(Arc<WriterShared>);
+    impl Drop for ExitGuard {
+        fn drop(&mut self) {
+            let mut state = lock_writer_state(&self.0.state);
+            state.worker_alive = false;
+            self.0.condvar.notify_all();
+        }
+    }
+    let _exit_guard = ExitGuard(Arc::clone(&shared));
+    loop {
+        let (generation, json) = {
+            let mut state = lock_writer_state(&shared.state);
+            loop {
+                if let Some(job) = state.pending.take() {
+                    break job;
+                }
+                if state.shutdown {
+                    return;
+                }
+                state = wait_writer_state(&shared.condvar, state);
+            }
+        };
+        if let Err(message) = (shared.write)(&shared.path, &json) {
+            (shared.log_error)(&message);
+        }
+        let mut state = lock_writer_state(&shared.state);
+        state.completed = state.completed.max(generation);
+        shared.condvar.notify_all();
+    }
+}
+
+/// Background settings writer that coalesces rapid updates to the latest pending write.
+struct SettingsWriter {
+    shared: Arc<WriterShared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl SettingsWriter {
+    fn start(path: PathBuf, log_error: SettingsErrorLogger) -> Self {
+        Self::start_with(path, log_error, Box::new(write_settings_bytes))
+    }
+
+    fn start_with(path: PathBuf, log_error: SettingsErrorLogger, write: SettingsWriteFn) -> Self {
+        let shared = Arc::new(WriterShared {
+            path,
+            state: Mutex::new(WriterState {
+                pending: None,
+                submitted: 0,
+                completed: 0,
+                worker_alive: true,
+                shutdown: false,
+            }),
+            condvar: Condvar::new(),
+            write,
+            log_error,
+        });
+        let worker = std::thread::Builder::new()
+            .name("settings-writer".to_string())
+            .spawn({
+                let shared = Arc::clone(&shared);
+                move || settings_writer_loop(shared)
+            })
+            .ok();
+        if worker.is_none() {
+            lock_writer_state(&shared.state).worker_alive = false;
+        }
+        Self { shared, worker }
+    }
+
+    /// Queue `json` for writing, replacing any pending write that has not started yet.
+    fn submit(&self, json: String) {
+        let mut state = lock_writer_state(&self.shared.state);
+        if !state.worker_alive {
+            drop(state);
+            if let Err(message) = (self.shared.write)(&self.shared.path, &json) {
+                (self.shared.log_error)(&message);
+            }
+            return;
+        }
+        state.submitted += 1;
+        let generation = state.submitted;
+        state.pending = Some((generation, json));
+        self.shared.condvar.notify_all();
+    }
+
+    /// Block until every write submitted before this call has completed (or failed).
+    fn flush(&self) {
+        let mut state = lock_writer_state(&self.shared.state);
+        let target = state.submitted;
+        while state.completed < target && state.worker_alive {
+            state = wait_writer_state(&self.shared.condvar, state);
+        }
+    }
+}
+
+impl Drop for SettingsWriter {
+    fn drop(&mut self) {
+        {
+            let mut state = lock_writer_state(&self.shared.state);
+            state.shutdown = true;
+            self.shared.condvar.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(not(test))]
+static SETTINGS_WRITER: OnceLock<SettingsWriter> = OnceLock::new();
+
+#[cfg(not(test))]
+extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+#[cfg(not(test))]
+extern "C" fn flush_settings_at_exit() {
+    flush();
+}
+
+#[cfg(not(test))]
+fn global_writer() -> &'static SettingsWriter {
+    SETTINGS_WRITER.get_or_init(|| {
+        // SAFETY: `flush_settings_at_exit` only locks the settings writer mutex and waits for
+        // its worker thread to finish any pending write; both remain valid during process exit.
+        let _ = unsafe { atexit(flush_settings_at_exit) };
+        SettingsWriter::start(config_path().to_path_buf(), Box::new(log_error))
+    })
+}
+
 /// Write current preferences to disk (best-effort; logs I/O errors to a log file).
+///
+/// Serialization happens on the calling thread; the atomic write and fsync run on a
+/// background worker that coalesces rapid updates to the latest pending state.
 pub fn persist(state: &AppState) {
     #[cfg(test)]
     {
@@ -443,9 +624,43 @@ pub fn persist(state: &AppState) {
     }
     #[cfg(not(test))]
     {
-        if let Err(message) = persist_to_path(state, config_path()) {
-            log_error(&message);
+        match serialize_settings(state) {
+            Ok(json) => global_writer().submit(json),
+            Err(message) => log_error(&message),
         }
+    }
+}
+
+/// Serialize current preferences and write them synchronously, waiting until the write
+/// completes. Intended for explicit exit/quit paths; normal process exit already flushes
+/// pending writes via [`flush`]. Errors are logged as in [`persist`].
+#[allow(dead_code)]
+pub fn persist_sync(state: &AppState) {
+    #[cfg(test)]
+    {
+        let _ = state;
+    }
+    #[cfg(not(test))]
+    {
+        match serialize_settings(state) {
+            Ok(json) => {
+                let writer = global_writer();
+                writer.submit(json);
+                writer.flush();
+            }
+            Err(message) => log_error(&message),
+        }
+    }
+}
+
+/// Block until every settings write queued so far has completed (or failed).
+///
+/// Normal process exit calls this automatically so pending writes are not lost;
+/// exit/quit paths and tests may also call it explicitly.
+pub fn flush() {
+    #[cfg(not(test))]
+    if let Some(writer) = SETTINGS_WRITER.get() {
+        writer.flush();
     }
 }
 
@@ -460,6 +675,23 @@ pub fn record_recent_open_no_persist(state: &mut AppState, path: PathBuf) {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Barrier;
+    use std::time::{Duration, Instant};
+
+    fn temp_settings_path(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "wooly_paint_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        (dir, path)
+    }
 
     #[test]
     fn t04_tool_to_name_round_trip() {
@@ -929,5 +1161,340 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn flush_without_writer_is_noop() {
+        flush();
+    }
+
+    #[test]
+    fn writer_coalesces_rapid_updates_to_latest() {
+        let (dir, path) = temp_settings_path("writer_coalesce");
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let first_entered = Arc::new(Barrier::new(2));
+        let first_release = Arc::new(Barrier::new(2));
+        let first = Arc::new(AtomicBool::new(true));
+        let write: SettingsWriteFn = {
+            let recorded = Arc::clone(&recorded);
+            let first_entered = Arc::clone(&first_entered);
+            let first_release = Arc::clone(&first_release);
+            let first = Arc::clone(&first);
+            Box::new(move |write_path, json| {
+                recorded.lock().unwrap().push(json.to_string());
+                if first.swap(false, Ordering::SeqCst) {
+                    first_entered.wait();
+                    first_release.wait();
+                }
+                write_settings_bytes(write_path, json)
+            })
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let logger: SettingsErrorLogger = {
+            let errors = Arc::clone(&errors);
+            Box::new(move |message: &str| errors.lock().unwrap().push(message.to_string()))
+        };
+        let writer = SettingsWriter::start_with(path.clone(), logger, write);
+
+        writer.submit("first".to_string());
+        first_entered.wait();
+        writer.submit("second".to_string());
+        writer.submit("third".to_string());
+        writer.submit("fourth".to_string());
+        first_release.wait();
+        writer.flush();
+
+        assert_eq!(*recorded.lock().unwrap(), vec!["first", "fourth"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fourth");
+        assert!(errors.lock().unwrap().is_empty());
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_blocks_until_pending_write_completes() {
+        let (dir, path) = temp_settings_path("writer_flush");
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let write: SettingsWriteFn = {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            Box::new(move |write_path, json| {
+                entered.wait();
+                release.wait();
+                write_settings_bytes(write_path, json)
+            })
+        };
+        let writer = Arc::new(SettingsWriter::start_with(
+            path.clone(),
+            Box::new(|_: &str| {}),
+            write,
+        ));
+        writer.submit("pending".to_string());
+        entered.wait();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let flusher = {
+            let writer = Arc::clone(&writer);
+            std::thread::spawn(move || {
+                writer.flush();
+                let _ = done_tx.send(());
+            })
+        };
+        assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(!path.exists());
+        release.wait();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        flusher.join().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "pending");
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_writer_finishes_pending_write() {
+        let (dir, path) = temp_settings_path("writer_drop");
+        let writer = SettingsWriter::start(path.clone(), Box::new(|_: &str| {}));
+        writer.submit("pending".to_string());
+        drop(writer);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "pending");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_skips_unchanged_and_rewrites_external_changes() {
+        let (dir, path) = temp_settings_path("writer_skip");
+        let writes = Arc::new(AtomicUsize::new(0));
+        let write: SettingsWriteFn = {
+            let writes = Arc::clone(&writes);
+            Box::new(move |write_path, json| {
+                let result = write_settings_bytes(write_path, json);
+                if matches!(result, Ok(true)) {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                }
+                result
+            })
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let logger: SettingsErrorLogger = {
+            let errors = Arc::clone(&errors);
+            Box::new(move |message: &str| errors.lock().unwrap().push(message.to_string()))
+        };
+        let writer = SettingsWriter::start_with(path.clone(), logger, write);
+        let mut state = AppState::new();
+        let json_a = serialize_settings(&state).unwrap();
+
+        writer.submit(json_a.clone());
+        writer.flush();
+        assert_eq!(fs::read_to_string(&path).unwrap(), json_a);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        writer.submit(json_a.clone());
+        writer.flush();
+        assert_eq!(fs::read_to_string(&path).unwrap(), json_a);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        fs::write(&path, br#"{"external": true}"#).unwrap();
+        writer.submit(json_a.clone());
+        writer.flush();
+        assert_eq!(fs::read_to_string(&path).unwrap(), json_a);
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+
+        state.show_pixel_grid = true;
+        let json_b = serialize_settings(&state).unwrap();
+        assert_ne!(json_a, json_b);
+        writer.submit(json_b.clone());
+        writer.flush();
+        assert_eq!(fs::read_to_string(&path).unwrap(), json_b);
+        assert_eq!(writes.load(Ordering::SeqCst), 3);
+        assert!(errors.lock().unwrap().is_empty());
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_preserves_update_order_and_flush_guarantees_each_write() {
+        let (dir, path) = temp_settings_path("writer_order");
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let write: SettingsWriteFn = {
+            let recorded = Arc::clone(&recorded);
+            Box::new(move |write_path, json| {
+                recorded.lock().unwrap().push(json.to_string());
+                write_settings_bytes(write_path, json)
+            })
+        };
+        let writer = SettingsWriter::start_with(path.clone(), Box::new(|_: &str| {}), write);
+        for i in 1..=5 {
+            let json = format!("value-{i}");
+            writer.submit(json.clone());
+            writer.flush();
+            assert_eq!(fs::read_to_string(&path).unwrap(), json);
+        }
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec!["value-1", "value-2", "value-3", "value-4", "value-5"]
+        );
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_rapid_updates_never_write_older_after_newer() {
+        let (dir, path) = temp_settings_path("writer_rapid_order");
+        let recorded = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let write: SettingsWriteFn = {
+            let recorded = Arc::clone(&recorded);
+            Box::new(move |write_path, json| {
+                let value: u32 = json.parse().unwrap();
+                recorded.lock().unwrap().push(value);
+                std::thread::sleep(Duration::from_millis(1));
+                write_settings_bytes(write_path, json)
+            })
+        };
+        let writer = SettingsWriter::start_with(path.clone(), Box::new(|_: &str| {}), write);
+        for i in 1..=30 {
+            writer.submit(i.to_string());
+        }
+        writer.flush();
+        let values = recorded.lock().unwrap().clone();
+        assert!(!values.is_empty());
+        assert!(values.windows(2).all(|pair| pair[0] < pair[1]), "{values:?}");
+        assert_eq!(values.last().copied(), Some(30));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "30");
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_logs_errors_and_continues_after_failure() {
+        let (dir, path) = temp_settings_path("writer_error");
+        fs::create_dir_all(&path).unwrap();
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let logger: SettingsErrorLogger = {
+            let errors = Arc::clone(&errors);
+            Box::new(move |message: &str| errors.lock().unwrap().push(message.to_string()))
+        };
+        let writer = SettingsWriter::start(path.clone(), logger);
+        writer.submit("first".to_string());
+        writer.flush();
+        {
+            let logged = errors.lock().unwrap();
+            assert_eq!(logged.len(), 1, "{logged:?}");
+            assert!(logged[0].contains("not a regular file"), "{logged:?}");
+        }
+        assert!(path.is_dir());
+
+        fs::remove_dir_all(&path).unwrap();
+        writer.submit("second".to_string());
+        writer.flush();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        assert_eq!(errors.lock().unwrap().len(), 1);
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn timing_persist_ui_thread_latency() {
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".capy")
+            .join("work");
+        let _ = fs::create_dir_all(&base);
+        let dir = base.join(format!(
+            "wooly_paint_timing_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path_sync = dir.join("sync-settings.json");
+        let path_write = dir.join("write-settings.json");
+        let path_async = dir.join("async-settings.json");
+        let mut state = AppState::new();
+        state
+            .palette_book
+            .entries
+            .push(NamedPalette::new("Custom", vec![[1, 2, 3, 255]; 64]));
+        let iterations = 50;
+
+        let mut sync_times = Vec::with_capacity(iterations);
+        let mut write_times = Vec::with_capacity(iterations);
+        for i in 0..iterations {
+            state.show_pixel_grid = i % 2 == 0;
+            let start = Instant::now();
+            let _ = persist_to_path(&state, &path_sync).unwrap();
+            sync_times.push(start.elapsed());
+            state.show_pixel_grid = i % 2 != 0;
+            let json = serialize_settings(&state).unwrap();
+            let start = Instant::now();
+            let _ = write_settings_bytes(&path_write, &json).unwrap();
+            write_times.push(start.elapsed());
+        }
+
+        let writer = SettingsWriter::start(path_async.clone(), Box::new(|_: &str| {}));
+        let mut serialize_times = Vec::with_capacity(iterations);
+        let mut submit_times = Vec::with_capacity(iterations);
+        let mut combined_times = Vec::with_capacity(iterations);
+        for i in 0..iterations {
+            state.show_pixel_grid = i % 2 == 0;
+            let start = Instant::now();
+            let json = serialize_settings(&state).unwrap();
+            let serialize_time = start.elapsed();
+            let start = Instant::now();
+            writer.submit(json);
+            let submit_time = start.elapsed();
+            serialize_times.push(serialize_time);
+            submit_times.push(submit_time);
+            combined_times.push(serialize_time + submit_time);
+        }
+        let flush_start = Instant::now();
+        writer.flush();
+        let flush_time = flush_start.elapsed();
+        let sync_total_ms =
+            sync_times.iter().map(|d| d.as_secs_f64()).sum::<f64>() * 1000.0;
+        let async_total_ms = (combined_times.iter().map(|d| d.as_secs_f64()).sum::<f64>()
+            + flush_time.as_secs_f64())
+            * 1000.0;
+
+        fn stats(mut times: Vec<Duration>) -> (f64, f64, f64) {
+            times.sort();
+            let mean = times.iter().map(|d| d.as_secs_f64()).sum::<f64>() / times.len() as f64;
+            let median = times[times.len() / 2].as_secs_f64();
+            let p95 = times[(times.len() * 95 / 100).min(times.len() - 1)].as_secs_f64();
+            (mean * 1000.0, median * 1000.0, p95 * 1000.0)
+        }
+        let (sync_mean, sync_median, sync_p95) = stats(sync_times);
+        let (write_mean, write_median, write_p95) = stats(write_times);
+        let (ser_mean, ser_median, ser_p95) = stats(serialize_times);
+        let (sub_mean, sub_median, sub_p95) = stats(submit_times);
+        let (comb_mean, comb_median, comb_p95) = stats(combined_times);
+        println!(
+            "sync persist_to_path (serialize+read+fsync): mean {sync_mean:.3} ms, median {sync_median:.3} ms, p95 {sync_p95:.3} ms"
+        );
+        println!(
+            "write_settings_bytes only (read+fsync): mean {write_mean:.3} ms, median {write_median:.3} ms, p95 {write_p95:.3} ms"
+        );
+        println!(
+            "serialize only: mean {ser_mean:.3} ms, median {ser_median:.3} ms, p95 {ser_p95:.3} ms"
+        );
+        println!(
+            "submit only: mean {sub_mean:.3} ms, median {sub_median:.3} ms, p95 {sub_p95:.3} ms"
+        );
+        println!(
+            "async persist UI-thread (serialize+submit): mean {comb_mean:.3} ms, median {comb_median:.3} ms, p95 {comb_p95:.3} ms"
+        );
+        println!(
+            "async flush after {iterations} submits: {:.3} ms",
+            flush_time.as_secs_f64() * 1000.0
+        );
+        println!(
+            "total {iterations} sync persists: {sync_total_ms:.3} ms; total {iterations} async persists + flush: {async_total_ms:.3} ms"
+        );
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
