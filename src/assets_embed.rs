@@ -4,7 +4,6 @@ use crate::tools::ToolKind;
 use egui::{Color32, ColorImage, Context, IconData, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 
-#[allow(dead_code)]
 mod cursor_hotspots {
     include!(concat!(env!("OUT_DIR"), "/cursor_hotspots.rs"));
 }
@@ -40,7 +39,9 @@ pub fn install_fonts(ctx: &Context) {
 
 /// Decode `src/assets/icon.png` into window icon data.
 pub fn load_app_icon() -> Option<IconData> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
+    let img = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
     let (width, height) = img.dimensions();
     Some(IconData {
         rgba: img.into_raw(),
@@ -79,7 +80,7 @@ pub enum UiIcon {
 }
 
 impl UiIcon {
-    pub fn png_bytes(self) -> &'static [u8] {
+    fn png_bytes(self) -> &'static [u8] {
         match self {
             Self::File => include_bytes!(concat!(env!("OUT_DIR"), "/ui/file.png")),
             Self::Close => include_bytes!(concat!(env!("OUT_DIR"), "/ui/close.png")),
@@ -181,7 +182,9 @@ impl std::hash::Hash for UiIcon {
 }
 
 fn decode_png_rgba(bytes: &[u8]) -> Option<ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
     let (w, h) = img.dimensions();
     Some(ColorImage::from_rgba_unmultiplied(
         [w as usize, h as usize],
@@ -327,5 +330,81 @@ pub fn tool_cursor_image(tool: ToolKind) -> (&'static [u8], (i32, i32)) {
             include_bytes!(concat!(env!("OUT_DIR"), "/hand.png")),
             HOTSPOT_HAND,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MENU_ICONS: [UiIcon; 23] = [
+        UiIcon::File,
+        UiIcon::Close,
+        UiIcon::Resize,
+        UiIcon::Grid,
+        UiIcon::ManagePalettes,
+        UiIcon::Menu,
+        UiIcon::PanelLeft,
+        UiIcon::Layers,
+        UiIcon::Plus,
+        UiIcon::Minus,
+        UiIcon::Eye,
+        UiIcon::EyeOff,
+        UiIcon::Trash,
+        UiIcon::Undo,
+        UiIcon::Redo,
+        UiIcon::Copy,
+        UiIcon::ArrowUp,
+        UiIcon::ArrowDown,
+        UiIcon::Merge,
+        UiIcon::Swap,
+        UiIcon::Lock,
+        UiIcon::Unlock,
+        UiIcon::AlphaLock,
+    ];
+
+    #[test]
+    fn embedded_fonts_are_valid_sfnt() {
+        for (name, bytes) in [("sans", FONT_SANS), ("mono", FONT_MONO)] {
+            assert!(bytes.len() > 1024, "{name} font too small");
+            let magic = &bytes[..4];
+            assert!(
+                matches!(
+                    magic,
+                    [0, 1, 0, 0]
+                        | [b'O', b'T', b'T', b'O']
+                        | [b't', b'r', b'u', b'e']
+                        | [b't', b't', b'c', b'f']
+                ),
+                "{name} font has unexpected sfnt magic {magic:?}"
+            );
+        }
+        assert_ne!(FONT_SANS.as_ptr(), FONT_MONO.as_ptr());
+    }
+
+    #[test]
+    fn embedded_icon_pngs_decode_at_expected_sizes() {
+        let icon = load_app_icon().expect("app icon decodes");
+        assert_eq!((icon.width, icon.height), (128, 128));
+        let decoded = decode_png_rgba(APP_ICON_PNG).expect("app icon decodes via decode_png_rgba");
+        assert_eq!(decoded.resolution(), [128, 128]);
+        assert_eq!(decoded.as_raw(), icon.rgba.as_slice());
+        for icon in MENU_ICONS {
+            let image =
+                decode_png_rgba(icon.png_bytes()).unwrap_or_else(|| panic!("{icon:?} png decodes"));
+            assert_eq!(image.resolution(), [48, 48], "{icon:?} size");
+        }
+        for tool in ToolKind::ALL {
+            let (bytes, (hx, hy)) = tool_cursor_image(tool);
+            let image = decode_png_rgba(bytes).unwrap_or_else(|| panic!("{tool:?} cursor decodes"));
+            assert_eq!(image.resolution(), [24, 24], "{tool:?} cursor size");
+            assert!(
+                (0..24).contains(&hx) && (0..24).contains(&hy),
+                "{tool:?} hotspot ({hx}, {hy}) out of bounds"
+            );
+            let ui = decode_png_rgba(UiIcon::Tool(tool).png_bytes())
+                .unwrap_or_else(|| panic!("{tool:?} tool icon decodes"));
+            assert_eq!(ui.resolution(), [48, 48], "{tool:?} tool icon size");
+        }
     }
 }
