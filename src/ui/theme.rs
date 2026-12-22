@@ -2,7 +2,7 @@
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
 
-fn rgb(hex: u32) -> Color32 {
+const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb(
         ((hex >> 16) & 0xff) as u8,
         ((hex >> 8) & 0xff) as u8,
@@ -31,7 +31,10 @@ pub struct ThemeColors {
 }
 
 impl ThemeColors {
-    pub fn dark() -> Self {
+    pub const DARK: Self = Self::dark();
+    pub const LIGHT: Self = Self::light();
+
+    pub const fn dark() -> Self {
         Self {
             bg_base: rgb(0x090909),
             bg_surface: rgb(0x111111),
@@ -51,7 +54,7 @@ impl ThemeColors {
         }
     }
 
-    pub fn light() -> Self {
+    pub const fn light() -> Self {
         Self {
             bg_base: rgb(0xf5f5f5),
             bg_surface: rgb(0xffffff),

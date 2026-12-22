@@ -413,9 +413,13 @@ impl CanvasViewState {
         true
     }
 
-    pub fn invert_selection(state: &mut AppState) {
+    pub fn invert_selection(state: &mut AppState) -> bool {
+        if state.floating.is_some() && state.active_layer_locked() {
+            return false;
+        }
         Self::commit_floating(state);
         state.selection = Selection::invert(state.selection.as_ref(), state.doc.width, state.doc.height);
+        true
     }
 
     pub fn commit_curve_draft(state: &mut AppState) -> bool {
@@ -2995,7 +2999,7 @@ fn in_doc_bounds(state: &AppState, x: f64, y: f64) -> bool {
     x >= 0.0 && y >= 0.0 && x < state.doc.width as f64 && y < state.doc.height as f64
 }
 
-fn finish_active_drag_only(state: &mut AppState) {
+pub(crate) fn finish_active_drag_only(state: &mut AppState) {
     if state.brush_stroke_in_progress {
         finish_brush_stroke(state);
     }

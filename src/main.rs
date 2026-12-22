@@ -72,15 +72,6 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
-    for path in &open_paths {
-        if !path.exists() {
-            let _ = writeln!(
-                std::io::stderr(),
-                "wooly-paint: file not found: {}",
-                path.display()
-            );
-        }
-    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Wooly Paint")
