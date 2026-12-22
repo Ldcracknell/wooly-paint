@@ -55,9 +55,6 @@ fn blend_normal_strip<const FULL: bool>(
     alpha_mask: __m256i,
     alpha_shuf: __m256i,
 ) {
-    if op_q == 0 && !FULL {
-        return;
-    }
     let len = dst.len().min(src.len());
     let (dst_chunks, dst_tail) = dst[..len].as_chunks_mut::<32>();
     let (src_chunks, src_tail) = src[..len].as_chunks::<32>();
@@ -387,4 +384,25 @@ pub(super) fn blend_mode_row_avx2<const TAG: u8>(
         let d = &mut dst[col * 4..col * 4 + src.len()];
         blend_mode_strip::<TAG>(d, src, op, op_v, shuf, perm);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn zero_opacity_avx2_normal_blend_leaves_dst_unchanged() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let src = vec![255u8; 64];
+        let original = vec![7u8; 64];
+        let mut dst = original.clone();
+        // SAFETY: AVX2 support checked above.
+        unsafe {
+            blend_avx2::<false>(&mut dst, &src, 0);
+        }
+        assert_eq!(dst, original);
+    }
 }
