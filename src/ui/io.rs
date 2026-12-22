@@ -1,31 +1,30 @@
 //! Async file I/O, native dialogs, OS clipboard, and updater worker.
 
-use crate::document::{
-    composite::premultiply_in_place, premul_to_straight_rgba, Document, MAX_CANVAS_DIMENSION,
-};
-use crate::selection::{
-    region_mask_outline_segments, RegionMask, RegionOutlineSegment, Selection, SelectionOp,
-};
+#[cfg(not(test))]
+use crate::document::{composite::premultiply_in_place, MAX_CANVAS_DIMENSION};
+use crate::document::{premul_to_straight_rgba, Document};
+use crate::selection::{region_mask_outline_segments, Selection, SelectionOp};
 use crate::state::{AppState, FloatingSelection};
 use crate::tools::flood_select_with_options;
 use crate::updater::{self, UpdateApplyResult, UpdateCheckResult, UpdateInfo};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+#[cfg(not(test))]
+use std::sync::OnceLock;
 
 const PALETTE_FILE_SIZE_CAP: u64 = 2 * 1024 * 1024;
 const MAX_CONCURRENT_LOADS: usize = 2;
-const MAX_OUTLINE_SPANS: usize = 131_072;
+const MAX_CONCURRENT_EXPORTS: usize = 1;
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "jpe", "webp", "bmp", "gif", "ora"];
 const PALETTE_EXTENSIONS: &[&str] = &["hex", "gpl", "ase", "pal"];
-static PALETTE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Events produced by background I/O threads and drained on the UI thread.
-#[derive(Clone)]
 pub enum IoEvent {
     OpenPicked(Vec<PathBuf>),
     DocumentLoaded {
@@ -114,6 +113,13 @@ struct PendingMagicSelect {
     op: SelectionOp,
 }
 
+struct PendingExport {
+    ctx: egui::Context,
+    doc: Document,
+    path: PathBuf,
+    jpeg_quality: u8,
+}
+
 struct DoneGuard {
     set: Arc<Mutex<HashSet<u64>>>,
     tab_id: u64,
@@ -144,42 +150,26 @@ fn try_acquire_dialog(flag: &Arc<AtomicBool>) -> Option<DialogGuard> {
     }
 }
 
-fn decrement_counter(counter: &AtomicUsize) {
-    let mut current = counter.load(Ordering::Acquire);
-    while current > 0 {
-        match counter.compare_exchange_weak(
-            current,
-            current - 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break,
-            Err(next) => current = next,
-        }
-    }
-}
-
 /// Owns the I/O channel and in-flight save / load / update guards.
 pub struct IoManager {
     tx: Sender<IoEvent>,
     rx: Receiver<IoEvent>,
     in_flight_saves: HashMap<u64, PathBuf>,
-    in_flight_save_paths: HashSet<PathBuf>,
-    pending_loads: usize,
     active_loads: usize,
     load_queue: VecDeque<(egui::Context, PathBuf)>,
     update_in_flight: bool,
-    pending_manual_check: Option<egui::Context>,
+    pending_manual_check: bool,
     pending_download: Option<(egui::Context, UpdateInfo)>,
-    recovery_active: Option<u64>,
+    recovery_active: Option<(u64, u64)>,
     recovery_pending: HashMap<u64, PendingRecoveryWrite>,
     recovery_queue: VecDeque<u64>,
     recovery_done: Arc<Mutex<HashSet<u64>>>,
-    magic_select_in_flight: HashMap<u64, u64>,
+    magic_select_in_flight: HashSet<u64>,
     magic_select_pending: HashMap<u64, PendingMagicSelect>,
     magic_select_done: Arc<Mutex<HashSet<u64>>>,
-    in_flight_exports: AtomicUsize,
-    in_flight_palette_writes: AtomicUsize,
+    active_exports: Cell<usize>,
+    export_queue: RefCell<VecDeque<PendingExport>>,
+    in_flight_palette_writes: Cell<usize>,
     open_dialog_active: Arc<AtomicBool>,
     save_as_dialog_active: Arc<AtomicBool>,
     import_palette_dialog_active: Arc<AtomicBool>,
@@ -194,22 +184,21 @@ impl IoManager {
             tx,
             rx,
             in_flight_saves: HashMap::new(),
-            in_flight_save_paths: HashSet::new(),
-            pending_loads: 0,
             active_loads: 0,
             load_queue: VecDeque::new(),
             update_in_flight: false,
-            pending_manual_check: None,
+            pending_manual_check: false,
             pending_download: None,
             recovery_active: None,
             recovery_pending: HashMap::new(),
             recovery_queue: VecDeque::new(),
             recovery_done: Arc::new(Mutex::new(HashSet::new())),
-            magic_select_in_flight: HashMap::new(),
+            magic_select_in_flight: HashSet::new(),
             magic_select_pending: HashMap::new(),
             magic_select_done: Arc::new(Mutex::new(HashSet::new())),
-            in_flight_exports: AtomicUsize::new(0),
-            in_flight_palette_writes: AtomicUsize::new(0),
+            active_exports: Cell::new(0),
+            export_queue: RefCell::new(VecDeque::new()),
+            in_flight_palette_writes: Cell::new(0),
             open_dialog_active: Arc::new(AtomicBool::new(false)),
             save_as_dialog_active: Arc::new(AtomicBool::new(false)),
             import_palette_dialog_active: Arc::new(AtomicBool::new(false)),
@@ -224,23 +213,22 @@ impl IoManager {
         while let Ok(mut event) = self.rx.try_recv() {
             match &event {
                 IoEvent::DocumentLoaded { .. } => {
-                    self.pending_loads = self.pending_loads.saturating_sub(1);
                     self.active_loads = self.active_loads.saturating_sub(1);
                 }
                 IoEvent::DocumentSaved { tab_id, .. } => {
-                    if let Some(key) = self.in_flight_saves.remove(tab_id) {
-                        self.in_flight_save_paths.remove(&key);
-                    }
+                    self.in_flight_saves.remove(tab_id);
                 }
                 IoEvent::DocumentExported { .. } => {
-                    decrement_counter(&self.in_flight_exports);
+                    self.active_exports
+                        .set(self.active_exports.get().saturating_sub(1));
                 }
                 IoEvent::PaletteExportDone { .. } => {
-                    decrement_counter(&self.in_flight_palette_writes);
+                    self.in_flight_palette_writes
+                        .set(self.in_flight_palette_writes.get().saturating_sub(1));
                 }
                 IoEvent::UpdateCheckDone { silent, .. } => {
                     self.update_in_flight = false;
-                    let manual_pending = self.pending_manual_check.take().is_some();
+                    let manual_pending = std::mem::take(&mut self.pending_manual_check);
                     if *silent && manual_pending {
                         if let IoEvent::UpdateCheckDone { silent, .. } = &mut event {
                             *silent = false;
@@ -249,13 +237,14 @@ impl IoManager {
                 }
                 IoEvent::UpdateApplyDone(_) => {
                     self.update_in_flight = false;
-                    self.pending_manual_check = None;
+                    self.pending_manual_check = false;
                 }
                 _ => {}
             }
             events.push(event);
         }
         self.pump_loads();
+        self.pump_exports();
         self.pump_recovery();
         self.pump_magic_select();
         if let Some((ctx, info)) = self.pending_download.take() {
@@ -269,7 +258,7 @@ impl IoManager {
     }
 
     pub fn pending_load_count(&self) -> usize {
-        self.pending_loads
+        self.active_loads + self.load_queue.len()
     }
 
     pub fn is_saving_tab(&self, tab_id: u64) -> bool {
@@ -278,8 +267,9 @@ impl IoManager {
 
     pub fn has_in_flight_saves(&self) -> bool {
         !self.in_flight_saves.is_empty()
-            || self.in_flight_exports.load(Ordering::Acquire) > 0
-            || self.in_flight_palette_writes.load(Ordering::Acquire) > 0
+            || self.active_exports.get() > 0
+            || !self.export_queue.borrow().is_empty()
+            || self.in_flight_palette_writes.get() > 0
     }
 
     fn pump_loads(&mut self) {
@@ -299,14 +289,50 @@ impl IoManager {
         }
     }
 
+    fn pump_exports(&self) {
+        while self.active_exports.get() < MAX_CONCURRENT_EXPORTS {
+            let Some(req) = self.export_queue.borrow_mut().pop_front() else {
+                break;
+            };
+            self.active_exports.set(self.active_exports.get() + 1);
+            let tx = self.tx.clone();
+            let PendingExport {
+                ctx,
+                doc,
+                path,
+                jpeg_quality,
+            } = req;
+            std::thread::spawn(move || {
+                let result = doc
+                    .save_raster_image_with_quality(&path, jpeg_quality)
+                    .map_err(|e| e.to_string());
+                send_event(&tx, &ctx, IoEvent::DocumentExported { path, result });
+            });
+        }
+    }
+
     fn pump_recovery(&mut self) {
         let done: Vec<u64> = {
             let mut set = self.recovery_done.lock().unwrap_or_else(|e| e.into_inner());
             set.drain().collect()
         };
         for tab_id in done {
-            if self.recovery_active == Some(tab_id) {
+            if self.recovery_active.is_some_and(|(id, _)| id == tab_id) {
                 self.recovery_active = None;
+            }
+        }
+        if !self.recovery_pending.is_empty() {
+            let stale: Vec<u64> = self
+                .recovery_pending
+                .iter()
+                .filter(|(&tab_id, req)| {
+                    !crate::recovery::recovery_token_is_current(&req.dir, tab_id, req.token)
+                })
+                .map(|(&tab_id, _)| tab_id)
+                .collect();
+            for tab_id in stale {
+                self.recovery_pending.remove(&tab_id);
+                self.recovery_queue.retain(|&id| id != tab_id);
             }
         }
         while self.recovery_active.is_none() {
@@ -324,7 +350,7 @@ impl IoManager {
     }
 
     fn start_recovery_write(&mut self, req: PendingRecoveryWrite) {
-        self.recovery_active = Some(req.tab_id);
+        self.recovery_active = Some((req.tab_id, req.revision));
         let tx = self.tx.clone();
         let done = self.recovery_done.clone();
         let PendingRecoveryWrite {
@@ -337,15 +363,16 @@ impl IoManager {
             token,
         } = req;
         std::thread::spawn(move || {
-            let _guard = DoneGuard {
+            let guard = DoneGuard {
                 set: done,
                 tab_id,
             };
-            if crate::recovery::write_recovery_entry_with_token(&dir, tab_id, &doc, title, token)
-                .is_ok()
-            {
-                send_event(&tx, &ctx, IoEvent::RecoverySaved { tab_id, revision });
-            }
+            let ok = crate::recovery::write_recovery_entry_with_token(
+                &dir, tab_id, &doc, title, token,
+            )
+            .is_ok();
+            let event = ok.then_some(IoEvent::RecoverySaved { tab_id, revision });
+            complete_with_guard(&tx, &ctx, event, guard);
         });
     }
 
@@ -358,7 +385,7 @@ impl IoManager {
             set.drain().collect()
         };
         for tab_id in done {
-            if self.magic_select_in_flight.remove(&tab_id).is_some() {
+            if self.magic_select_in_flight.remove(&tab_id) {
                 if let Some(req) = self.magic_select_pending.remove(&tab_id) {
                     self.start_magic_select(req);
                 }
@@ -367,7 +394,7 @@ impl IoManager {
     }
 
     fn start_magic_select(&mut self, req: PendingMagicSelect) {
-        self.magic_select_in_flight.insert(req.tab_id, req.seq);
+        self.magic_select_in_flight.insert(req.tab_id);
         let tx = self.tx.clone();
         let done = self.magic_select_done.clone();
         let PendingMagicSelect {
@@ -384,18 +411,22 @@ impl IoManager {
             op,
         } = req;
         std::thread::spawn(move || {
-            let _guard = DoneGuard {
+            let guard = DoneGuard {
                 set: done,
                 tab_id,
             };
-            let sample_comp = sample_all_layers.then(|| doc.composite());
             let selection = doc.active_layer_ref().and_then(|layer| {
+                let active_only_visible = active_layer_is_only_visible(&doc);
+                let sample_comp =
+                    (sample_all_layers && !active_only_visible).then(|| doc.composite());
                 let seed_color = if tolerance > 0 {
                     if let Some(comp) = sample_comp.as_deref() {
-                        let i = ((y * doc.width + x) * 4) as usize;
+                        let i = (y as usize * doc.width as usize + x as usize) * 4;
                         comp.get(i..i + 4).map(|s| [s[0], s[1], s[2], s[3]])
-                    } else {
+                    } else if x < doc.width && y < doc.height {
                         Some(layer.pixel_premul(x, y))
+                    } else {
+                        None
                     }
                 } else {
                     None
@@ -408,14 +439,9 @@ impl IoManager {
                     contiguous,
                     sample_comp.as_deref(),
                 );
+                drop(sample_comp);
                 let bbox = bbox?;
-                let outline = outline_segments_capped(
-                    &mask,
-                    doc.width,
-                    doc.height,
-                    bbox,
-                    MAX_OUTLINE_SPANS,
-                );
+                let outline = region_mask_outline_segments(&mask, doc.width, doc.height);
                 Some(Selection::Region {
                     width: doc.width,
                     height: doc.height,
@@ -425,40 +451,63 @@ impl IoManager {
                     seed_color,
                 })
             });
-            send_event(
+            complete_with_guard(
                 &tx,
                 &ctx,
-                IoEvent::MagicSelectDone {
+                Some(IoEvent::MagicSelectDone {
                     seq,
                     tab_id,
                     doc_revision,
                     op,
                     selection,
-                },
+                }),
+                guard,
             );
         });
     }
 
-    pub fn spawn_open_dialog(&self, ctx: egui::Context, initial_dir: Option<PathBuf>) {
-        let Some(guard) = try_acquire_dialog(&self.open_dialog_active) else {
+    fn spawn_dialog<T, F, P, E>(
+        &self,
+        flag: &Arc<AtomicBool>,
+        ctx: egui::Context,
+        build: F,
+        pick: P,
+        on_picked: E,
+    ) where
+        T: Send + 'static,
+        F: FnOnce() -> rfd::FileDialog + Send + 'static,
+        P: FnOnce(rfd::FileDialog) -> Option<T> + Send + 'static,
+        E: FnOnce(T) -> Option<IoEvent> + Send + 'static,
+    {
+        let Some(guard) = try_acquire_dialog(flag) else {
             return;
         };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _guard = guard;
-            let mut dialog = rfd::FileDialog::new().set_title("Open");
-            dialog = add_open_filters(dialog);
-            dialog = maybe_set_directory(dialog, initial_dir);
-            if let Some(paths) = dialog.pick_files() {
-                if !paths.is_empty() {
-                    send_event(&tx, &ctx, IoEvent::OpenPicked(paths));
+            if let Some(picked) = pick(build()) {
+                if let Some(event) = on_picked(picked) {
+                    send_event(&tx, &ctx, event);
                 }
             }
         });
     }
 
+    pub fn spawn_open_dialog(&self, ctx: egui::Context, initial_dir: Option<PathBuf>) {
+        self.spawn_dialog(
+            &self.open_dialog_active,
+            ctx,
+            move || {
+                let dialog = rfd::FileDialog::new().set_title("Open");
+                let dialog = add_open_filters(dialog);
+                maybe_set_directory(dialog, initial_dir)
+            },
+            |dialog| dialog.pick_files().filter(|paths| !paths.is_empty()),
+            |paths| Some(IoEvent::OpenPicked(paths)),
+        );
+    }
+
     pub fn spawn_load_file(&mut self, ctx: egui::Context, path: PathBuf) {
-        self.pending_loads = self.pending_loads.saturating_add(1);
         self.load_queue.push_back((ctx, path));
         self.pump_loads();
     }
@@ -473,35 +522,33 @@ impl IoManager {
         close_after: bool,
         quit_after: bool,
     ) {
-        let Some(guard) = try_acquire_dialog(&self.save_as_dialog_active) else {
-            return;
-        };
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let _guard = guard;
-            let suggested = suggested_save_name(&default_name, is_multi_layer);
-            let mut dialog = rfd::FileDialog::new()
-                .set_title("Save As")
-                .set_file_name(&suggested);
-            dialog = add_save_filters(dialog, is_multi_layer);
-            dialog = maybe_set_directory(dialog, initial_dir);
-            if let Some(mut path) = dialog.save_file() {
-                let default_ext = if is_multi_layer { "ora" } else { "png" };
-                let needs_overwrite_confirm =
-                    append_default_extension_if_missing(&mut path, default_ext, IMAGE_EXTENSIONS);
-                send_event(
-                    &tx,
-                    &ctx,
-                    IoEvent::SavePathPicked {
-                        tab_id,
-                        path,
-                        close_after,
-                        quit_after,
-                        needs_overwrite_confirm,
-                    },
+        self.spawn_dialog(
+            &self.save_as_dialog_active,
+            ctx,
+            move || {
+                let suggested = suggested_save_name(&default_name, is_multi_layer);
+                let dialog = rfd::FileDialog::new()
+                    .set_title("Save As")
+                    .set_file_name(&suggested);
+                let dialog = add_save_filters(dialog, is_multi_layer);
+                maybe_set_directory(dialog, initial_dir)
+            },
+            |dialog| dialog.save_file(),
+            move |mut path| {
+                let needs_overwrite_confirm = append_default_extension_if_missing(
+                    &mut path,
+                    default_save_extension(is_multi_layer),
+                    IMAGE_EXTENSIONS,
                 );
-            }
-        });
+                Some(IoEvent::SavePathPicked {
+                    tab_id,
+                    path,
+                    close_after,
+                    quit_after,
+                    needs_overwrite_confirm,
+                })
+            },
+        );
     }
 
     /// Spawn a background save. Returns `false` if this tab or destination path already has a save in flight.
@@ -515,14 +562,20 @@ impl IoManager {
         close_after: bool,
         quit_after: bool,
     ) -> bool {
-        let path_key = normalize_save_path_key(&path);
-        if self.in_flight_saves.contains_key(&tab_id)
-            || self.in_flight_save_paths.contains(&path_key)
-        {
+        if self.in_flight_saves.contains_key(&tab_id) {
             return false;
         }
-        self.in_flight_saves.insert(tab_id, path_key.clone());
-        self.in_flight_save_paths.insert(path_key);
+        if !self.in_flight_saves.is_empty() {
+            let path_key = normalize_save_path_key(&path);
+            if self
+                .in_flight_saves
+                .values()
+                .any(|in_flight| normalize_save_path_key(in_flight) == path_key)
+            {
+                return false;
+            }
+        }
+        self.in_flight_saves.insert(tab_id, path.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = save_document(&doc, &path).map_err(|e| e.to_string());
@@ -543,20 +596,20 @@ impl IoManager {
     }
 
     pub fn spawn_import_palette_dialog(&self, ctx: egui::Context, initial_dir: Option<PathBuf>) {
-        let Some(guard) = try_acquire_dialog(&self.import_palette_dialog_active) else {
-            return;
-        };
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let _guard = guard;
-            let mut dialog = rfd::FileDialog::new().set_title("Import Palette");
-            dialog = add_palette_import_filters(dialog);
-            dialog = maybe_set_directory(dialog, initial_dir);
-            if let Some(path) = dialog.pick_file() {
+        self.spawn_dialog(
+            &self.import_palette_dialog_active,
+            ctx,
+            move || {
+                let dialog = rfd::FileDialog::new().set_title("Import Palette");
+                let dialog = add_palette_import_filters(dialog);
+                maybe_set_directory(dialog, initial_dir)
+            },
+            |dialog| dialog.pick_file(),
+            |path| {
                 let bytes = read_palette_file_capped(&path);
-                send_event(&tx, &ctx, IoEvent::PaletteImportPicked { path, bytes });
-            }
-        });
+                Some(IoEvent::PaletteImportPicked { path, bytes })
+            },
+        );
     }
 
     pub fn spawn_export_palette_dialog_formats(
@@ -566,33 +619,30 @@ impl IoManager {
         suggested_name: String,
         colors: Vec<[u8; 4]>,
     ) {
-        let Some(guard) = try_acquire_dialog(&self.export_palette_dialog_active) else {
-            return;
-        };
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let _guard = guard;
-            let name = suggested_palette_export_name(&suggested_name);
-            let mut dialog = rfd::FileDialog::new()
-                .set_title("Export Palette")
-                .set_file_name(&name);
-            dialog = add_palette_export_filters(dialog);
-            dialog = maybe_set_directory(dialog, initial_dir);
-            if let Some(mut path) = dialog.save_file() {
+        let name_source = suggested_name.clone();
+        self.spawn_dialog(
+            &self.export_palette_dialog_active,
+            ctx,
+            move || {
+                let name = suggested_palette_export_name(&name_source);
+                let dialog = rfd::FileDialog::new()
+                    .set_title("Export Palette")
+                    .set_file_name(&name);
+                let dialog = add_palette_export_filters(dialog);
+                maybe_set_directory(dialog, initial_dir)
+            },
+            |dialog| dialog.save_file(),
+            move |mut path| {
                 let needs_overwrite_confirm =
                     append_default_extension_if_missing(&mut path, "hex", PALETTE_EXTENSIONS);
-                send_event(
-                    &tx,
-                    &ctx,
-                    IoEvent::PaletteExportPathPicked {
-                        path,
-                        suggested_name,
-                        colors,
-                        needs_overwrite_confirm,
-                    },
-                );
-            }
-        });
+                Some(IoEvent::PaletteExportPathPicked {
+                    path,
+                    suggested_name,
+                    colors,
+                    needs_overwrite_confirm,
+                })
+            },
+        );
     }
 
     pub fn spawn_write_palette_file(
@@ -603,7 +653,7 @@ impl IoManager {
         colors: Vec<[u8; 4]>,
     ) {
         self.in_flight_palette_writes
-            .fetch_add(1, Ordering::AcqRel);
+            .set(self.in_flight_palette_writes.get() + 1);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let bytes = format_palette_bytes_for_path(&path, &suggested_name, &colors);
@@ -621,33 +671,32 @@ impl IoManager {
         format: crate::ui::dialogs::ExportFormat,
         jpeg_quality: u8,
     ) {
-        let Some(guard) = try_acquire_dialog(&self.export_dialog_active) else {
-            return;
-        };
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let _guard = guard;
-            let suggested = suggested_export_name(&default_stem, format);
-            let mut dialog = rfd::FileDialog::new()
-                .set_title("Export")
-                .set_file_name(&suggested);
-            dialog = add_export_filters(dialog, format);
-            dialog = maybe_set_directory(dialog, initial_dir);
-            if let Some(mut path) = dialog.save_file() {
-                let needs_overwrite_confirm =
-                    append_default_extension_if_missing(&mut path, format.extension(), IMAGE_EXTENSIONS);
-                send_event(
-                    &tx,
-                    &ctx,
-                    IoEvent::ExportPathPicked {
-                        tab_id,
-                        path,
-                        jpeg_quality,
-                        needs_overwrite_confirm,
-                    },
+        self.spawn_dialog(
+            &self.export_dialog_active,
+            ctx,
+            move || {
+                let suggested = suggested_export_name(&default_stem, format);
+                let dialog = rfd::FileDialog::new()
+                    .set_title("Export")
+                    .set_file_name(&suggested);
+                let dialog = add_export_filters(dialog, format);
+                maybe_set_directory(dialog, initial_dir)
+            },
+            |dialog| dialog.save_file(),
+            move |mut path| {
+                let needs_overwrite_confirm = append_default_extension_if_missing(
+                    &mut path,
+                    format.extension(),
+                    IMAGE_EXTENSIONS,
                 );
-            }
-        });
+                Some(IoEvent::ExportPathPicked {
+                    tab_id,
+                    path,
+                    jpeg_quality,
+                    needs_overwrite_confirm,
+                })
+            },
+        );
     }
 
     pub fn spawn_export_document(
@@ -657,14 +706,13 @@ impl IoManager {
         path: PathBuf,
         jpeg_quality: u8,
     ) {
-        self.in_flight_exports.fetch_add(1, Ordering::AcqRel);
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let result = doc
-                .save_raster_image_with_quality(&path, jpeg_quality)
-                .map_err(|e| e.to_string());
-            send_event(&tx, &ctx, IoEvent::DocumentExported { path, result });
+        self.export_queue.borrow_mut().push_back(PendingExport {
+            ctx,
+            doc,
+            path,
+            jpeg_quality,
         });
+        self.pump_exports();
     }
 
     pub fn spawn_recovery_write(
@@ -676,6 +724,9 @@ impl IoManager {
         doc: Document,
         title: String,
     ) {
+        if self.recovery_write_in_flight(tab_id, revision) {
+            return;
+        }
         let token = crate::recovery::recovery_token(&dir, tab_id);
         let req = PendingRecoveryWrite {
             ctx,
@@ -686,19 +737,23 @@ impl IoManager {
             title,
             token,
         };
-        if self.recovery_active == Some(tab_id) || self.recovery_pending.contains_key(&tab_id) {
-            if !self.recovery_pending.contains_key(&tab_id) {
-                self.recovery_queue.push_back(tab_id);
-            }
-            self.recovery_pending.insert(tab_id, req);
-            return;
-        }
         if self.recovery_active.is_none() {
             self.start_recovery_write(req);
-        } else {
-            self.recovery_queue.push_back(tab_id);
-            self.recovery_pending.insert(tab_id, req);
+            return;
         }
+        if !self.recovery_pending.contains_key(&tab_id) {
+            self.recovery_queue.push_back(tab_id);
+        }
+        self.recovery_pending.insert(tab_id, req);
+    }
+
+    /// True while a recovery write for this tab and revision is active or queued.
+    pub fn recovery_write_in_flight(&self, tab_id: u64, revision: u64) -> bool {
+        self.recovery_active == Some((tab_id, revision))
+            || self
+                .recovery_pending
+                .get(&tab_id)
+                .is_some_and(|pending| pending.revision == revision)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -729,7 +784,7 @@ impl IoManager {
             sample_all_layers,
             op,
         };
-        if self.magic_select_in_flight.contains_key(&tab_id) {
+        if self.magic_select_in_flight.contains(&tab_id) {
             self.magic_select_pending.insert(tab_id, req);
         } else {
             self.start_magic_select(req);
@@ -739,12 +794,12 @@ impl IoManager {
     pub fn spawn_check_updates(&mut self, ctx: egui::Context, silent: bool) {
         if self.update_in_flight {
             if !silent {
-                self.pending_manual_check = Some(ctx);
+                self.pending_manual_check = true;
             }
             return;
         }
         self.update_in_flight = true;
-        self.pending_manual_check = None;
+        self.pending_manual_check = false;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = match updater::check_for_update() {
@@ -776,28 +831,23 @@ impl IoManager {
     }
 }
 
-impl Default for IoManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Prefer the active document's folder, then the newest recent file's folder.
+/// Directory existence is validated on the dialog worker by `maybe_set_directory`.
 pub fn initial_dialog_dir(state: &AppState) -> Option<PathBuf> {
-    if let Some(dir) = state
+    let doc_dir = state
         .doc
         .path
         .as_ref()
         .and_then(|p| p.parent())
-        .filter(|dir| dir.is_dir())
-    {
-        return Some(dir.to_path_buf());
-    }
-    state
-        .recent_files
-        .first()
-        .and_then(|p| p.parent())
-        .filter(|dir| dir.is_dir())
+        .filter(|dir| !dir.as_os_str().is_empty());
+    doc_dir
+        .or_else(|| {
+            state
+                .recent_files
+                .first()
+                .and_then(|p| p.parent())
+                .filter(|dir| !dir.as_os_str().is_empty())
+        })
         .map(Path::to_path_buf)
 }
 
@@ -810,6 +860,7 @@ pub fn clone_tab_doc_with_floating_committed(state: &AppState, tab_id: u64) -> O
     Some(doc)
 }
 
+#[cfg(not(test))]
 enum ClipboardCommand {
     SetImage {
         width: usize,
@@ -821,12 +872,14 @@ enum ClipboardCommand {
     },
 }
 
+#[cfg_attr(test, allow(dead_code))]
 enum ClipboardRead {
     Image(i32, i32, Vec<u8>),
     NoImage,
     Unavailable,
 }
 
+#[cfg(not(test))]
 fn ensure_clipboard(slot: &mut Option<arboard::Clipboard>) -> Option<&mut arboard::Clipboard> {
     if slot.is_none() {
         *slot = arboard::Clipboard::new().ok();
@@ -841,6 +894,7 @@ fn classify_clipboard_error(err: &arboard::Error) -> ClipboardRead {
     }
 }
 
+#[cfg(not(test))]
 fn clipboard_worker() -> &'static Sender<ClipboardCommand> {
     static WORKER: OnceLock<Sender<ClipboardCommand>> = OnceLock::new();
     WORKER.get_or_init(|| {
@@ -950,31 +1004,37 @@ pub fn copy_premul_to_clipboard(
     premul_rgba.truncate(expected);
     let (_, _, premul) = internal_fallback.insert((w, h, premul_rgba));
     let straight = premul_to_straight_rgba(premul);
+    #[cfg(not(test))]
     let _ = clipboard_worker().send(ClipboardCommand::SetImage {
         width: w as usize,
         height: h as usize,
         bytes: straight,
     });
+    #[cfg(test)]
+    let _ = straight;
 }
 
 /// Read the OS clipboard as premul RGBA, falling back to the in-app copy.
 pub fn paste_premul_from_clipboard(
     internal_fallback: &Option<(i32, i32, Vec<u8>)>,
 ) -> Option<(i32, i32, Vec<u8>)> {
-    let (reply_tx, reply_rx) = mpsc::channel();
-    if clipboard_worker()
-        .send(ClipboardCommand::GetImage { reply: reply_tx })
-        .is_ok()
+    #[cfg(not(test))]
     {
-        if let Ok(outcome) = reply_rx.recv() {
-            match outcome {
-                ClipboardRead::Image(w, h, premul) => {
-                    let (w, h, premul) =
-                        cap_clipboard_image(w, h, premul, MAX_CANVAS_DIMENSION);
-                    return Some((w, h, premul));
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if clipboard_worker()
+            .send(ClipboardCommand::GetImage { reply: reply_tx })
+            .is_ok()
+        {
+            if let Ok(outcome) = reply_rx.recv() {
+                match outcome {
+                    ClipboardRead::Image(w, h, premul) => {
+                        let (w, h, premul) =
+                            cap_clipboard_image(w, h, premul, MAX_CANVAS_DIMENSION);
+                        return Some((w, h, premul));
+                    }
+                    ClipboardRead::NoImage => return None,
+                    ClipboardRead::Unavailable => {}
                 }
-                ClipboardRead::NoImage => return None,
-                ClipboardRead::Unavailable => {}
             }
         }
     }
@@ -986,10 +1046,27 @@ fn send_event(tx: &Sender<IoEvent>, ctx: &egui::Context, event: IoEvent) {
     ctx.request_repaint();
 }
 
+fn complete_with_guard(
+    tx: &Sender<IoEvent>,
+    ctx: &egui::Context,
+    event: Option<IoEvent>,
+    guard: DoneGuard,
+) {
+    if let Some(event) = event {
+        let _ = tx.send(event);
+    }
+    drop(guard);
+    ctx.request_repaint();
+}
+
+fn pick_existing_dir(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|dir| dir.is_dir())
+}
+
 fn maybe_set_directory(dialog: rfd::FileDialog, initial_dir: Option<PathBuf>) -> rfd::FileDialog {
-    match initial_dir {
-        Some(dir) if dir.is_dir() => dialog.set_directory(dir),
-        _ => dialog,
+    match pick_existing_dir(initial_dir) {
+        Some(dir) => dialog.set_directory(dir),
+        None => dialog,
     }
 }
 
@@ -1006,7 +1083,7 @@ fn case_variants(exts: &[&str]) -> Vec<String> {
 }
 
 fn add_open_filters(dialog: rfd::FileDialog) -> rfd::FileDialog {
-    let images = case_variants(&["png", "jpg", "jpeg", "webp", "gif", "bmp", "ora"]);
+    let images = case_variants(IMAGE_EXTENSIONS);
     dialog
         .add_filter("Images", &images)
         .add_filter("All files", &["*"])
@@ -1066,16 +1143,24 @@ fn normalize_save_path_key_with(path: &Path, case_insensitive: bool) -> PathBuf 
     }
 }
 
-fn add_save_filters(dialog: rfd::FileDialog, is_multi_layer: bool) -> rfd::FileDialog {
+fn default_save_extension(is_multi_layer: bool) -> &'static str {
     if is_multi_layer {
-        dialog.add_filter("OpenRaster", &case_variants(&["ora"]))
+        "ora"
     } else {
-        dialog.add_filter("PNG", &case_variants(&["png"]))
+        "png"
     }
 }
 
+fn add_save_filters(dialog: rfd::FileDialog, is_multi_layer: bool) -> rfd::FileDialog {
+    let label = if is_multi_layer { "OpenRaster" } else { "PNG" };
+    let ext = default_save_extension(is_multi_layer);
+    dialog.add_filter(label, &case_variants(&[ext]))
+}
+
 fn add_palette_import_filters(dialog: rfd::FileDialog) -> rfd::FileDialog {
-    let exts = case_variants(&["hex", "gpl", "ase", "pal", "txt"]);
+    let mut exts = PALETTE_EXTENSIONS.to_vec();
+    exts.push("txt");
+    let exts = case_variants(&exts);
     dialog
         .add_filter("Palettes", &exts)
         .add_filter("All files", &["*"])
@@ -1085,25 +1170,35 @@ fn add_palette_export_filters(dialog: rfd::FileDialog) -> rfd::FileDialog {
     dialog.add_filter("Hex palette", &case_variants(&["hex"]))
 }
 
+fn export_format_extensions(format: crate::ui::dialogs::ExportFormat) -> &'static [&'static str] {
+    use crate::ui::dialogs::ExportFormat;
+    match format {
+        ExportFormat::Png => &["png"],
+        ExportFormat::Jpeg => &["jpg", "jpeg", "jpe"],
+        ExportFormat::WebP => &["webp"],
+        ExportFormat::Bmp => &["bmp"],
+        ExportFormat::Gif => &["gif"],
+    }
+}
+
 fn add_export_filters(
     dialog: rfd::FileDialog,
     format: crate::ui::dialogs::ExportFormat,
 ) -> rfd::FileDialog {
-    let selected_exts: &[&str] = match format {
-        crate::ui::dialogs::ExportFormat::Png => &["png"],
-        crate::ui::dialogs::ExportFormat::Jpeg => &["jpg", "jpeg"],
-        crate::ui::dialogs::ExportFormat::WebP => &["webp"],
-        crate::ui::dialogs::ExportFormat::Bmp => &["bmp"],
-        crate::ui::dialogs::ExportFormat::Gif => &["gif"],
-    };
-    dialog
-        .add_filter(format.label(), &case_variants(selected_exts))
-        .add_filter("PNG", &case_variants(&["png"]))
-        .add_filter("JPEG", &case_variants(&["jpg", "jpeg"]))
-        .add_filter("WebP", &case_variants(&["webp"]))
-        .add_filter("BMP", &case_variants(&["bmp"]))
-        .add_filter("GIF", &case_variants(&["gif"]))
-        .add_filter("All files", &["*"])
+    use crate::ui::dialogs::ExportFormat;
+    let mut dialog = dialog.add_filter(
+        format.label(),
+        &case_variants(export_format_extensions(format)),
+    );
+    for other in ExportFormat::ALL {
+        if other != format {
+            dialog = dialog.add_filter(
+                other.label(),
+                &case_variants(export_format_extensions(other)),
+            );
+        }
+    }
+    dialog.add_filter("All files", &["*"])
 }
 
 fn suggested_export_name(default_stem: &str, format: crate::ui::dialogs::ExportFormat) -> String {
@@ -1114,10 +1209,7 @@ fn suggested_export_name(default_stem: &str, format: crate::ui::dialogs::ExportF
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let lower = ext.to_ascii_lowercase();
         if IMAGE_EXTENSIONS.contains(&lower.as_str()) {
-            let matches_format = lower == format.extension()
-                || (matches!(format, crate::ui::dialogs::ExportFormat::Jpeg)
-                    && (lower == "jpeg" || lower == "jpe"));
-            if matches_format {
+            if export_format_extensions(format).contains(&lower.as_str()) {
                 return default_stem.to_string();
             }
             let stem = path
@@ -1162,7 +1254,7 @@ fn format_palette_bytes_for_path(path: &Path, suggested_name: &str, colors: &[[u
 }
 
 fn suggested_save_name(default_name: &str, is_multi_layer: bool) -> String {
-    let ext = if is_multi_layer { "ora" } else { "png" };
+    let ext = default_save_extension(is_multi_layer);
     if default_name.is_empty() {
         return format!("untitled.{ext}");
     }
@@ -1207,16 +1299,7 @@ fn tab_floating(state: &AppState, tab_id: u64) -> Option<&FloatingSelection> {
     }
 }
 
-fn commit_floating_onto_document(doc: &mut Document, floating: &FloatingSelection) {
-    let Some((x, y, w, h, premul)) =
-        crate::floating::rasterize_floating_to_premul_clipped(floating, doc.width, doc.height)
-    else {
-        return;
-    };
-    let active = doc.active_layer;
-    if doc.layers.get(active).is_some_and(|layer| layer.locked) {
-        return;
-    }
+fn restore_lifted_before(doc: &mut Document, floating: &FloatingSelection, active: usize) {
     if let Some((orig_idx, before)) = &floating.lifted_before {
         if *orig_idx != active {
             if let Some(layer) = doc.layers.get_mut(*orig_idx) {
@@ -1224,6 +1307,19 @@ fn commit_floating_onto_document(doc: &mut Document, floating: &FloatingSelectio
             }
         }
     }
+}
+
+fn commit_floating_onto_document(doc: &mut Document, floating: &FloatingSelection) {
+    let active = doc.active_layer;
+    if doc.layers.get(active).is_some_and(|layer| layer.locked) {
+        return;
+    }
+    let Some((x, y, w, h, premul)) =
+        crate::floating::rasterize_floating_to_premul_clipped(floating, doc.width, doc.height)
+    else {
+        return;
+    };
+    restore_lifted_before(doc, floating, active);
     let Some(layer) = doc.layers.get_mut(active) else {
         return;
     };
@@ -1232,98 +1328,65 @@ fn commit_floating_onto_document(doc: &mut Document, floating: &FloatingSelectio
 }
 
 fn read_palette_file_capped(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    if meta.len() > PALETTE_FILE_SIZE_CAP {
-        return Err(format!(
+    let cap_error = || {
+        format!(
             "Palette file exceeds the {} MB size cap",
             PALETTE_FILE_SIZE_CAP / (1024 * 1024)
-        ));
+        )
+    };
+    let meta = fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if meta.len() > PALETTE_FILE_SIZE_CAP {
+        return Err(cap_error());
     }
     let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut limited = file.take(PALETTE_FILE_SIZE_CAP.saturating_add(1));
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(meta.len().min(PALETTE_FILE_SIZE_CAP) as usize);
     limited
         .read_to_end(&mut buf)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
     if buf.len() as u64 > PALETTE_FILE_SIZE_CAP {
-        return Err(format!(
-            "Palette file exceeds the {} MB size cap",
-            PALETTE_FILE_SIZE_CAP / (1024 * 1024)
-        ));
+        return Err(cap_error());
     }
     Ok(buf)
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(not(windows))]
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let filename = path
-        .file_name()
-        .ok_or_else(|| "save path has no file name".to_string())?
-        .to_string_lossy();
-    let n = PALETTE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{filename}.wooly-tmp-{}-{n}", std::process::id()));
-    let write_result = (|| {
-        let mut file = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
-        atomic_rename_replace(&tmp, path)?;
-        #[cfg(not(windows))]
-        if let Ok(dir_file) = File::open(dir) {
-            let _ = dir_file.sync_all();
-        }
+    crate::document::atomic_write_with(path, |tmp| {
+        let mut file = File::create(tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
         Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
+    })
+    .map_err(|e| format!("write {}: {e}", path.display()))?;
+    #[cfg(not(windows))]
+    if let Ok(dir_file) = File::open(dir) {
+        let _ = dir_file.sync_all();
     }
-    write_result
+    Ok(())
 }
 
-fn atomic_rename_replace(tmp: &Path, dest: &Path) -> Result<(), String> {
-    if dest.exists() && !dest.is_file() {
-        return Err(format!(
-            "destination {} is not a regular file",
-            dest.display()
-        ));
-    }
-    fs::rename(tmp, dest).map_err(|e| format!("rename onto {}: {e}", dest.display()))
-}
-
-fn outline_segments_capped(
-    mask: &RegionMask,
-    width: u32,
-    height: u32,
-    bbox: (i32, i32, i32, i32),
-    max_spans: usize,
-) -> Vec<RegionOutlineSegment> {
-    let mut spans = 0usize;
-    for y in 0..height as usize {
-        for _ in mask.spans(y, 0, width as usize) {
-            spans += 1;
-            if spans > max_spans {
-                let (x, y0, w, h) = bbox;
-                return vec![
-                    (x, y0, x + w, y0),
-                    (x + w, y0, x + w, y0 + h),
-                    (x + w, y0 + h, x, y0 + h),
-                    (x, y0 + h, x, y0),
-                ];
-            }
-        }
-    }
-    region_mask_outline_segments(mask, width, height)
+fn active_layer_is_only_visible(doc: &Document) -> bool {
+    let Some(active) = doc.layers.get(doc.active_layer) else {
+        return false;
+    };
+    active.visible
+        && active.opacity >= 1.0
+        && doc
+            .layers
+            .iter()
+            .enumerate()
+            .all(|(i, layer)| i == doc.active_layer || !layer.visible || layer.opacity <= 0.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::Document;
-    use crate::state::{AppState, FloatingSelection};
+    use crate::document::BlendMode;
     use std::time::{Duration, Instant};
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -1334,19 +1397,40 @@ mod tests {
         dir
     }
 
-    fn wait_for_saved(io: &mut IoManager) -> IoEvent {
+    fn wait_for_event(io: &mut IoManager, pred: impl Fn(&IoEvent) -> bool) -> IoEvent {
         let start = Instant::now();
         loop {
             for event in io.poll_events() {
-                if matches!(event, IoEvent::DocumentSaved { .. }) {
+                if pred(&event) {
                     return event;
                 }
             }
             if start.elapsed() > Duration::from_secs(8) {
-                panic!("timed out waiting for DocumentSaved");
+                panic!("timed out waiting for I/O event");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn wait_for_events(
+        io: &mut IoManager,
+        count: usize,
+        pred: impl Fn(&IoEvent) -> bool,
+    ) -> Vec<IoEvent> {
+        let mut matched = Vec::with_capacity(count);
+        let start = Instant::now();
+        while matched.len() < count {
+            for event in io.poll_events() {
+                if pred(&event) {
+                    matched.push(event);
+                }
+            }
+            if start.elapsed() > Duration::from_secs(8) {
+                panic!("timed out waiting for I/O events");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        matched
     }
 
     #[test]
@@ -1358,13 +1442,11 @@ mod tests {
         fs::create_dir_all(&recent_dir).unwrap();
         let doc_path = doc_dir.join("art.png");
         let recent_path = recent_dir.join("old.png");
-        fs::write(&doc_path, b"x").unwrap();
-        fs::write(&recent_path, b"y").unwrap();
 
         let mut state = AppState::new();
         assert!(initial_dialog_dir(&state).is_none());
 
-        state.recent_files.push(recent_path.clone());
+        state.recent_files.push(recent_path);
         assert_eq!(
             initial_dialog_dir(&state).as_deref(),
             Some(recent_dir.as_path())
@@ -1376,14 +1458,40 @@ mod tests {
             Some(doc_dir.as_path())
         );
 
-        state.doc.path = Some(root.join("missing").join("gone.png"));
+        // No UI-thread stat: a missing document folder is still returned as the
+        // candidate and validated later on the dialog worker.
+        let missing_dir = root.join("missing");
+        state.doc.path = Some(missing_dir.join("gone.png"));
+        assert_eq!(
+            initial_dialog_dir(&state).as_deref(),
+            Some(missing_dir.as_path())
+        );
+
+        state.doc.path = Some(PathBuf::from("relative.png"));
         assert_eq!(
             initial_dialog_dir(&state).as_deref(),
             Some(recent_dir.as_path())
         );
 
+        state.doc.path = None;
         state.recent_files = vec![root.join("nope").join("x.png")];
+        assert_eq!(
+            initial_dialog_dir(&state).as_deref(),
+            Some(root.join("nope").as_path())
+        );
+
+        state.recent_files.clear();
         assert!(initial_dialog_dir(&state).is_none());
+
+        assert_eq!(
+            pick_existing_dir([doc_dir.clone(), recent_dir.clone()]),
+            Some(doc_dir.clone())
+        );
+        assert_eq!(
+            pick_existing_dir([missing_dir.clone(), recent_dir.clone()]),
+            Some(recent_dir.clone())
+        );
+        assert_eq!(pick_existing_dir([missing_dir]), None);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1412,11 +1520,7 @@ mod tests {
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
         state.doc.layers[0].pixels.fill(0);
-        let mut premul = vec![0u8; 2 * 2 * 4];
-        premul[0..4].copy_from_slice(&[200, 10, 10, 255]);
-        premul[4..8].copy_from_slice(&[200, 10, 10, 255]);
-        premul[8..12].copy_from_slice(&[200, 10, 10, 255]);
-        premul[12..16].copy_from_slice(&[200, 10, 10, 255]);
+        let premul = [200u8, 10, 10, 255].repeat(4);
         state.floating = Some(FloatingSelection::new_pasted(2, 2, premul, 1.0, 1.0));
         let tab1 = state.active_tab_id;
         let live_before = state.doc.layers[0].pixels.clone();
@@ -1457,7 +1561,9 @@ mod tests {
         assert!(io.has_in_flight_saves());
         assert!(!io.spawn_save_document(ctx, tab_id, doc, path.clone(), 4, false, false,));
 
-        match wait_for_saved(&mut io) {
+        match wait_for_event(&mut io, |event| {
+            matches!(event, IoEvent::DocumentSaved { .. })
+        }) {
             IoEvent::DocumentSaved {
                 tab_id: saved_id,
                 started_save_revision,
@@ -1480,6 +1586,41 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn save_guard_matches_symlinked_directory_alias() {
+        let root = temp_dir("symlink_guard");
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let doc = Document::new(4, 4);
+        assert!(io.spawn_save_document(
+            ctx.clone(),
+            1,
+            doc.clone(),
+            real.join("out.png"),
+            1,
+            false,
+            false,
+        ));
+        assert!(!io.spawn_save_document(
+            ctx,
+            2,
+            doc,
+            link.join("out.png"),
+            1,
+            false,
+            false,
+        ));
+        let _ = wait_for_event(&mut io, |event| {
+            matches!(event, IoEvent::DocumentSaved { .. })
+        });
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn copy_and_paste_clipboard_roundtrip_uses_fallback() {
         let premul = vec![128, 0, 0, 128, 0, 255, 0, 255];
@@ -1493,7 +1634,8 @@ mod tests {
         let pasted = paste_premul_from_clipboard(&fallback).expect("paste");
         assert_eq!(pasted.0, 2);
         assert_eq!(pasted.1, 1);
-        assert_eq!(pasted.2.len(), 8);
+        assert_eq!(pasted.2, [128, 0, 0, 128, 0, 255, 0, 255]);
+        assert!(paste_premul_from_clipboard(&None).is_none());
     }
 
     #[test]
@@ -1504,7 +1646,10 @@ mod tests {
         assert_eq!(read_palette_file_capped(&small).unwrap(), b"#ff0000\n");
 
         let big = root.join("big.hex");
-        fs::write(&big, vec![b'a'; (PALETTE_FILE_SIZE_CAP as usize) + 8]).unwrap();
+        File::create(&big)
+            .unwrap()
+            .set_len(PALETTE_FILE_SIZE_CAP + 8)
+            .unwrap();
         let err = read_palette_file_capped(&big).unwrap_err();
         assert!(err.contains("size cap"));
 
@@ -1513,21 +1658,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&dest).unwrap(), "#00ff00\n");
 
         let _ = fs::remove_dir_all(&root);
-    }
-
-    fn wait_for_event(io: &mut IoManager, pred: impl Fn(&IoEvent) -> bool) -> IoEvent {
-        let start = Instant::now();
-        loop {
-            for event in io.poll_events() {
-                if pred(&event) {
-                    return event;
-                }
-            }
-            if start.elapsed() > Duration::from_secs(8) {
-                panic!("timed out waiting for I/O event");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     #[test]
@@ -1590,40 +1720,38 @@ mod tests {
             }
         }
 
-        let io = IoManager::new();
+        let mut io = IoManager::new();
         let ctx = egui::Context::default();
         let low = root.join("low.jpg");
         let high = root.join("high.jpg");
         io.spawn_export_document(ctx.clone(), doc.clone(), low.clone(), 20);
         io.spawn_export_document(ctx, doc, high.clone(), 95);
+        assert_eq!(io.active_exports.get(), 1);
+        assert_eq!(io.export_queue.borrow().len(), 1);
         assert!(io.has_in_flight_saves());
 
-        let mut io = io;
+        let events = wait_for_events(&mut io, 2, |event| {
+            matches!(event, IoEvent::DocumentExported { .. })
+        });
         let mut saw_low = false;
         let mut saw_high = false;
-        let start = Instant::now();
-        while !(saw_low && saw_high) {
-            for event in io.poll_events() {
-                match event {
-                    IoEvent::DocumentExported { path, result } => {
-                        assert!(result.is_ok(), "{result:?}");
-                        if path == low {
-                            saw_low = true;
-                        } else if path == high {
-                            saw_high = true;
-                        }
+        for event in events {
+            match event {
+                IoEvent::DocumentExported { path, result } => {
+                    assert!(result.is_ok(), "{result:?}");
+                    if path == low {
+                        saw_low = true;
+                    } else if path == high {
+                        saw_high = true;
                     }
-                    other => panic!(
-                        "unexpected event: {}",
-                        matches!(other, IoEvent::OpenPicked(_))
-                    ),
                 }
+                other => panic!(
+                    "unexpected event: {}",
+                    matches!(other, IoEvent::OpenPicked(_))
+                ),
             }
-            if start.elapsed() > Duration::from_secs(8) {
-                panic!("timed out waiting for DocumentExported");
-            }
-            std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(saw_low && saw_high);
         assert!(!io.has_in_flight_saves());
         assert!(low.is_file() && high.is_file());
         assert!(fs::metadata(&high).unwrap().len() > fs::metadata(&low).unwrap().len());
@@ -1669,19 +1797,15 @@ mod tests {
         let doc = Document::new(8, 8);
         io.spawn_recovery_write(ctx.clone(), root.clone(), 3, 1, doc.clone(), "First".into());
         io.spawn_recovery_write(ctx, root.clone(), 3, 2, doc, "Second".into());
+        let events = wait_for_events(&mut io, 2, |event| {
+            matches!(event, IoEvent::RecoverySaved { .. })
+        });
         let mut revisions = Vec::new();
-        let start = Instant::now();
-        while revisions.len() < 2 {
-            for event in io.poll_events() {
-                if let IoEvent::RecoverySaved { tab_id, revision } = event {
-                    assert_eq!(tab_id, 3);
-                    revisions.push(revision);
-                }
+        for event in events {
+            if let IoEvent::RecoverySaved { tab_id, revision } = event {
+                assert_eq!(tab_id, 3);
+                revisions.push(revision);
             }
-            if start.elapsed() > Duration::from_secs(8) {
-                panic!("timed out waiting for coalesced recovery writes");
-            }
-            std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(revisions, vec![1, 2]);
         let loaded = crate::recovery::load_recovery_entries(&root);
@@ -1722,31 +1846,16 @@ mod tests {
         assert_eq!(suggested_palette_export_name("My.Palette"), "My.Palette.hex");
         assert_eq!(suggested_palette_export_name("studio.gpl"), "studio.gpl");
 
-        let io = IoManager::new();
         let _formats = IoManager::spawn_export_palette_dialog_formats;
         let _export = IoManager::spawn_export_dialog;
-        let _ = io;
         let _ = add_export_filters;
-
-        match (IoEvent::ExportPathPicked {
-            tab_id: 3,
-            path: PathBuf::from("out.jpg"),
-            jpeg_quality: 77,
-            needs_overwrite_confirm: false,
-        }) {
-            IoEvent::ExportPathPicked {
-                tab_id,
-                path,
-                jpeg_quality,
-                needs_overwrite_confirm,
-            } => {
-                assert_eq!(tab_id, 3);
-                assert_eq!(path, PathBuf::from("out.jpg"));
-                assert_eq!(jpeg_quality, 77);
-                assert!(!needs_overwrite_confirm);
-            }
-            _ => panic!("expected ExportPathPicked"),
+        for format in crate::ui::dialogs::ExportFormat::ALL {
+            assert!(export_format_extensions(format).contains(&format.extension()));
         }
+        assert_eq!(
+            export_format_extensions(crate::ui::dialogs::ExportFormat::Jpeg),
+            &["jpg", "jpeg", "jpe"]
+        );
     }
 
     #[test]
@@ -1760,10 +1869,14 @@ mod tests {
         assert!(io.spawn_save_document(ctx.clone(), 1, doc.clone(), path.clone(), 1, false, false));
         // Different tab saving to the exact same path must be rejected.
         assert!(!io.spawn_save_document(ctx.clone(), 2, doc.clone(), path.clone(), 1, false, false));
-        let _ = wait_for_saved(&mut io);
+        let _ = wait_for_event(&mut io, |event| {
+            matches!(event, IoEvent::DocumentSaved { .. })
+        });
         // Once finished, tab 2 can save to that path.
         assert!(io.spawn_save_document(ctx, 2, doc, path, 1, false, false));
-        let _ = wait_for_saved(&mut io);
+        let _ = wait_for_event(&mut io, |event| {
+            matches!(event, IoEvent::DocumentSaved { .. })
+        });
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1848,7 +1961,7 @@ mod tests {
         let ctx = egui::Context::default();
         io.update_in_flight = true;
         io.spawn_check_updates(ctx, false);
-        assert!(io.pending_manual_check.is_some());
+        assert!(io.pending_manual_check);
         io.tx
             .send(IoEvent::UpdateCheckDone {
                 result: Err("offline".into()),
@@ -1861,7 +1974,7 @@ mod tests {
             IoEvent::UpdateCheckDone { silent, .. } => assert!(!silent),
             _ => panic!("expected UpdateCheckDone"),
         }
-        assert!(io.pending_manual_check.is_none());
+        assert!(!io.pending_manual_check);
         assert!(!io.update_in_flight);
     }
 
@@ -1871,18 +1984,13 @@ mod tests {
         state.doc = Document::new(8, 8);
         state.doc.layers[0].pixels.fill(0);
         state.doc.layers[0].alpha_lock = true;
-        let mut premul = vec![0u8; 2 * 2 * 4];
-        for px in premul.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&[200, 10, 10, 255]);
-        }
+        let premul = [200u8, 10, 10, 255].repeat(4);
         state.floating = Some(FloatingSelection::new_pasted(2, 2, premul.clone(), 1.0, 1.0));
         let locked = clone_tab_doc_with_floating_committed(&state, state.active_tab_id).unwrap();
         assert_eq!(locked.layers[0].pixel_premul(1, 1), [0, 0, 0, 0]);
 
         state.doc.layers[0].alpha_lock = false;
         state.doc.add_layer();
-        state.doc.active_layer = 1;
-        state.doc.layers[1].pixels.fill(0);
         let before = state.doc.layers[0].pixels.clone();
         let mut lifted = FloatingSelection::new_pasted(2, 2, premul, 1.0, 1.0);
         lifted.lifted_before = Some((0, before.clone()));
@@ -1908,19 +2016,13 @@ mod tests {
             io.spawn_load_file(ctx.clone(), path.clone());
         }
         assert_eq!(io.pending_load_count(), 3);
-        let mut loaded = 0;
-        let start = Instant::now();
-        while loaded < 3 {
-            for event in io.poll_events() {
-                if let IoEvent::DocumentLoaded { result, .. } = event {
-                    assert!(result.is_ok(), "{:?}", result.err());
-                    loaded += 1;
-                }
+        let events = wait_for_events(&mut io, 3, |event| {
+            matches!(event, IoEvent::DocumentLoaded { .. })
+        });
+        for event in events {
+            if let IoEvent::DocumentLoaded { result, .. } = event {
+                assert!(result.is_ok(), "{:?}", result.err());
             }
-            if start.elapsed() > Duration::from_secs(8) {
-                panic!("timed out waiting for queued loads");
-            }
-            std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(io.pending_load_count(), 0);
         let _ = fs::remove_dir_all(&root);
@@ -1958,18 +2060,14 @@ mod tests {
             false,
             SelectionOp::Replace,
         );
+        let events = wait_for_events(&mut io, 2, |event| {
+            matches!(event, IoEvent::MagicSelectDone { .. })
+        });
         let mut seqs = Vec::new();
-        let start = Instant::now();
-        while seqs.len() < 2 {
-            for event in io.poll_events() {
-                if let IoEvent::MagicSelectDone { seq, .. } = event {
-                    seqs.push(seq);
-                }
+        for event in events {
+            if let IoEvent::MagicSelectDone { seq, .. } = event {
+                seqs.push(seq);
             }
-            if start.elapsed() > Duration::from_secs(8) {
-                panic!("timed out waiting for coalesced magic selects");
-            }
-            std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(seqs, vec![1, 2]);
     }
@@ -2005,27 +2103,58 @@ mod tests {
         let dest = root.join("out.hex");
         fs::create_dir_all(&dest).unwrap();
         let err = atomic_write_bytes(&dest, b"x").unwrap_err();
-        assert!(err.contains("not a regular file"));
+        assert!(err.contains("non-file destination"));
         assert!(dest.is_dir());
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn outline_segments_capped_falls_back_to_bbox_for_fragmented_masks() {
-        let mut dense = vec![0u8; 8 * 8];
-        for y in 0..8 {
-            for x in 0..8 {
-                if (x + y) % 2 == 0 {
-                    dense[y * 8 + x] = 1;
+    fn magic_select_async_caps_fragmented_outline_to_bbox() {
+        let mut doc = Document::new(512, 512);
+        doc.layers[0]
+            .pixels
+            .edit(0..512 * 512 * 4, |offset, dst| {
+                for (px, chunk) in (offset / 4..).zip(dst.as_chunks_mut::<4>().0) {
+                    let x = px % 512;
+                    let y = px / 512;
+                    *chunk = if (x + y) % 2 == 0 {
+                        [255, 0, 0, 255]
+                    } else {
+                        [0, 0, 255, 255]
+                    };
                 }
+            });
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        io.spawn_magic_select(
+            ctx,
+            1,
+            1,
+            1,
+            doc,
+            0,
+            0,
+            0,
+            false,
+            false,
+            SelectionOp::Replace,
+        );
+        match wait_for_event(&mut io, |event| matches!(event, IoEvent::MagicSelectDone { .. })) {
+            IoEvent::MagicSelectDone {
+                selection:
+                    Some(Selection::Region {
+                        mask,
+                        outline_segments,
+                        ..
+                    }),
+                ..
+            } => {
+                assert_eq!(mask.get(0, 0), 1);
+                assert_eq!(mask.get(1, 0), 0);
+                assert_eq!(outline_segments.len(), 4);
             }
+            _ => panic!("expected region selection"),
         }
-        let mask = RegionMask::from_dense(&dense, 8, 8);
-        let bbox = mask.tight_bbox().unwrap();
-        let capped = outline_segments_capped(&mask, 8, 8, bbox, 4);
-        assert_eq!(capped.len(), 4);
-        let full = outline_segments_capped(&mask, 8, 8, bbox, 4096);
-        assert!(full.len() > 4);
     }
 
     #[test]
@@ -2040,7 +2169,10 @@ mod tests {
         let ctx = egui::Context::default();
         io.spawn_load_file(ctx.clone(), img_path);
         assert_eq!(io.pending_load_count(), 1);
-        let _ = wait_for_event(&mut io, |e| matches!(e, IoEvent::DocumentLoaded { .. }));
+        match wait_for_event(&mut io, |e| matches!(e, IoEvent::DocumentLoaded { .. })) {
+            IoEvent::DocumentLoaded { result, .. } => assert!(result.is_ok()),
+            _ => panic!("expected DocumentLoaded"),
+        }
         assert_eq!(io.pending_load_count(), 0);
 
         io.spawn_magic_select(
@@ -2071,5 +2203,319 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_layer_is_only_visible_checks_visibility_and_opacity() {
+        let mut doc = Document::new(4, 4);
+        assert!(active_layer_is_only_visible(&doc));
+
+        doc.layers[0].opacity = 0.5;
+        assert!(!active_layer_is_only_visible(&doc));
+        doc.layers[0].opacity = 1.0;
+
+        doc.layers[0].visible = false;
+        assert!(!active_layer_is_only_visible(&doc));
+        doc.layers[0].visible = true;
+
+        doc.add_layer();
+        assert!(!active_layer_is_only_visible(&doc));
+        doc.layers[0].visible = false;
+        assert!(active_layer_is_only_visible(&doc));
+
+        doc.layers[1].opacity = 0.0;
+        assert!(!active_layer_is_only_visible(&doc));
+        doc.layers[1].opacity = 1.0;
+
+        doc.layers[0].visible = true;
+        doc.layers[0].opacity = 0.0;
+        assert!(active_layer_is_only_visible(&doc));
+
+        doc.active_layer = 99;
+        assert!(!active_layer_is_only_visible(&doc));
+    }
+
+    fn run_magic_select(io: &mut IoManager, doc: Document, sample_all_layers: bool) -> Selection {
+        let ctx = egui::Context::default();
+        io.spawn_magic_select(
+            ctx,
+            1,
+            1,
+            1,
+            doc,
+            2,
+            2,
+            10,
+            true,
+            sample_all_layers,
+            SelectionOp::Replace,
+        );
+        match wait_for_event(io, |event| matches!(event, IoEvent::MagicSelectDone { .. })) {
+            IoEvent::MagicSelectDone {
+                selection: Some(selection),
+                ..
+            } => selection,
+            _ => panic!("expected region selection"),
+        }
+    }
+
+    fn assert_region_selections_equal(a: &Selection, b: &Selection) {
+        match (a, b) {
+            (
+                Selection::Region {
+                    width: aw,
+                    height: ah,
+                    mask: am,
+                    tight_bbox: ab,
+                    outline_segments: ao,
+                    seed_color: ac,
+                },
+                Selection::Region {
+                    width: bw,
+                    height: bh,
+                    mask: bm,
+                    tight_bbox: bb,
+                    outline_segments: bo,
+                    seed_color: bc,
+                },
+            ) => {
+                assert_eq!((aw, ah), (bw, bh));
+                assert_eq!(ab, bb);
+                assert_eq!(ao, bo);
+                assert_eq!(ac, bc);
+                for y in 0..*ah as usize {
+                    for x in 0..*aw as usize {
+                        assert_eq!(am.get(x, y), bm.get(x, y), "mask mismatch at {x},{y}");
+                    }
+                }
+            }
+            _ => panic!("expected region selections"),
+        }
+    }
+
+    fn composite_region_selection(doc: &Document, x: u32, y: u32, tolerance: u8) -> Selection {
+        let comp = doc.composite();
+        let layer = doc.active_layer_ref().unwrap();
+        let seed_color = if tolerance > 0 {
+            let i = (y as usize * doc.width as usize + x as usize) * 4;
+            comp.get(i..i + 4).map(|s| [s[0], s[1], s[2], s[3]])
+        } else {
+            None
+        };
+        let (mask, bbox) = flood_select_with_options(layer, x, y, tolerance, true, Some(&comp));
+        let bbox = bbox.unwrap();
+        let outline = region_mask_outline_segments(&mask, doc.width, doc.height);
+        Selection::Region {
+            width: doc.width,
+            height: doc.height,
+            mask: Arc::new(mask),
+            tight_bbox: Some(bbox),
+            outline_segments: Arc::new(outline),
+            seed_color,
+        }
+    }
+
+    #[test]
+    fn magic_select_single_visible_layer_matches_composite_path() {
+        let mut io = IoManager::new();
+        let mut doc = Document::new(8, 8);
+        doc.layers[0].pixels.fill_color([200, 100, 50, 255]);
+        doc.add_layer();
+        doc.layers[1].pixels.fill_color([10, 20, 30, 255]);
+        doc.layers[1].visible = false;
+        doc.active_layer = 0;
+        assert!(active_layer_is_only_visible(&doc));
+
+        let expected = composite_region_selection(&doc, 2, 2, 10);
+        let via_composite = run_magic_select(&mut io, doc.clone(), true);
+        let via_active = run_magic_select(&mut io, doc.clone(), false);
+        assert_region_selections_equal(&via_composite, &expected);
+        assert_region_selections_equal(&via_active, &expected);
+
+        doc.layers[0].blend = BlendMode::Multiply;
+        let expected = composite_region_selection(&doc, 2, 2, 10);
+        let blended_composite = run_magic_select(&mut io, doc.clone(), true);
+        let blended_active = run_magic_select(&mut io, doc, false);
+        assert_region_selections_equal(&blended_composite, &expected);
+        assert_region_selections_equal(&blended_active, &expected);
+    }
+
+    #[test]
+    fn magic_select_samples_composite_when_active_is_not_only_visible() {
+        let mut io = IoManager::new();
+        let mut doc = Document::new(8, 8);
+        doc.layers[0].pixels.fill_color([255, 0, 0, 255]);
+        doc.add_layer();
+        doc.layers[1].pixels.fill_color([0, 0, 255, 255]);
+        doc.active_layer = 0;
+        assert!(!active_layer_is_only_visible(&doc));
+
+        let seed = |selection: &Selection| match selection {
+            Selection::Region { seed_color, .. } => *seed_color,
+            _ => panic!("expected region selection"),
+        };
+        let all_layers = run_magic_select(&mut io, doc.clone(), true);
+        let active_only = run_magic_select(&mut io, doc, false);
+        assert_eq!(seed(&all_layers), Some([0, 0, 255, 255]));
+        assert_eq!(seed(&active_only), Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn complete_with_guard_enqueues_event_before_releasing_guard() {
+        let (tx, rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+        let done = Arc::new(Mutex::new(HashSet::new()));
+        let guard = DoneGuard {
+            set: done.clone(),
+            tab_id: 42,
+        };
+        complete_with_guard(
+            &tx,
+            &ctx,
+            Some(IoEvent::RecoverySaved {
+                tab_id: 42,
+                revision: 3,
+            }),
+            guard,
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(IoEvent::RecoverySaved {
+                tab_id: 42,
+                revision: 3
+            })
+        ));
+        assert!(done.lock().unwrap().contains(&42));
+    }
+
+    #[test]
+    fn recovery_failed_write_clears_active_without_event() {
+        let root = temp_dir("recovery_fail");
+        let not_a_dir = root.join("not_a_dir");
+        fs::write(&not_a_dir, b"x").unwrap();
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let doc = Document::new(8, 8);
+        io.spawn_recovery_write(ctx, not_a_dir, 31, 2, doc, "Fail".into());
+        let start = Instant::now();
+        loop {
+            let events = io.poll_events();
+            assert!(!events
+                .iter()
+                .any(|event| matches!(event, IoEvent::RecoverySaved { .. })));
+            if io.recovery_active.is_none() {
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(8) {
+                panic!("timed out waiting for failed recovery write to clear active");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_write_dedupes_same_revision() {
+        let root = temp_dir("recovery_dedupe");
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let doc = Document::new(8, 8);
+        io.spawn_recovery_write(ctx.clone(), root.clone(), 4, 7, doc.clone(), "One".into());
+        io.spawn_recovery_write(ctx, root.clone(), 4, 7, doc, "One".into());
+        assert!(io.recovery_pending.is_empty());
+        assert!(io.recovery_queue.is_empty());
+        let events = wait_for_events(&mut io, 1, |event| {
+            matches!(event, IoEvent::RecoverySaved { .. })
+        });
+        assert!(matches!(
+            events[0],
+            IoEvent::RecoverySaved {
+                tab_id: 4,
+                revision: 7
+            }
+        ));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(io.poll_events().is_empty());
+        let loaded = crate::recovery::load_recovery_entries(&root);
+        assert_eq!(loaded.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_prunes_pending_snapshot_for_cancelled_tab() {
+        let root = temp_dir("recovery_cancel");
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let doc = Document::new(8, 8);
+        io.spawn_recovery_write(ctx.clone(), root.clone(), 1, 1, doc.clone(), "Active".into());
+        io.spawn_recovery_write(ctx.clone(), root.clone(), 2, 1, doc, "Closed".into());
+        assert!(io.recovery_pending.contains_key(&2));
+        crate::recovery::remove_recovery_entry(&root, 2);
+        let mut events = io.poll_events();
+        assert!(!io.recovery_pending.contains_key(&2));
+        assert!(!io.recovery_queue.contains(&2));
+        if !events
+            .iter()
+            .any(|event| matches!(event, IoEvent::RecoverySaved { tab_id: 1, .. }))
+        {
+            events.extend(wait_for_events(&mut io, 1, |event| {
+                matches!(event, IoEvent::RecoverySaved { .. })
+            }));
+        }
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, IoEvent::RecoverySaved { tab_id: 1, .. })));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(io.poll_events().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_write_dedupes_pending_same_revision() {
+        let root = temp_dir("recovery_pending_dedupe");
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let doc = Document::new(8, 8);
+        io.spawn_recovery_write(ctx.clone(), root.clone(), 1, 1, doc.clone(), "Active".into());
+        io.spawn_recovery_write(ctx.clone(), root.clone(), 2, 1, doc.clone(), "Pending".into());
+        io.spawn_recovery_write(ctx, root.clone(), 2, 1, doc, "Pending".into());
+        assert_eq!(io.recovery_queue.len(), 1);
+        assert_eq!(io.recovery_pending.get(&2).map(|req| req.revision), Some(1));
+        let events = wait_for_events(&mut io, 2, |event| {
+            matches!(event, IoEvent::RecoverySaved { .. })
+        });
+        let mut tab_ids: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                IoEvent::RecoverySaved { tab_id, .. } => Some(*tab_id),
+                _ => None,
+            })
+            .collect();
+        tab_ids.sort_unstable();
+        assert_eq!(tab_ids, vec![1, 2]);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(io.poll_events().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_floating_skips_locked_and_missing_active_layer() {
+        let mut doc = Document::new(8, 8);
+        doc.layers[0].pixels.fill_color([10, 20, 30, 255]);
+        doc.layers[0].locked = true;
+        let premul = [200u8, 10, 10, 255].repeat(4);
+        let floating = FloatingSelection::new_pasted(2, 2, premul.clone(), 1.0, 1.0);
+        commit_floating_onto_document(&mut doc, &floating);
+        assert_eq!(doc.layers[0].pixel_premul(1, 1), [10, 20, 30, 255]);
+
+        let mut doc = Document::new(8, 8);
+        doc.layers[0].pixels.fill_color([10, 20, 30, 255]);
+        let before = doc.layers[0].pixels.clone();
+        doc.layers[0].pixels.fill_color([1, 2, 3, 255]);
+        doc.active_layer = 99;
+        let mut lifted = FloatingSelection::new_pasted(2, 2, premul, 1.0, 1.0);
+        lifted.lifted_before = Some((0, before.clone()));
+        commit_floating_onto_document(&mut doc, &lifted);
+        assert_eq!(doc.layers[0].pixels, before);
     }
 }
