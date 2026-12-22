@@ -45,12 +45,24 @@ impl LayerPixels {
         self.width * self.height * 4
     }
 
+    /// Approximate heap footprint: the tile directory plus every non-static tile.
+    pub fn heap_bytes(&self) -> usize {
+        let directory = self.tiles.capacity() * size_of::<Tile>();
+        let tiles = self
+            .tiles
+            .iter()
+            .filter(|tile| !Arc::ptr_eq(tile, &CLEAR) && !Arc::ptr_eq(tile, &WHITE))
+            .count()
+            * TILE_BYTES;
+        directory + tiles
+    }
+
     pub fn fill(&mut self, value: u8) {
         self.fill_color([value; 4]);
     }
 
     pub fn fill_color(&mut self, color: [u8; 4]) {
-        let tile = match color {
+        let full_tile = match color {
             [0, 0, 0, 0] => CLEAR.clone(),
             [255, 255, 255, 255] => WHITE.clone(),
             _ => {
@@ -61,7 +73,25 @@ impl LayerPixels {
                 Arc::new(tile)
             }
         };
-        self.tiles = Arc::new(vec![tile; self.tiles.len()]);
+        let mut tiles = Vec::with_capacity(self.tiles.len());
+        for index in 0..self.tiles.len() {
+            let (_, _, w, h) = self.tile_bounds(index);
+            if w as usize == SIDE && h as usize == SIDE {
+                tiles.push(full_tile.clone());
+            } else if color == [0, 0, 0, 0] {
+                tiles.push(CLEAR.clone());
+            } else {
+                let mut tile = [0; TILE_BYTES];
+                for row in 0..h as usize {
+                    let start = row * SIDE * 4;
+                    for px in tile[start..start + w as usize * 4].as_chunks_mut::<4>().0 {
+                        *px = color;
+                    }
+                }
+                tiles.push(Arc::new(tile));
+            }
+        }
+        self.tiles = Arc::new(tiles);
     }
 
     pub fn tile_count(&self) -> usize {
@@ -114,13 +144,70 @@ impl LayerPixels {
     }
 
     pub fn compact(&mut self, index: usize) {
-        let tile = self.tile(index);
-        let replacement = if tile.iter().all(|&v| v == 0) {
+        let (_, _, w, h) = self.tile_bounds(index);
+        let (w, h) = (w as usize, h as usize);
+        let full = w == SIDE && h == SIDE;
+        let (all_zero, all_255, valid_all_zero, padding_zero) = {
+            let tile = self.tile(index);
+            if full {
+                (
+                    tile.iter().all(|&v| v == 0),
+                    tile.iter().all(|&v| v == 255),
+                    false,
+                    true,
+                )
+            } else {
+                let valid_all_zero = (0..h).all(|y| {
+                    let r = y * SIDE * 4..(y * SIDE + w) * 4;
+                    tile[r].iter().all(|&v| v == 0)
+                });
+                let padding_zero = (0..SIDE).all(|y| {
+                    if y < h {
+                        tile[y * SIDE * 4 + w * 4..(y + 1) * SIDE * 4]
+                            .iter()
+                            .all(|&v| v == 0)
+                    } else {
+                        tile[y * SIDE * 4..(y + 1) * SIDE * 4]
+                            .iter()
+                            .all(|&v| v == 0)
+                    }
+                });
+                (false, false, valid_all_zero, padding_zero)
+            }
+        };
+        if full {
+            if all_zero {
+                Arc::make_mut(&mut self.tiles)[index] = CLEAR.clone();
+            } else if all_255 {
+                Arc::make_mut(&mut self.tiles)[index] = WHITE.clone();
+            }
+            return;
+        }
+        if valid_all_zero {
+            Arc::make_mut(&mut self.tiles)[index] = CLEAR.clone();
+            return;
+        }
+        if !padding_zero {
+            let mut normalized = [0u8; TILE_BYTES];
+            let tile = self.tile(index);
+            for y in 0..h {
+                let start = y * SIDE * 4;
+                normalized[start..start + w * 4].copy_from_slice(&tile[start..start + w * 4]);
+            }
+            Arc::make_mut(&mut self.tiles)[index] = Arc::new(normalized);
+        }
+    }
+
+    pub fn set_tile(&mut self, index: usize, bytes: &[u8; TILE_BYTES]) {
+        if self.tiles[index].as_ref() == bytes {
+            return;
+        }
+        let replacement = if bytes.iter().all(|&v| v == 0) {
             CLEAR.clone()
-        } else if tile.iter().all(|&v| v == 255) {
+        } else if bytes.iter().all(|&v| v == 255) {
             WHITE.clone()
         } else {
-            return;
+            Arc::new(*bytes)
         };
         Arc::make_mut(&mut self.tiles)[index] = replacement;
     }
@@ -292,5 +379,104 @@ mod tests {
             assert!(snapshot.is_clear(i));
             assert_eq!(pixels.same_tile(&snapshot, i), i >= 4);
         }
+    }
+
+    #[test]
+    fn heap_bytes_counts_directory_and_non_static_tiles_only() {
+        let mut pixels = LayerPixels::new(8192, 8192);
+        let directory = pixels.tile_count() * size_of::<Tile>();
+        assert_eq!(pixels.heap_bytes(), directory);
+        pixels[0] = 7;
+        assert_eq!(pixels.heap_bytes(), directory + TILE_BYTES);
+        pixels.fill_color([255, 255, 255, 255]);
+        assert_eq!(pixels.heap_bytes(), directory);
+        pixels.fill_color([10, 20, 30, 255]);
+        assert_eq!(
+            pixels.heap_bytes(),
+            directory + pixels.tile_count() * TILE_BYTES
+        );
+    }
+
+    #[test]
+    fn fill_color_and_copy_from_slice_zero_edge_padding() {
+        let mut pixels = LayerPixels::new(65, 65);
+        pixels.fill_color([255, 255, 255, 255]);
+        assert_eq!(pixels.tile(0), &[255; TILE_BYTES]);
+        let edge = pixels.tile(1);
+        assert_eq!(&edge[0..4], &[255, 255, 255, 255]);
+        for y in 0..64 {
+            assert!(edge[y * SIDE * 4 + 4..(y + 1) * SIDE * 4]
+                .iter()
+                .all(|&v| v == 0));
+        }
+        assert_eq!(pixels.tile(2)[0..4], [255, 255, 255, 255]);
+        for y in 0..1 {
+            assert!(pixels.tile(2)[y * SIDE * 4 + 256..(y + 1) * SIDE * 4]
+                .iter()
+                .all(|&v| v == 0));
+        }
+        assert!(pixels.tile(2)[SIDE * 4..].iter().all(|&v| v == 0));
+
+        let mut copied = LayerPixels::new(65, 65);
+        let mut raw = vec![0u8; 65 * 65 * 4];
+        for px in raw.as_chunks_mut::<4>().0 {
+            *px = [255, 255, 255, 255];
+        }
+        copied.copy_from_slice(&raw);
+        assert_eq!(copied, pixels);
+        assert_eq!(copied.tile(1), pixels.tile(1));
+        for y in 0..64 {
+            assert!(copied.tile(1)[y * SIDE * 4 + 4..(y + 1) * SIDE * 4]
+                .iter()
+                .all(|&v| v == 0));
+        }
+    }
+
+    #[test]
+    fn compact_normalizes_edge_padding_and_clears_zero_tiles() {
+        let mut pixels = LayerPixels::new(65, 65);
+        pixels.fill_color([255, 255, 255, 255]);
+        pixels.tile_mut(1)[4] = 9;
+        pixels.compact(1);
+        for y in 0..64 {
+            assert!(pixels.tile(1)[y * SIDE * 4 + 4..(y + 1) * SIDE * 4]
+                .iter()
+                .all(|&v| v == 0));
+        }
+
+        let mut zeroed = LayerPixels::new(65, 65);
+        zeroed.tile_mut(1)[4] = 9;
+        zeroed.compact(1);
+        assert!(zeroed.is_clear(1));
+
+        let mut full = LayerPixels::new(64, 64);
+        full.fill_color([255, 255, 255, 255]);
+        full.tile_mut(0)[0] = 0;
+        full.tile_mut(0)[0] = 255;
+        full.compact(0);
+        assert_eq!(full.tile(0), &[255; TILE_BYTES]);
+    }
+
+    #[test]
+    fn partial_eq_ignores_padding_and_read_into_crosses_tiles() {
+        let mut a = LayerPixels::new(65, 65);
+        a.fill_color([255, 255, 255, 255]);
+        let mut b = a.clone();
+        b.tile_mut(1)[4] = 9;
+        assert_eq!(a, b);
+        b[0] = 0;
+        assert_ne!(a, b);
+
+        let mut pixels = LayerPixels::new(131, 73);
+        let mut expected = vec![0u8; pixels.len()];
+        for (i, b) in expected.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        pixels.copy_from_slice(&expected);
+        let start = (63 * 131 + 62) * 4 + 1;
+        let len = 300;
+        let mut actual = vec![0u8; len];
+        pixels.read_into(start, &mut actual);
+        assert_eq!(actual, expected[start..start + len]);
     }
 }

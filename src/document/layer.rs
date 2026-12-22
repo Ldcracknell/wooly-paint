@@ -39,36 +39,6 @@ impl BlendMode {
         }
     }
 
-    #[cfg(test)]
-    pub fn dropdown_index(self) -> u32 {
-        match self {
-            BlendMode::Normal => 0,
-            BlendMode::Multiply => 1,
-            BlendMode::Screen => 2,
-            BlendMode::Overlay => 3,
-            BlendMode::Darken => 4,
-            BlendMode::Lighten => 5,
-            BlendMode::SoftLight => 6,
-            BlendMode::Difference => 7,
-            BlendMode::Add => 8,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn from_dropdown_index(idx: u32) -> Self {
-        match idx {
-            1 => BlendMode::Multiply,
-            2 => BlendMode::Screen,
-            3 => BlendMode::Overlay,
-            4 => BlendMode::Darken,
-            5 => BlendMode::Lighten,
-            6 => BlendMode::SoftLight,
-            7 => BlendMode::Difference,
-            8 => BlendMode::Add,
-            _ => BlendMode::Normal,
-        }
-    }
-
     pub fn ora_composite_op(self) -> &'static str {
         match self {
             BlendMode::Normal => "svg:src-over",
@@ -168,15 +138,6 @@ mod tests {
         assert_eq!(BlendMode::SoftLight.as_str(), "Soft Light");
         assert_eq!(BlendMode::Difference.as_str(), "Difference");
         assert_eq!(BlendMode::Add.as_str(), "Add");
-    }
-
-    #[test]
-    fn t01_blendmode_dropdown_roundtrip() {
-        for (expected_idx, mode) in BlendMode::ALL.into_iter().enumerate() {
-            assert_eq!(mode.dropdown_index(), expected_idx as u32);
-            assert_eq!(BlendMode::from_dropdown_index(expected_idx as u32), mode);
-        }
-        assert_eq!(BlendMode::from_dropdown_index(99), BlendMode::Normal);
     }
 
     #[test]
