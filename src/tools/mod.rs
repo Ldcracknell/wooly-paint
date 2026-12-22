@@ -8501,55 +8501,13 @@ mod tests {
 
     // ---- B7 parity / measurement harness (test-only) ----
 
-    std::thread_local! {
-        static ALLOC_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-        static ALLOC_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    }
-
-    struct CountingAlloc;
-
-    unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
-        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-            let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
-            let _ = ALLOC_BYTES.try_with(|c| c.set(c.get() + layout.size() as u64));
-            unsafe { std::alloc::System.alloc(layout) }
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-            let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
-            let _ = ALLOC_BYTES.try_with(|c| c.set(c.get() + layout.size() as u64));
-            unsafe { std::alloc::System.alloc_zeroed(layout) }
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-            unsafe { std::alloc::System.dealloc(ptr, layout) }
-        }
-
-        unsafe fn realloc(
-            &self,
-            ptr: *mut u8,
-            layout: std::alloc::Layout,
-            new_size: usize,
-        ) -> *mut u8 {
-            let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
-            let _ = ALLOC_BYTES.try_with(|c| c.set(c.get() + new_size as u64));
-            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
-        }
-    }
-
-    #[global_allocator]
-    static B7_TEST_ALLOC: CountingAlloc = CountingAlloc;
-
     fn alloc_counters() -> (u64, u64) {
-        (
-            ALLOC_COUNT.with(|c| c.get()),
-            ALLOC_BYTES.with(|c| c.get()),
-        )
+        let (allocs, bytes) = crate::ui::canvas::alloc_counter::stop();
+        (allocs as u64, bytes as u64)
     }
 
     fn reset_alloc_counters() {
-        ALLOC_COUNT.with(|c| c.set(0));
-        ALLOC_BYTES.with(|c| c.set(0));
+        crate::ui::canvas::alloc_counter::start();
     }
 
     fn fnv_mix(h: &mut u64, bytes: &[u8]) {

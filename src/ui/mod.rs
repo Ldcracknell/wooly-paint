@@ -6100,7 +6100,10 @@ mod visual_tests {
         let mut painted = Vec::new();
         for _ in 0..3 {
             let mut doc = Document::new(4096, 4096);
-            doc.layers[0].pixels.fill_color([10, 20, 30, 255]);
+            let pixels = &mut doc.layers[0].pixels;
+            for tile in 0..pixels.tile_count() {
+                pixels.tile_mut(tile)[0] = (tile % 251) as u8;
+            }
             let id = app.state.add_tab(doc, false, false, false);
             painted.push(id);
         }
@@ -6743,59 +6746,11 @@ mod visual_tests {
     }
 
 
-    struct CountingAlloc;
-    thread_local! {
-        static ALLOC_TRACKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        static ALLOC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        static ALLOC_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    fn record_test_alloc(size: usize) {
-        let _ = ALLOC_TRACKING.try_with(|tracking| {
-            if tracking.get() {
-                let _ = ALLOC_COUNT.try_with(|count| count.set(count.get() + 1));
-                let _ = ALLOC_BYTES.try_with(|bytes| bytes.set(bytes.get() + size));
-            }
-        });
-    }
-
-    unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
-        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-            record_test_alloc(layout.size());
-            std::alloc::System.alloc(layout)
-        }
-        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-            record_test_alloc(layout.size());
-            std::alloc::System.alloc_zeroed(layout)
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-            std::alloc::System.dealloc(ptr, layout)
-        }
-        unsafe fn realloc(
-            &self,
-            ptr: *mut u8,
-            layout: std::alloc::Layout,
-            new_size: usize,
-        ) -> *mut u8 {
-            record_test_alloc(new_size);
-            std::alloc::System.realloc(ptr, layout, new_size)
-        }
-    }
-
-    #[global_allocator]
-    static GLOBAL_ALLOCATOR: CountingAlloc = CountingAlloc;
-
     fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
-        let _ = ALLOC_COUNT.try_with(|c| c.set(0));
-        let _ = ALLOC_BYTES.try_with(|b| b.set(0));
-        let _ = ALLOC_TRACKING.try_with(|t| t.set(true));
+        crate::ui::canvas::alloc_counter::start();
         let result = f();
-        let _ = ALLOC_TRACKING.try_with(|t| t.set(false));
-        (
-            result,
-            ALLOC_COUNT.try_with(|c| c.get()).unwrap_or(0),
-            ALLOC_BYTES.try_with(|b| b.get()).unwrap_or(0),
-        )
+        let (allocs, bytes) = crate::ui::canvas::alloc_counter::stop();
+        (result, allocs, bytes)
     }
 
     fn bench_app_4096() -> (egui::Context, WoolyApp) {

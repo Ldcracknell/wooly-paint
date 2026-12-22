@@ -26,54 +26,11 @@ const PROP_LABEL_W: f32 = 46.0;
 
 #[cfg(test)]
 pub(crate) mod bench_support {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    struct CountingAlloc;
-    static TRACKING: AtomicBool = AtomicBool::new(false);
-    static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-    static BYTES: AtomicUsize = AtomicUsize::new(0);
-
-    unsafe impl GlobalAlloc for CountingAlloc {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if TRACKING.load(Ordering::Relaxed) {
-                ALLOCS.fetch_add(1, Ordering::Relaxed);
-                BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-            }
-            unsafe { System.alloc(layout) }
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            if TRACKING.load(Ordering::Relaxed) {
-                ALLOCS.fetch_add(1, Ordering::Relaxed);
-                BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-            }
-            unsafe { System.alloc_zeroed(layout) }
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            if TRACKING.load(Ordering::Relaxed) {
-                ALLOCS.fetch_add(1, Ordering::Relaxed);
-                BYTES.fetch_add(new_size, Ordering::Relaxed);
-            }
-            unsafe { System.realloc(ptr, layout, new_size) }
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) }
-        }
-    }
-
-    #[global_allocator]
-    static GLOBAL: CountingAlloc = CountingAlloc;
-
     pub(crate) fn measure<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
-        ALLOCS.store(0, Ordering::SeqCst);
-        BYTES.store(0, Ordering::SeqCst);
-        TRACKING.store(true, Ordering::SeqCst);
+        crate::ui::canvas::alloc_counter::start();
         let out = f();
-        TRACKING.store(false, Ordering::SeqCst);
-        (out, ALLOCS.load(Ordering::SeqCst), BYTES.load(Ordering::SeqCst))
+        let (allocs, bytes) = crate::ui::canvas::alloc_counter::stop();
+        (out, allocs, bytes)
     }
 }
 

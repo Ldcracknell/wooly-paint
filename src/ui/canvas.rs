@@ -6463,7 +6463,7 @@ mod tests {
 // Timing/allocation harness appended to src/ui/canvas.rs tests module (B5).
 // Run with: cargo test --release --lib -- --ignored --nocapture bench_
 #[cfg(test)]
-mod alloc_counter {
+pub(crate) mod alloc_counter {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
