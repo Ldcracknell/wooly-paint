@@ -9,10 +9,63 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
 static MANIFEST_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-static CLEAR_EPOCH: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static TAB_CANCEL: LazyLock<Mutex<HashMap<(PathBuf, u64), u64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+const TAB_CANCEL_CAP: usize = 1024;
+const ABSENT_TAB_BIT: u64 = 1 << 63;
+
+#[derive(Default)]
+struct CancelState {
+    // Per-dir clear epochs are kept for the process lifetime: dropping an entry would reset the
+    // epoch to 0 and let stale pre-clear tokens match again. Production has a single recovery dir.
+    clear_epoch: HashMap<PathBuf, u64>,
+    tab_cancel: HashMap<PathBuf, HashMap<u64, u64>>,
+    // Absent-tab tokens use a high-bit namespace so they can never collide with per-tab counters.
+    tab_floor: HashMap<PathBuf, u64>,
+    next_epoch: u64,
+    next_tab_cancel: u64,
+}
+
+static CANCEL_STATE: LazyLock<Mutex<CancelState>> =
+    LazyLock::new(|| Mutex::new(CancelState::default()));
+
+impl CancelState {
+    fn clear_epoch(&self, dir: &Path) -> u64 {
+        self.clear_epoch.get(dir).copied().unwrap_or(0)
+    }
+
+    fn tab_cancel(&self, dir: &Path, tab_id: u64) -> u64 {
+        match self.tab_cancel.get(dir).and_then(|tabs| tabs.get(&tab_id)) {
+            Some(&value) => value,
+            None => self.tab_floor.get(dir).copied().unwrap_or(0),
+        }
+    }
+
+    fn bump_clear_epoch(&mut self, dir: &Path) {
+        self.next_epoch += 1;
+        let epoch = self.next_epoch;
+        self.clear_epoch.insert(dir.to_path_buf(), epoch);
+    }
+
+    fn bump_tab_cancel(&mut self, dir: &Path, tab_id: u64) {
+        self.next_tab_cancel += 1;
+        let value = self.next_tab_cancel;
+        let tabs = self.tab_cancel.entry(dir.to_path_buf()).or_default();
+        if let Some(slot) = tabs.get_mut(&tab_id) {
+            *slot = value;
+            return;
+        }
+        if tabs.len() >= TAB_CANCEL_CAP {
+            // Raising the absent-tab floor prevents a stale token for the evicted tab (or one
+            // minted while absent) from matching again; absent-tab tokens minted before eviction
+            // are conservatively cancelled, which only happens past the 1024-tab cap.
+            if let Some((&old_tab, &old_value)) = tabs.iter().min_by_key(|(_, &v)| v) {
+                tabs.remove(&old_tab);
+                let floor = self.tab_floor.entry(dir.to_path_buf()).or_insert(0);
+                *floor = (*floor).max(ABSENT_TAB_BIT | old_value);
+            }
+        }
+        tabs.insert(tab_id, value);
+    }
+}
 
 /// Cancellation token captured when a recovery write is requested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,26 +103,31 @@ fn session_id() -> u64 {
 }
 
 pub fn recovery_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("wooly-paint").join("recovery")
-    }
-    #[cfg(not(windows))]
-    {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var_os("HOME")
+    static RECOVERY_DIR: OnceLock<PathBuf> = OnceLock::new();
+    RECOVERY_DIR
+        .get_or_init(|| {
+            #[cfg(windows)]
+            {
+                let base = std::env::var_os("APPDATA")
                     .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".config")
-            });
-        base.join("wooly-paint").join("recovery")
-    }
+                    .unwrap_or_else(|| PathBuf::from("."));
+                base.join("wooly-paint").join("recovery")
+            }
+            #[cfg(not(windows))]
+            {
+                let base = std::env::var_os("XDG_CONFIG_HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from("."))
+                            .join(".config")
+                    });
+                base.join("wooly-paint").join("recovery")
+            }
+        })
+        .clone()
 }
 
 fn valid_entry_file_name(name: &str) -> bool {
@@ -143,9 +201,9 @@ fn write_manifest(dir: &Path, m: &RecoveryManifest) -> Result<()> {
     ));
     let result = (|| -> Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(m)?)?;
+        file.write_all(&serde_json::to_vec(m)?)?;
         file.sync_all()?;
-        if path.exists() && !path.is_file() {
+        if std::fs::metadata(&path).is_ok_and(|meta| !meta.is_file()) {
             anyhow::bail!("manifest path {} is not a regular file", path.display());
         }
         std::fs::rename(&tmp, &path)?;
@@ -163,43 +221,16 @@ fn write_manifest(dir: &Path, m: &RecoveryManifest) -> Result<()> {
 
 /// Capture the cancellation state for a recovery write to `tab_id` in `dir`.
 pub fn recovery_token(dir: &Path, tab_id: u64) -> RecoveryToken {
-    let key = dir.to_path_buf();
-    let clear_epoch = *CLEAR_EPOCH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .unwrap_or(&0);
-    let tab_cancel = *TAB_CANCEL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(key, tab_id))
-        .unwrap_or(&0);
+    let state = CANCEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
     RecoveryToken {
-        clear_epoch,
-        tab_cancel,
+        clear_epoch: state.clear_epoch(dir),
+        tab_cancel: state.tab_cancel(dir, tab_id),
     }
-}
-
-fn token_is_current(dir: &Path, tab_id: u64, token: RecoveryToken) -> bool {
-    let key = dir.to_path_buf();
-    let clear_epoch = *CLEAR_EPOCH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .unwrap_or(&0);
-    if clear_epoch != token.clear_epoch {
-        return false;
-    }
-    let current = *TAB_CANCEL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(key, tab_id))
-        .unwrap_or(&0);
-    current == token.tab_cancel
 }
 
 pub fn recovery_token_is_current(dir: &Path, tab_id: u64, token: RecoveryToken) -> bool {
-    token_is_current(dir, tab_id, token)
+    let state = CANCEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.clear_epoch(dir) == token.clear_epoch && state.tab_cancel(dir, tab_id) == token.tab_cancel
 }
 
 pub fn write_recovery_entry_with_token(
@@ -209,7 +240,7 @@ pub fn write_recovery_entry_with_token(
     title: String,
     token: RecoveryToken,
 ) -> Result<()> {
-    if !token_is_current(dir, tab_id, token) {
+    if !recovery_token_is_current(dir, tab_id, token) {
         anyhow::bail!("recovery write cancelled");
     }
     std::fs::create_dir_all(dir)?;
@@ -218,57 +249,67 @@ pub fn write_recovery_entry_with_token(
     let file_path = dir.join(&file_name);
     doc.save_ora(&file_path)?;
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !token_is_current(dir, tab_id, token) {
+    if !recovery_token_is_current(dir, tab_id, token) {
         let _ = std::fs::remove_file(&file_path);
         anyhow::bail!("recovery write cancelled");
     }
     let mut m = read_manifest(dir);
     let e = RecoveryEntry {
         tab_id,
-        file_name: file_name.clone(),
+        file_name,
         original_path: doc.path.clone(),
         title,
         session_id: session,
     };
-    if let Some(old) = m
+    let unchanged = match m
         .entries
         .iter_mut()
         .find(|x| x.session_id == session && x.tab_id == tab_id)
     {
-        *old = e
-    } else {
-        m.entries.push(e)
-    }
-    if let Err(err) = write_manifest(dir, &m) {
-        let _ = std::fs::remove_file(&file_path);
-        return Err(err);
+        Some(old) => {
+            let same = *old == e;
+            if !same {
+                *old = e;
+            }
+            same
+        }
+        None => {
+            m.entries.push(e);
+            false
+        }
+    };
+    if !unchanged {
+        if let Err(err) = write_manifest(dir, &m) {
+            let _ = std::fs::remove_file(&file_path);
+            return Err(err);
+        }
     }
     Ok(())
 }
 
 pub fn remove_recovery_entry(dir: &Path, tab_id: u64) {
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    *TAB_CANCEL
+    CANCEL_STATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry((dir.to_path_buf(), tab_id))
-        .or_insert(0) += 1;
+        .bump_tab_cancel(dir, tab_id);
+    let manifest_path = dir.join("manifest.json");
+    if std::fs::symlink_metadata(&manifest_path).is_err() {
+        return;
+    }
     let session = session_id();
     let mut m = read_manifest(dir);
-    let mut removed_files = Vec::new();
+    let before = m.entries.len();
     m.entries.retain(|e| {
         let remove = e.session_id == session && e.tab_id == tab_id;
         if remove && valid_entry_file_name(&e.file_name) {
-            removed_files.push(e.file_name.clone());
+            let _ = std::fs::remove_file(dir.join(&e.file_name));
         }
         !remove
     });
-    for name in removed_files {
-        let _ = std::fs::remove_file(dir.join(name));
-    }
     if m.entries.is_empty() {
-        let _ = std::fs::remove_file(dir.join("manifest.json"));
-    } else {
+        let _ = std::fs::remove_file(&manifest_path);
+    } else if m.entries.len() != before {
         let _ = write_manifest(dir, &m);
     }
 }
@@ -276,11 +317,9 @@ pub fn remove_recovery_entry(dir: &Path, tab_id: u64) {
 /// Load only manifest metadata without decoding any ORA archives.
 pub fn load_recovery_manifest(dir: &Path) -> Vec<RecoveryEntry> {
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    read_manifest(dir)
-        .entries
-        .into_iter()
-        .filter(|e| valid_entry_file_name(&e.file_name))
-        .collect()
+    let mut m = read_manifest(dir);
+    m.entries.retain(|e| valid_entry_file_name(&e.file_name));
+    m.entries
 }
 
 /// Decode one recovery entry on demand.
@@ -293,6 +332,7 @@ pub fn load_recovery_document(dir: &Path, entry: &RecoveryEntry) -> Option<Docum
     Some(d)
 }
 
+#[cfg(test)]
 pub fn load_recovery_entries(dir: &Path) -> Vec<(RecoveryEntry, Document)> {
     load_recovery_manifest(dir)
         .into_iter()
@@ -305,27 +345,34 @@ pub fn load_recovery_entries(dir: &Path) -> Vec<(RecoveryEntry, Document)> {
 
 pub fn clear_recovery_dir(dir: &Path) {
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    *CLEAR_EPOCH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(dir.to_path_buf())
-        .or_insert(0) += 1;
-    if let Ok(items) = std::fs::read_dir(dir) {
-        for item in items.flatten() {
-            let path = item.path();
-            if !path.is_file() {
-                continue;
-            }
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let is_recovery_file = path
-                .extension()
-                .is_some_and(|e| e == "ora" || e == "tmp")
-                || name.starts_with("manifest.json")
-                || name.contains(".wooly-tmp-");
-            if is_recovery_file {
-                let _ = std::fs::remove_file(&path);
-            }
+    {
+        let mut state = CANCEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.bump_clear_epoch(dir);
+        state.tab_cancel.remove(dir);
+        state.tab_floor.remove(dir);
+    }
+    let Ok(items) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut removals = Vec::new();
+    for item in items.flatten() {
+        let path = item.path();
+        if !path.is_file() {
+            continue;
         }
+        let name = item.file_name();
+        let name = name.to_str().unwrap_or("");
+        let is_recovery_file = path
+            .extension()
+            .is_some_and(|e| e == "ora" || e == "tmp")
+            || name.starts_with("manifest.json")
+            || name.contains(".wooly-tmp-");
+        if is_recovery_file {
+            removals.push(path);
+        }
+    }
+    for path in removals {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -513,6 +560,152 @@ mod tests {
         let err = write_manifest(&d, &RecoveryManifest::default()).unwrap_err();
         assert!(err.to_string().contains("not a regular file"));
         assert!(d.join("manifest.json").is_dir());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn write_manifest_emits_compact_json() {
+        let d = dir();
+        std::fs::create_dir_all(&d).unwrap();
+        let m = RecoveryManifest {
+            entries: vec![RecoveryEntry {
+                tab_id: 1,
+                file_name: "tab_1_1.ora".into(),
+                original_path: Some(PathBuf::from("a.ora")),
+                title: "A".into(),
+                session_id: 1,
+            }],
+        };
+        write_manifest(&d, &m).unwrap();
+        let bytes = std::fs::read(d.join("manifest.json")).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&m).unwrap());
+        assert!(!bytes.contains(&b'\n'));
+        assert_eq!(read_manifest(&d), m);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn remove_recovery_entry_fast_path_skips_manifest_rewrite() {
+        let d = dir();
+        let doc = Document::new(2, 2);
+        write_recovery_entry(&d, 1, &doc, "A".into()).unwrap();
+        write_recovery_entry(&d, 2, &doc, "B".into()).unwrap();
+        let manifest_path = d.join("manifest.json");
+        let pretty = serde_json::to_vec_pretty(&read_manifest(&d)).unwrap();
+        std::fs::write(&manifest_path, &pretty).unwrap();
+
+        let token = recovery_token(&d, 999);
+        remove_recovery_entry(&d, 999);
+        assert!(!recovery_token_is_current(&d, 999, token));
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), pretty);
+
+        let missing = dir();
+        let token = recovery_token(&missing, 4);
+        remove_recovery_entry(&missing, 4);
+        assert!(!recovery_token_is_current(&missing, 4, token));
+        assert!(!missing.join("manifest.json").exists());
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(missing);
+    }
+
+    #[test]
+    fn write_recovery_entry_skips_rewrite_when_metadata_unchanged() {
+        let d = dir();
+        let mut doc = Document::new(2, 2);
+        doc.path = Some(PathBuf::from("original.ora"));
+        write_recovery_entry(&d, 5, &doc, "Same".into()).unwrap();
+        let manifest_path = d.join("manifest.json");
+        let pretty = serde_json::to_vec_pretty(&read_manifest(&d)).unwrap();
+        std::fs::write(&manifest_path, &pretty).unwrap();
+
+        write_recovery_entry(&d, 5, &doc, "Same".into()).unwrap();
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), pretty);
+
+        write_recovery_entry(&d, 5, &doc, "Changed".into()).unwrap();
+        let compact = std::fs::read(&manifest_path).unwrap();
+        assert_ne!(compact, pretty);
+        assert_eq!(read_manifest(&d).entries[0].title, "Changed");
+        assert!(d.join(format!("tab_{}_5.ora", session_id())).is_file());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn tab_cancel_map_is_bounded_and_cleared_with_dir() {
+        let d = dir();
+        std::fs::create_dir_all(&d).unwrap();
+        let stale = recovery_token(&d, 1);
+        remove_recovery_entry(&d, 1);
+        assert!(!recovery_token_is_current(&d, 1, stale));
+
+        let never_removed = recovery_token(&d, 999_999);
+        for tab_id in 2..=(TAB_CANCEL_CAP as u64 + 5) {
+            remove_recovery_entry(&d, tab_id);
+        }
+        {
+            let state = CANCEL_STATE.lock().unwrap();
+            assert!(state.tab_cancel.get(&d).unwrap().len() <= TAB_CANCEL_CAP);
+        }
+        assert!(!recovery_token_is_current(&d, 1, stale));
+        assert!(!recovery_token_is_current(&d, 999_999, never_removed));
+        let fresh = recovery_token(&d, 1);
+        assert!(recovery_token_is_current(&d, 1, fresh));
+        let fresh_other = recovery_token(&d, 999_999);
+        assert!(recovery_token_is_current(&d, 999_999, fresh_other));
+
+        clear_recovery_dir(&d);
+        assert!(!recovery_token_is_current(&d, 1, fresh));
+        {
+            let state = CANCEL_STATE.lock().unwrap();
+            assert!(!state.tab_cancel.contains_key(&d));
+            assert!(!state.tab_floor.contains_key(&d));
+        }
+        let after_clear = recovery_token(&d, 1);
+        assert!(recovery_token_is_current(&d, 1, after_clear));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn tokens_are_scoped_to_their_tab() {
+        let d = dir();
+        std::fs::create_dir_all(&d).unwrap();
+        let absent = recovery_token(&d, 2);
+        remove_recovery_entry(&d, 1);
+        let cancelled = recovery_token(&d, 1);
+        assert!(!recovery_token_is_current(&d, 1, absent));
+        assert!(!recovery_token_is_current(&d, 2, cancelled));
+        assert!(recovery_token_is_current(&d, 2, absent));
+        assert!(recovery_token_is_current(&d, 1, cancelled));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn remove_recovery_entry_cleans_empty_manifest_and_broken_symlink() {
+        let d = dir();
+        std::fs::create_dir_all(&d).unwrap();
+        write_manifest(&d, &RecoveryManifest::default()).unwrap();
+        assert!(d.join("manifest.json").is_file());
+        remove_recovery_entry(&d, 1);
+        assert!(!d.join("manifest.json").exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.join("missing-target"), d.join("manifest.json")).unwrap();
+            remove_recovery_entry(&d, 1);
+            assert!(std::fs::symlink_metadata(d.join("manifest.json")).is_err());
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn clear_recovery_dir_keeps_unrelated_files() {
+        let d = dir();
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("tab_1_1.ora"), b"x").unwrap();
+        std::fs::write(d.join("manifest.json"), b"x").unwrap();
+        std::fs::write(d.join("notes.txt"), b"keep").unwrap();
+        clear_recovery_dir(&d);
+        assert!(d.join("notes.txt").is_file());
+        assert!(!d.join("tab_1_1.ora").exists());
+        assert!(!d.join("manifest.json").exists());
         let _ = std::fs::remove_dir_all(d);
     }
 }
