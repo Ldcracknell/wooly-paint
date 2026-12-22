@@ -6,7 +6,4 @@ anywhere and double-click wooly-paint.exe (or run it from a terminal).
 You need a recent Windows 10/11 with working graphics drivers (DirectX 12 or
 Vulkan). No extra DLLs or launch scripts are bundled.
 
-To build from source on Windows, install Rust via rustup (MSVC toolchain) and
-run: cargo build --release
-
-See the repository README for full build instructions.
+Build from source: see the repository README.

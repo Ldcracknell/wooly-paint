@@ -1,29 +1,26 @@
 #!/usr/bin/env bash
 # Package a release tarball for Linux (run after `cargo build --release`).
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+# shellcheck source=scripts/package-common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/package-common.sh"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 BIN="${TARGET_DIR}/release/wooly-paint"
 if [[ ! -f "$BIN" ]]; then
   echo "Missing $BIN — build with: cargo build --release" >&2
   exit 1
 fi
-VER=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
-if [[ -n "${GITHUB_REF_NAME:-}" && "$GITHUB_REF_NAME" == v* && "v${VER}" != "$GITHUB_REF_NAME" ]]; then
-  echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version v$VER" >&2
-  exit 1
-fi
 NAME="wooly-paint-${VER}-linux-arch-x86_64"
 rm -rf "dist/$NAME" "dist/${NAME}.tar.gz"
 mkdir -p "dist/$NAME/licenses"
-cp "$BIN" "dist/$NAME/"
+ln "$BIN" "dist/$NAME/wooly-paint" 2>/dev/null || cp "$BIN" "dist/$NAME/"
 cp src/assets/icon.png "dist/$NAME/"
-cp packaging/install-portable-menu.sh "dist/$NAME/"
+cp scripts/install-desktop-user.sh "dist/$NAME/install-portable-menu.sh"
 chmod +x "dist/$NAME/install-portable-menu.sh"
 cp packaging/linux-portable.txt "dist/$NAME/README.txt"
-cp assets/fonts/LICENSE "dist/$NAME/licenses/fonts-LICENSE.txt"
-cp assets/cursors/THIRD_PARTY_NOTICES.txt "dist/$NAME/licenses/cursors-THIRD_PARTY_NOTICES.txt"
-cp assets/menu/THIRD_PARTY_NOTICES.txt "dist/$NAME/licenses/menu-THIRD_PARTY_NOTICES.txt"
-tar -czvf "dist/${NAME}.tar.gz" -C dist "$NAME"
+copy_licenses "dist/$NAME/licenses"
+if command -v pigz >/dev/null 2>&1; then
+  tar -cf - -C dist "$NAME" | pigz -9 > "dist/${NAME}.tar.gz"
+else
+  tar -cf - -C dist "$NAME" | gzip -9 > "dist/${NAME}.tar.gz"
+fi
 echo "Wrote dist/${NAME}.tar.gz"
