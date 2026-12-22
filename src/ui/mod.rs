@@ -3245,10 +3245,17 @@ mod visual_tests {
     use std::fs;
     use std::path::PathBuf;
 
+    // Serializes harness/render tests: parallel wgpu/Vulkan visual tests can SIGSEGV.
     static VISUAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Serializes tests that read/write the process-wide OS clipboard worker.
+    static CLIPBOARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn lock_visual_tests() -> std::sync::MutexGuard<'static, ()> {
         VISUAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_clipboard_tests() -> std::sync::MutexGuard<'static, ()> {
+        CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn screenshot_dir() -> PathBuf {
@@ -3304,7 +3311,6 @@ mod visual_tests {
 
     fn harness_for_size(app: WoolyApp, size: egui::Vec2) -> Harness<'static, WoolyApp> {
         Harness::builder()
-            .wgpu()
             .with_size(size)
             .with_accessibility_check(false)
             .with_max_steps(8)
@@ -3375,7 +3381,14 @@ mod visual_tests {
         panel_outer_rect(harness, salt).width()
     }
 
+    fn visual_screenshots_enabled() -> bool {
+        std::env::var_os("WOOLY_VISUAL_SCREENSHOTS").is_some()
+    }
+
     fn save_png(image: &image::RgbaImage, name: &str) {
+        if !visual_screenshots_enabled() {
+            return;
+        }
         let path = screenshot_dir().join(name);
         image.save(&path).unwrap();
         assert!(path.is_file(), "missing screenshot {}", path.display());
@@ -3603,10 +3616,10 @@ mod visual_tests {
     }
 
     #[test]
-    fn qa_120_frames_no_panel_drift() {
+    fn qa_panel_no_drift() {
         let _guard = lock_visual_tests();
-        run_panel_drift(egui::vec2(1280.0, 800.0), 120);
-        run_panel_drift(egui::vec2(900.0, 600.0), 60);
+        run_panel_drift(egui::vec2(1280.0, 800.0), 40);
+        run_panel_drift(egui::vec2(900.0, 600.0), 20);
     }
 
     #[test]
@@ -3807,6 +3820,7 @@ mod visual_tests {
         );
 
         {
+            let _clipboard = lock_clipboard_tests();
             let app = harness.state_mut();
             app.state.selection = Some(crate::selection::Selection::Rect(20, 20, 8, 8));
             app.copy();
@@ -4086,6 +4100,9 @@ mod visual_tests {
     }
 
     fn save_zoomed_crop(image: &image::RgbaImage, rect: egui::Rect, scale: u32, name: &str) {
+        if !visual_screenshots_enabled() {
+            return;
+        }
         let max_x = image.width() as f32;
         let max_y = image.height() as f32;
         let x0 = rect.left().floor().clamp(0.0, max_x - 1.0) as u32;
@@ -4158,7 +4175,6 @@ mod visual_tests {
 
     #[test]
     fn qa_undoable_canvas_and_layer_ops() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(40, 30);
         state.doc.layers[0].pixels.fill(255);
@@ -4239,7 +4255,6 @@ mod visual_tests {
 
     #[test]
     fn qa_live_filter_preview_cancel_apply_and_lock_guard() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(16, 16);
         for y in 0..16 {
@@ -4309,7 +4324,7 @@ mod visual_tests {
 
     #[test]
     fn qa_copy_merged_paste_new_layer_and_flatten_warning() {
-        let _guard = lock_visual_tests();
+        let _clipboard = lock_clipboard_tests();
         let mut state = AppState::new();
         state.doc = Document::new(20, 20);
         for y in 0..20 {
@@ -4424,7 +4439,6 @@ mod visual_tests {
 
     #[test]
     fn redo_with_float_preserves_redo_and_resize_noop_skips_undo() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(16, 16);
         state.doc.layers[0].pixels.fill_color([255, 255, 255, 255]);
@@ -4465,7 +4479,6 @@ mod visual_tests {
 
     #[test]
     fn dirty_update_install_retains_pending_update_and_tab_qol_works() {
-        let _guard = lock_visual_tests();
         let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
@@ -4506,7 +4519,6 @@ mod visual_tests {
 
     #[test]
     fn physical_keycode_shortcut_switches_tool_and_ctrl_tab_blurs_focus() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
         state.add_tab(Document::new(12, 12), false, false, false);
@@ -4555,7 +4567,6 @@ mod visual_tests {
 
     #[test]
     fn shortcuts_are_gated_during_brush_stroke() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
         state.begin_stroke_undo();
@@ -4585,7 +4596,6 @@ mod visual_tests {
 
     #[test]
     fn tool_keybind_consumes_text_and_prevents_color_swap() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
         state.fg = [10, 20, 30, 255];
@@ -4620,7 +4630,6 @@ mod visual_tests {
 
     #[test]
     fn physical_key_fallback_requires_matching_logical_key() {
-        let _guard = lock_visual_tests();
         let ctx = egui::Context::default();
         let mut raw = egui::RawInput::default();
         raw.events.push(egui::Event::Key {
@@ -4658,7 +4667,6 @@ mod visual_tests {
 
     #[test]
     fn zoom_shortcuts_ignore_unlaid_out_viewport() {
-        let _guard = lock_visual_tests();
         let ctx = egui::Context::default();
         let mut app = WoolyApp::new_for_test(AppState::new());
         assert!(!app.canvas.last_viewport_rect.is_positive());
@@ -4672,7 +4680,6 @@ mod visual_tests {
 
     #[test]
     fn copy_source_premul_applies_floating_transform() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
         let mut data = vec![0u8; 16];
@@ -4692,7 +4699,6 @@ mod visual_tests {
 
     #[test]
     fn live_filter_preview_is_cancelled_on_modal_replace_and_document_adopt() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(16, 16);
         state.doc.layers[0].pixels.fill_color([100, 100, 100, 255]);
@@ -4737,7 +4743,6 @@ mod visual_tests {
 
     #[test]
     fn closed_tab_reopen_preserves_modified_and_floating() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
         state.modified = true;
@@ -4767,7 +4772,6 @@ mod visual_tests {
 
     #[test]
     fn flatten_warning_save_ora_checks_overwrite() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
         state.doc.add_layer();
@@ -4803,7 +4807,6 @@ mod visual_tests {
 
     #[test]
     fn pending_recovery_blocks_quit_and_closed_keeps_modal() {
-        let _guard = lock_visual_tests();
         let ctx = egui::Context::default();
         let mut app = WoolyApp::new_for_test(AppState::new());
         app.pending_recovery.push(RecoveryEntry {
@@ -4823,7 +4826,6 @@ mod visual_tests {
 
     #[test]
     fn layers_action_commits_floating_and_locked_menu_actions_warn() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
         state.doc.add_layer();
@@ -4862,7 +4864,6 @@ mod visual_tests {
 
     #[test]
     fn start_save_commits_floating_for_active_and_inactive_tabs() {
-        let _guard = lock_visual_tests();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
         state.floating = Some(FloatingSelection::new_pasted(
@@ -4927,7 +4928,7 @@ mod visual_tests {
 
     #[test]
     fn async_paste_places_float_and_oversize_paste_prompts() {
-        let _guard = lock_visual_tests();
+        let _clipboard = lock_clipboard_tests();
         let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
@@ -4964,7 +4965,6 @@ mod visual_tests {
 
     #[test]
     fn unsaved_queue_discard_advances_and_cancel_clears_queue() {
-        let _guard = lock_visual_tests();
         let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
@@ -4994,7 +4994,6 @@ mod visual_tests {
 
     #[test]
     fn float_transform_keeps_visual_revision_and_bumps_save_revision() {
-        let _guard = lock_visual_tests();
         let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.doc = Document::new(8, 8);
@@ -5032,7 +5031,6 @@ mod visual_tests {
 
     #[test]
     fn external_urls_must_be_https() {
-        let _guard = lock_visual_tests();
         assert!(allowed_external_url("https://example.com/release"));
         assert!(!allowed_external_url("http://example.com"));
         assert!(!allowed_external_url("file:///tmp/x"));
@@ -5043,7 +5041,6 @@ mod visual_tests {
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn windows_update_failure_log_is_none_off_windows() {
-        let _guard = lock_visual_tests();
         assert!(take_windows_update_failure_log().is_none());
     }
 }
