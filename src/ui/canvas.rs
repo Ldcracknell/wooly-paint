@@ -2356,6 +2356,7 @@ fn finish_brush_stroke(state: &mut AppState) {
     state.stroke_smooth_prev_doc = None;
     state.stroke_smooth_started = false;
     state.stroke_paint_clip = None;
+    state.brush_stamp_cache.finish_stroke();
 }
 
 fn brush_radius(state: &AppState) -> f64 {
