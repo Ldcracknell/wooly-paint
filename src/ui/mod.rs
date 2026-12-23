@@ -171,6 +171,14 @@ struct PendingTransform {
     paste: Option<(i32, i32, Vec<u8>)>,
 }
 
+struct RecoveryLoadState {
+    seq: u64,
+    total: usize,
+    loaded: usize,
+    failed: Vec<RecoveryEntry>,
+    dir: PathBuf,
+}
+
 static CSD_BORDER_LAYER_ID: std::sync::LazyLock<egui::LayerId> = std::sync::LazyLock::new(|| {
     egui::LayerId::new(
         egui::Order::Foreground,
@@ -210,6 +218,9 @@ pub struct WoolyApp {
     sidebar_open: bool,
     pending_open_paths: Vec<PathBuf>,
     pending_recovery: Vec<RecoveryEntry>,
+    recovery_dir: PathBuf,
+    recovery_load: Option<RecoveryLoadState>,
+    recovery_load_seq: u64,
     unsaved_queue: Vec<u64>,
     unsaved_quit_after: bool,
     pending_quit: bool,
@@ -254,7 +265,7 @@ impl WoolyApp {
         let theme = resolve_theme(&cc.egui_ctx, state.color_theme);
         apply_theme(&cc.egui_ctx, &theme);
         let mut app = Self::from_parts(state, theme, open_paths, true);
-        let recovered = crate::recovery::load_recovery_manifest(&crate::recovery::recovery_dir());
+        let recovered = crate::recovery::load_recovery_manifest(&app.recovery_dir);
         if !recovered.is_empty() {
             app.pending_recovery = recovered;
             app.show_crash_recovery_modal();
@@ -278,6 +289,7 @@ impl WoolyApp {
     pub fn new_for_test(state: AppState) -> Self {
         let mut app = Self::from_parts(state, ThemeColors::dark(), Vec::new(), false);
         app.live_filter_debounce = Duration::ZERO;
+        app.recovery_dir = test_recovery_dir();
         app
     }
 
@@ -300,6 +312,9 @@ impl WoolyApp {
             sidebar_open: true,
             pending_open_paths: open_paths,
             pending_recovery: Vec::new(),
+            recovery_dir: crate::recovery::recovery_dir(),
+            recovery_load: None,
+            recovery_load_seq: 0,
             unsaved_queue: Vec::new(),
             unsaved_quit_after: false,
             pending_quit: false,
@@ -360,6 +375,10 @@ impl WoolyApp {
             self.cancel_live_filter();
         }
         self.modal = Some(modal);
+    }
+
+    fn is_busy(&self) -> bool {
+        self.pending_transform.is_some() || self.recovery_load.is_some()
     }
 
     fn show_crash_recovery_modal(&mut self) {
@@ -497,9 +516,9 @@ impl WoolyApp {
         self.poll_live_filter_preview(&ctx);
         #[cfg(not(test))]
         self.tick_autosave(&ctx);
-        let transform_busy = self.pending_transform.is_some();
+        let busy = self.is_busy();
 
-        if self.modal.is_none() && !transform_busy {
+        if self.modal.is_none() && !busy {
             let tab_shortcut_pressed = ctx.input(|i| {
                 i.events.iter().any(|e| {
                     matches!(
@@ -535,7 +554,7 @@ impl WoolyApp {
         }
 
         let shortcuts_blocked =
-            self.modal.is_some() || transform_busy || ctx.egui_wants_keyboard_input();
+            self.modal.is_some() || busy || ctx.egui_wants_keyboard_input();
         if !shortcuts_blocked {
             self.handle_shortcuts(&ctx);
         }
@@ -549,7 +568,7 @@ impl WoolyApp {
         let content_rect = ctx.content_rect();
         self.handle_csd_resize(
             &ctx,
-            self.modal.is_some() || transform_busy,
+            self.modal.is_some() || busy,
             maximized,
             content_rect,
             hover_pos,
@@ -603,7 +622,7 @@ impl WoolyApp {
                         ColorPanelAction::PersistSettings => settings::persist(&self.state),
                     }
                 });
-            if self.modal.is_none() && !transform_busy {
+            if self.modal.is_none() && !busy {
                 if let Some((delta_x, stopped)) = show_sidebar_resize_handle(
                     &ctx,
                     "sidebar_resize_handle",
@@ -637,7 +656,7 @@ impl WoolyApp {
                         &theme,
                     );
                 });
-            if self.modal.is_none() && !transform_busy {
+            if self.modal.is_none() && !busy {
                 if let Some((delta_x, stopped)) = show_sidebar_resize_handle(
                     &ctx,
                     "layers_resize_handle",
@@ -735,7 +754,7 @@ impl WoolyApp {
                             &mut self.state,
                             &mut self.atlas,
                             &theme,
-                            self.modal.is_some() || transform_busy,
+                            self.modal.is_some() || busy,
                             space_held,
                         );
                         self.cursor_doc_pos = outcome.cursor_doc_pos;
@@ -792,7 +811,7 @@ impl WoolyApp {
             self.handle_top_bar_action(&ctx, action);
         }
 
-        if !transform_busy {
+        if !busy {
             if let Some(modal) = self.modal.as_mut() {
                 let outcome = dialogs::show_modal_dialog(
                     &ctx,
@@ -818,6 +837,22 @@ impl WoolyApp {
                         });
                     });
                 });
+        }
+        if let Some(load) = self.recovery_load.as_ref() {
+            let label = format!("Recovering tabs… {}/{}", load.loaded, load.total);
+            egui::Area::new(egui::Id::unique("recovery_busy_overlay"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(&ctx.global_style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(label);
+                        });
+                    });
+                });
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
 
         if let Some((_, at)) = self.toast.as_ref() {
@@ -895,7 +930,7 @@ impl WoolyApp {
     }
 
     fn open_pending_paths(&mut self, ctx: &egui::Context) {
-        if self.pending_open_paths.is_empty() || self.pending_transform.is_some() {
+        if self.pending_open_paths.is_empty() || self.is_busy() {
             return;
         }
         let paths = std::mem::take(&mut self.pending_open_paths);
@@ -933,7 +968,7 @@ impl WoolyApp {
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-        if self.pending_transform.is_some() {
+        if self.is_busy() {
             return;
         }
         for file in dropped {
@@ -950,6 +985,11 @@ impl WoolyApp {
             return;
         }
         if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.recovery_load.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.show_toast("Recovering tabs…");
             return;
         }
         if self.pending_transform.is_some() {
@@ -998,7 +1038,7 @@ impl WoolyApp {
         }
         self.last_autosave_check = Instant::now();
         self.autosave_repaint_scheduled = false;
-        let dir = crate::recovery::recovery_dir();
+        let dir = self.recovery_dir.clone();
         let mut still_dirty = false;
         for slot in &self.state.tabs {
             let (modified, floating, rev) = match slot.inactive.as_ref() {
@@ -1063,7 +1103,7 @@ impl WoolyApp {
     }
 
     fn handle_layers_action(&mut self, action: LayersAction) {
-        if matches!(action, LayersAction::None) || self.pending_transform.is_some() {
+        if matches!(action, LayersAction::None) || self.is_busy() {
             return;
         }
         self.cancel_live_filter();
@@ -1254,11 +1294,7 @@ impl WoolyApp {
                         if unchanged {
                             self.state.set_tab_saved(tab_id, Some(path.clone()));
                             self.state.autosaved_revisions.remove(&tab_id);
-                            #[cfg(not(test))]
-                            crate::recovery::remove_recovery_entry(
-                                &crate::recovery::recovery_dir(),
-                                tab_id,
-                            );
+                            self.io.remove_recovery_entry(&self.recovery_dir, tab_id);
                         } else {
                             self.state.set_tab_path_keep_modified(tab_id, path.clone());
                         }
@@ -1376,6 +1412,12 @@ impl WoolyApp {
                 IoEvent::RecoverySaved { tab_id, revision } => {
                     self.record_recovery_saved(tab_id, revision);
                 }
+                IoEvent::RecoveredDocLoaded { seq, entry, doc } => {
+                    self.handle_recovered_doc(seq, entry, doc);
+                }
+                IoEvent::RecoverTabsDone { seq } => {
+                    self.finish_recover_tabs(ctx, seq);
+                }
                 IoEvent::MagicSelectDone {
                     seq,
                     tab_id,
@@ -1481,6 +1523,50 @@ impl WoolyApp {
         if self.state.tabs.iter().any(|slot| slot.id == tab_id) {
             self.state.autosaved_revisions.insert(tab_id, revision);
         }
+    }
+
+    fn handle_recovered_doc(&mut self, seq: u64, entry: RecoveryEntry, doc: Option<Document>) {
+        let Some(load) = self.recovery_load.as_mut() else {
+            return;
+        };
+        if load.seq != seq {
+            return;
+        }
+        load.loaded += 1;
+        match doc {
+            Some(doc) => {
+                if self.state.can_reuse_active_pristine_tab() {
+                    self.state.replace_active_tab_document(doc, true, false);
+                } else {
+                    self.state.add_tab(doc, true, false, true);
+                }
+                self.canvas.invalidate_textures();
+            }
+            None => load.failed.push(entry),
+        }
+    }
+
+    fn finish_recover_tabs(&mut self, ctx: &egui::Context, seq: u64) {
+        let Some(load) = self.recovery_load.take() else {
+            return;
+        };
+        if load.seq != seq {
+            self.recovery_load = Some(load);
+            return;
+        }
+        if load.failed.is_empty() {
+            self.io.clear_recovery_dir(&load.dir);
+            if self.pending_relaunch {
+                self.try_quit(ctx);
+            }
+        } else {
+            self.pending_recovery = load.failed;
+            self.replace_modal(ModalDialog::Alert {
+                title: "Could not recover tabs".into(),
+                message: "Some recovered documents could not be decoded. The recovery files were kept.".into(),
+            });
+        }
+        ctx.request_repaint();
     }
 
     fn poll_pending_paste(&mut self) {
@@ -1988,7 +2074,7 @@ impl WoolyApp {
     }
 
     fn handle_top_bar_action(&mut self, ctx: &egui::Context, action: TopBarAction) {
-        if self.pending_transform.is_some() {
+        if self.is_busy() {
             return;
         }
         if self.state.live_filter_backup.is_some()
@@ -2891,9 +2977,7 @@ impl WoolyApp {
             self.begin_unsaved_queue(dirty, false);
             return;
         }
-        for id in to_close {
-            self.close_tab_now(id);
-        }
+        self.close_tabs_now(&to_close);
     }
 
     fn request_close_tabs_to_right(&mut self, anchor: u64) {
@@ -2911,9 +2995,7 @@ impl WoolyApp {
             self.begin_unsaved_queue(dirty, false);
             return;
         }
-        for id in to_close {
-            self.close_tab_now(id);
-        }
+        self.close_tabs_now(&to_close);
     }
 
     fn record_closed_tab(&mut self, tab_id: u64) {
@@ -2986,7 +3068,16 @@ impl WoolyApp {
     }
 
     fn close_tab_now(&mut self, tab_id: u64) {
-        self.close_tab_now_inner(tab_id, true);
+        self.close_tabs_now(&[tab_id]);
+    }
+
+    fn close_tabs_now(&mut self, tab_ids: &[u64]) {
+        for &tab_id in tab_ids {
+            self.close_tab_now_inner(tab_id, false);
+        }
+        if !tab_ids.is_empty() {
+            self.io.remove_recovery_entries(&self.recovery_dir, tab_ids);
+        }
     }
 
     fn close_tab_now_inner(&mut self, tab_id: u64, remove_recovery: bool) {
@@ -2995,10 +3086,8 @@ impl WoolyApp {
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
         self.record_closed_tab(tab_id);
         self.state.autosaved_revisions.remove(&tab_id);
-        let _ = remove_recovery;
-        #[cfg(not(test))]
         if remove_recovery {
-            crate::recovery::remove_recovery_entry(&crate::recovery::recovery_dir(), tab_id);
+            self.io.remove_recovery_entry(&self.recovery_dir, tab_id);
         }
         let was_active = tab_id == self.state.active_tab_id;
         if self.state.tab_count() <= 1 {
@@ -3024,7 +3113,7 @@ impl WoolyApp {
     }
 
     fn request_quit(&mut self, ctx: &egui::Context) {
-        if self.pending_transform.is_some() {
+        if self.is_busy() {
             return;
         }
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
@@ -3036,7 +3125,7 @@ impl WoolyApp {
     }
 
     fn try_quit(&mut self, ctx: &egui::Context) {
-        if self.pending_transform.is_some() {
+        if self.is_busy() {
             return;
         }
         self.pending_quit = false;
@@ -3052,6 +3141,10 @@ impl WoolyApp {
     }
 
     fn quit_blocked_checks(&mut self) -> bool {
+        if self.recovery_load.is_some() {
+            self.show_toast("Recovering tabs…");
+            return true;
+        }
         if !self.pending_recovery.is_empty() {
             self.show_crash_recovery_modal();
             return true;
@@ -3086,7 +3179,7 @@ impl WoolyApp {
     }
 
     fn handle_dialog_outcome(&mut self, ctx: &egui::Context, outcome: DialogOutcome) {
-        if self.pending_transform.is_some() {
+        if self.is_busy() {
             return;
         }
         match outcome {
@@ -3430,39 +3523,23 @@ impl WoolyApp {
             DialogOutcome::RecoverTabs => {
                 self.modal = None;
                 let recovered = std::mem::take(&mut self.pending_recovery);
-                let dir = crate::recovery::recovery_dir();
-                let mut failed = Vec::new();
-                for entry in recovered {
-                    let Some(doc) = crate::recovery::load_recovery_document(&dir, &entry) else {
-                        failed.push(entry);
-                        continue;
-                    };
-                    if self.state.can_reuse_active_pristine_tab() {
-                        self.state.replace_active_tab_document(doc, true, false);
-                    } else {
-                        self.state.add_tab(doc, true, false, true);
-                    }
-                }
-                self.canvas.invalidate_textures();
-                if failed.is_empty() {
-                    #[cfg(not(test))]
-                    crate::recovery::clear_recovery_dir(&dir);
-                    if self.pending_relaunch {
-                        self.try_quit(ctx);
-                    }
-                } else {
-                    self.pending_recovery = failed;
-                    self.replace_modal(ModalDialog::Alert {
-                        title: "Could not recover tabs".into(),
-                        message: "Some recovered documents could not be decoded. The recovery files were kept.".into(),
-                    });
-                }
+                let dir = self.recovery_dir.clone();
+                self.recovery_load_seq = self.recovery_load_seq.wrapping_add(1);
+                let seq = self.recovery_load_seq;
+                self.recovery_load = Some(RecoveryLoadState {
+                    seq,
+                    total: recovered.len(),
+                    loaded: 0,
+                    failed: Vec::new(),
+                    dir: dir.clone(),
+                });
+                self.io.spawn_recover_tabs(ctx.clone(), seq, dir, recovered);
+                ctx.request_repaint();
             }
             DialogOutcome::DiscardRecovery => {
                 self.modal = None;
                 self.pending_recovery.clear();
-                #[cfg(not(test))]
-                crate::recovery::clear_recovery_dir(&crate::recovery::recovery_dir());
+                self.io.clear_recovery_dir(&self.recovery_dir);
                 if self.pending_relaunch {
                     self.try_quit(ctx);
                 }
@@ -4003,6 +4080,16 @@ fn resolve_theme(ctx: &egui::Context, pref: ColorTheme) -> ThemeColors {
     }
 }
 
+#[cfg(test)]
+fn test_recovery_dir() -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "wooly-paint-test-recovery-{}-{n}",
+        std::process::id()
+    ))
+}
+
 impl eframe::App for WoolyApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if let Err(message) = self.canvas.sync_gpu_preference(
@@ -4016,9 +4103,9 @@ impl eframe::App for WoolyApp {
 
     fn on_exit(&mut self) {
         if self.allow_close && self.pending_recovery.is_empty() {
-            #[cfg(not(test))]
-            crate::recovery::clear_recovery_dir(&crate::recovery::recovery_dir());
+            self.io.clear_recovery_dir(&self.recovery_dir);
         }
+        self.io.flush_recovery_maintenance();
         settings::persist(&self.state);
     }
 }
@@ -8509,5 +8596,400 @@ mod visual_tests {
                 println!("BENCH clipboard_copy_paste_4096 {line}");
             }
         }
+    }
+
+    #[test]
+    fn recover_tabs_decodes_async_with_loading_state_and_clears_dir() {
+        let dir = test_recovery_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut doc1 = Document::new(16, 16);
+        doc1.layers[0].pixels.fill_color([200, 40, 40, 255]);
+        let mut doc2 = Document::new(12, 10);
+        doc2.layers[0].pixels.fill_color([40, 200, 40, 255]);
+        for (tab_id, doc, title) in [(1u64, &doc1, "First"), (2, &doc2, "Second")] {
+            let token = crate::recovery::recovery_token(&dir, tab_id);
+            crate::recovery::write_recovery_entry_with_token(
+                &dir,
+                tab_id,
+                doc,
+                title.into(),
+                token,
+            )
+            .unwrap();
+        }
+        let entries = crate::recovery::load_recovery_manifest(&dir);
+        assert_eq!(entries.len(), 2);
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.recovery_dir = dir.clone();
+        app.pending_recovery = entries;
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        app.io.set_recovery_gate(Some(Arc::clone(&gate)));
+        app.handle_dialog_outcome(&ctx, DialogOutcome::RecoverTabs);
+        assert!(app.recovery_load.is_some());
+        assert!(app.modal.is_none());
+        assert!(app.pending_recovery.is_empty());
+        assert!(app.is_busy());
+        app.handle_top_bar_action(&ctx, TopBarAction::FilterInvert);
+        assert_eq!(app.state.doc.layers[0].pixel_premul(0, 0), [255; 4]);
+        app.request_quit(&ctx);
+        assert!(!app.allow_close);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            max_texture_side: Some(16384),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw.clone(), |ui| app.show(ui));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(raw, |ui| app.show(ui));
+        out.textures_delta.clear();
+        let texts = output_texts(&out);
+        assert!(
+            texts.iter().any(|t| t == "Recovering tabs… 0/2"),
+            "loading overlay should be visible: {texts:?}"
+        );
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let start = Instant::now();
+        loop {
+            app.poll_io(&ctx);
+            if app.recovery_load.is_none() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "recovery timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.io.set_recovery_gate(None);
+        assert_eq!(app.state.tabs.len(), 2);
+        let mut colors: Vec<[u8; 4]> = app
+            .state
+            .tabs
+            .iter()
+            .map(|slot| {
+                let doc = match slot.inactive.as_ref() {
+                    Some(d) => &d.doc,
+                    None => &app.state.doc,
+                };
+                doc.layers[0].pixel_premul(0, 0)
+            })
+            .collect();
+        colors.sort_unstable();
+        assert_eq!(colors, vec![[40, 200, 40, 255], [200, 40, 40, 255]]);
+        assert!(app.modal.is_none());
+        assert!(!app.is_busy());
+        app.io.flush_recovery_maintenance();
+        assert!(!dir.join("manifest.json").exists());
+        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_tabs_reports_failed_entries_and_keeps_files() {
+        let dir = test_recovery_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        let doc = Document::new(8, 8);
+        for tab_id in [1u64, 2] {
+            let token = crate::recovery::recovery_token(&dir, tab_id);
+            crate::recovery::write_recovery_entry_with_token(
+                &dir,
+                tab_id,
+                &doc,
+                format!("Tab {tab_id}"),
+                token,
+            )
+            .unwrap();
+        }
+        let entries = crate::recovery::load_recovery_manifest(&dir);
+        std::fs::write(dir.join(&entries[1].file_name), b"not a zip").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.recovery_dir = dir.clone();
+        app.pending_recovery = entries.clone();
+        app.handle_dialog_outcome(&ctx, DialogOutcome::RecoverTabs);
+        let start = Instant::now();
+        loop {
+            app.poll_io(&ctx);
+            if app.recovery_load.is_none() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "recovery timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(app.state.tabs.len(), 1);
+        assert_eq!(app.state.doc.width, 8);
+        assert_eq!(app.pending_recovery.len(), 1);
+        assert_eq!(app.pending_recovery[0].tab_id, entries[1].tab_id);
+        match &app.modal {
+            Some(ModalDialog::Alert { title, .. }) => {
+                assert_eq!(title, "Could not recover tabs")
+            }
+            _ => panic!("expected recovery failure alert"),
+        }
+        assert!(dir.join("manifest.json").is_file());
+        assert!(dir.join(&entries[1].file_name).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_tabs_progress_and_stale_events() {
+        let dir = test_recovery_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        let doc = Document::new(8, 8);
+        for tab_id in [1u64, 2] {
+            let token = crate::recovery::recovery_token(&dir, tab_id);
+            crate::recovery::write_recovery_entry_with_token(
+                &dir,
+                tab_id,
+                &doc,
+                format!("Tab {tab_id}"),
+                token,
+            )
+            .unwrap();
+        }
+        let entries = crate::recovery::load_recovery_manifest(&dir);
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.recovery_dir = dir.clone();
+        app.pending_recovery = entries.clone();
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        app.io.set_recovery_gate(Some(Arc::clone(&gate)));
+        app.handle_dialog_outcome(&ctx, DialogOutcome::RecoverTabs);
+        let seq = app.recovery_load.as_ref().unwrap().seq;
+        app.io.push_test_event(IoEvent::RecoveredDocLoaded {
+            seq: seq.wrapping_add(1),
+            entry: entries[0].clone(),
+            doc: Some(Document::new(4, 4)),
+        });
+        app.poll_io(&ctx);
+        assert_eq!(app.recovery_load.as_ref().unwrap().loaded, 0);
+        assert_eq!(app.state.tabs.len(), 1);
+        let mut doc1 = Document::new(6, 6);
+        doc1.layers[0].pixels.fill_color([10, 20, 30, 255]);
+        app.io.push_test_event(IoEvent::RecoveredDocLoaded {
+            seq,
+            entry: entries[0].clone(),
+            doc: Some(doc1),
+        });
+        app.poll_io(&ctx);
+        assert_eq!(app.recovery_load.as_ref().unwrap().loaded, 1);
+        assert_eq!(app.state.tabs.len(), 1);
+        assert_eq!(app.state.doc.width, 6);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            max_texture_side: Some(16384),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw.clone(), |ui| app.show(ui));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(raw, |ui| app.show(ui));
+        out.textures_delta.clear();
+        let texts = output_texts(&out);
+        assert!(
+            texts.iter().any(|t| t == "Recovering tabs… 1/2"),
+            "progress overlay should show 1/2: {texts:?}"
+        );
+        app.io.push_test_event(IoEvent::RecoveredDocLoaded {
+            seq,
+            entry: entries[1].clone(),
+            doc: None,
+        });
+        app.poll_io(&ctx);
+        assert_eq!(app.recovery_load.as_ref().unwrap().loaded, 2);
+        assert_eq!(app.recovery_load.as_ref().unwrap().failed.len(), 1);
+        app.io.push_test_event(IoEvent::RecoverTabsDone { seq });
+        app.poll_io(&ctx);
+        assert!(app.recovery_load.is_none());
+        assert_eq!(app.pending_recovery.len(), 1);
+        assert_eq!(app.pending_recovery[0].tab_id, entries[1].tab_id);
+        assert!(matches!(app.modal, Some(ModalDialog::Alert { .. })));
+        assert!(dir.join("manifest.json").is_file());
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        app.poll_io(&ctx);
+        app.io.set_recovery_gate(None);
+        assert!(app.recovery_load.is_none());
+        assert_eq!(app.state.tabs.len(), 1);
+        assert_eq!(app.pending_recovery.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_tabs_now_batches_recovery_removal() {
+        let dir = test_recovery_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = AppState::new();
+        let t1 = state.active_tab_id;
+        let t2 = state.add_tab(Document::new(10, 10), false, false, false);
+        let t3 = state.add_tab(Document::new(12, 12), false, false, false);
+        let doc = Document::new(8, 8);
+        for tab_id in [t1, t2, t3] {
+            let token = crate::recovery::recovery_token(&dir, tab_id);
+            crate::recovery::write_recovery_entry_with_token(
+                &dir,
+                tab_id,
+                &doc,
+                format!("Tab {tab_id}"),
+                token,
+            )
+            .unwrap();
+        }
+        let stale: Vec<_> = [t1, t2, t3]
+            .iter()
+            .map(|&id| (id, crate::recovery::recovery_token(&dir, id)))
+            .collect();
+        let mut app = WoolyApp::new_for_test(state);
+        app.recovery_dir = dir.clone();
+        app.close_tabs_now(&[t2, t3]);
+        assert_eq!(app.state.tab_ids(), vec![t1]);
+        for (id, token) in &stale {
+            let current = crate::recovery::recovery_token_is_current(&dir, *id, *token);
+            if *id == t1 {
+                assert!(current);
+            } else {
+                assert!(!current);
+            }
+        }
+        app.io.flush_recovery_maintenance();
+        let entries = crate::recovery::load_recovery_manifest(&dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tab_id, t1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with --ignored --nocapture bench_recover_tabs"]
+    fn bench_recover_tabs_ui_4096() {
+        let root = std::env::temp_dir().join(format!(
+            "wooly_paint_bench_recover_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", &root);
+        let dir = crate::recovery::recovery_dir();
+        let mut doc = Document::new(4096, 4096);
+        let len = doc.layers[0].pixels.len();
+        let mut raw = vec![0u8; len];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        doc.layers[0].pixels.copy_from_slice(&raw);
+        drop(raw);
+        doc.add_layer();
+        doc.layers[1].pixels.fill_color([40, 120, 200, 160]);
+        for tab_id in [1u64, 2] {
+            let token = crate::recovery::recovery_token(&dir, tab_id);
+            crate::recovery::write_recovery_entry_with_token(
+                &dir,
+                tab_id,
+                &doc,
+                format!("Recovered {tab_id}"),
+                token,
+            )
+            .unwrap();
+        }
+        drop(doc);
+        let entries = crate::recovery::load_recovery_manifest(&dir);
+        assert_eq!(entries.len(), 2);
+        let ctx = egui::Context::default();
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.recovery_dir = dir.clone();
+        app.pending_recovery = entries;
+        let start = Instant::now();
+        app.handle_dialog_outcome(&ctx, DialogOutcome::RecoverTabs);
+        let ui_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let deadline = start + Duration::from_secs(120);
+        while app.state.tabs.len() < 2 && Instant::now() < deadline {
+            app.poll_io(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(app.state.tabs.len(), 2);
+        println!("BENCH recover_tabs_ui_4096 entries=2 ui_ms={ui_ms:.2} total_ms={total_ms:.2}");
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(line) = status.lines().find(|l| l.starts_with("VmHWM:")) {
+                println!("BENCH recover_tabs_ui_4096 {line}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with --ignored --nocapture bench_recovery_remove_ui"]
+    fn bench_recovery_remove_ui() {
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("wp-bench-recovery-ui-{}", std::process::id()));
+        let dir = base.join("recovery");
+        let _ = std::fs::remove_dir_all(&base);
+        let doc = Document::new(64, 64);
+        let write_entries = |dir: &std::path::Path| {
+            for tab_id in 1..=8u64 {
+                let token = crate::recovery::recovery_token(dir, tab_id);
+                crate::recovery::write_recovery_entry_with_token(
+                    dir,
+                    tab_id,
+                    &doc,
+                    format!("Tab {tab_id}"),
+                    token,
+                )
+                .unwrap();
+            }
+        };
+        write_entries(&dir);
+        let mut io = IoManager::new();
+        let partial: Vec<u64> = (1..=4).collect();
+        let t = Instant::now();
+        io.remove_recovery_entries(&dir, &partial);
+        let ui_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        io.flush_recovery_maintenance();
+        let worker_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let rest: Vec<u64> = (5..=8).collect();
+        let t = Instant::now();
+        io.remove_recovery_entries(&dir, &rest);
+        let rest_ui_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        io.flush_recovery_maintenance();
+        let rest_worker_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        io.remove_recovery_entries(&dir, &[999]);
+        let noop_ui_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        io.flush_recovery_maintenance();
+        let noop_total_ms = t.elapsed().as_secs_f64() * 1000.0;
+        write_entries(&dir);
+        let t = Instant::now();
+        io.clear_recovery_dir(&dir);
+        let clear_ui_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        io.flush_recovery_maintenance();
+        let clear_total_ms = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH recovery_remove_ui partial4_ui_ms={ui_ms:.3} partial4_worker_ms={worker_ms:.3} rest4_ui_ms={rest_ui_ms:.3} rest4_worker_ms={rest_worker_ms:.3} noop_ui_ms={noop_ui_ms:.3} noop_total_ms={noop_total_ms:.3} clear_ui_ms={clear_ui_ms:.3} clear_total_ms={clear_total_ms:.3}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

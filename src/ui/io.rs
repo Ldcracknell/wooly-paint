@@ -4,6 +4,7 @@ use crate::document::composite::premultiply_in_place;
 #[cfg(not(test))]
 use crate::document::{premul_to_straight_rgba, MAX_CANVAS_DIMENSION};
 use crate::document::{Document, ScaleFilter};
+use crate::recovery::RecoveryEntry;
 use crate::selection::{region_mask_outline_segments, Selection, SelectionOp};
 use crate::state::{AppState, ClipboardImage, FloatingSelection};
 use crate::tools::flood_select_with_options;
@@ -77,6 +78,14 @@ pub enum IoEvent {
         tab_id: u64,
         revision: u64,
     },
+    RecoveredDocLoaded {
+        seq: u64,
+        entry: RecoveryEntry,
+        doc: Option<Document>,
+    },
+    RecoverTabsDone {
+        seq: u64,
+    },
     MagicSelectDone {
         seq: u64,
         tab_id: u64,
@@ -121,6 +130,78 @@ struct PendingRecoveryWrite {
     floating: Option<FloatingSelection>,
     title: String,
     token: crate::recovery::RecoveryToken,
+}
+
+enum RecoveryMaintenanceJob {
+    Remove { dir: PathBuf, tab_ids: Vec<u64> },
+    Clear { dir: PathBuf },
+}
+
+struct PendingMaintenanceGuard(Arc<(Mutex<usize>, std::sync::Condvar)>);
+
+impl Drop for PendingMaintenanceGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cv.notify_all();
+        }
+    }
+}
+
+/// Persistent worker for recovery manifest removals and directory purges.
+struct RecoveryMaintenance {
+    tx: Sender<RecoveryMaintenanceJob>,
+    pending: Arc<(Mutex<usize>, std::sync::Condvar)>,
+}
+
+impl RecoveryMaintenance {
+    fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel::<RecoveryMaintenanceJob>();
+        let pending = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let worker_pending = Arc::clone(&pending);
+        std::thread::Builder::new()
+            .name("wooly-recovery-maint".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _guard = PendingMaintenanceGuard(Arc::clone(&worker_pending));
+                    match job {
+                        RecoveryMaintenanceJob::Remove { dir, tab_ids } => {
+                            crate::recovery::remove_recovery_entries(&dir, &tab_ids);
+                        }
+                        RecoveryMaintenanceJob::Clear { dir } => {
+                            crate::recovery::purge_recovery_dir(&dir);
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn recovery maintenance worker");
+        Self { tx, pending }
+    }
+
+    fn submit(&self, job: RecoveryMaintenanceJob) {
+        {
+            let (lock, _) = &*self.pending;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        }
+        if self.tx.send(job).is_err() {
+            let (lock, cv) = &*self.pending;
+            let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                cv.notify_all();
+            }
+        }
+    }
+
+    fn flush(&self) {
+        let (lock, cv) = &*self.pending;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            count = cv.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 struct PendingMagicSelect {
@@ -225,6 +306,7 @@ pub struct IoManager {
     recovery_pending: HashMap<u64, PendingRecoveryWrite>,
     recovery_queue: VecDeque<u64>,
     recovery_done: Arc<Mutex<HashSet<u64>>>,
+    recovery_maintenance: Option<RecoveryMaintenance>,
     magic_select_in_flight: HashSet<u64>,
     magic_select_pending: HashMap<u64, PendingMagicSelect>,
     magic_select_done: Arc<Mutex<HashSet<u64>>>,
@@ -238,6 +320,8 @@ pub struct IoManager {
     export_dialog_active: Arc<AtomicBool>,
     #[cfg(test)]
     transform_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
+    #[cfg(test)]
+    recovery_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
 }
 
 impl IoManager {
@@ -257,6 +341,7 @@ impl IoManager {
             recovery_pending: HashMap::new(),
             recovery_queue: VecDeque::new(),
             recovery_done: Arc::new(Mutex::new(HashSet::new())),
+            recovery_maintenance: None,
             magic_select_in_flight: HashSet::new(),
             magic_select_pending: HashMap::new(),
             magic_select_done: Arc::new(Mutex::new(HashSet::new())),
@@ -270,12 +355,24 @@ impl IoManager {
             export_dialog_active: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             transform_gate: None,
+            #[cfg(test)]
+            recovery_gate: None,
         }
     }
 
     #[cfg(test)]
     pub fn set_transform_gate(&mut self, gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>) {
         self.transform_gate = gate;
+    }
+
+    #[cfg(test)]
+    pub fn set_recovery_gate(&mut self, gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>) {
+        self.recovery_gate = gate;
+    }
+
+    #[cfg(test)]
+    pub fn push_test_event(&self, event: IoEvent) {
+        let _ = self.tx.send(event);
     }
 
     /// Drain completed background events and clear matching in-flight guards.
@@ -847,6 +944,70 @@ impl IoManager {
                 .is_some_and(|pending| pending.revision == revision)
     }
 
+    /// Decode recovered ORA entries on a worker thread, emitting one event per entry.
+    pub fn spawn_recover_tabs(
+        &self,
+        ctx: egui::Context,
+        seq: u64,
+        dir: PathBuf,
+        entries: Vec<RecoveryEntry>,
+    ) {
+        let tx = self.tx.clone();
+        #[cfg(test)]
+        let gate = self.recovery_gate.clone();
+        std::thread::Builder::new()
+            .name("wooly-recover-tabs".into())
+            .spawn(move || {
+                for entry in entries {
+                    #[cfg(test)]
+                    if let Some(gate) = gate.as_ref() {
+                        wait_test_gate(gate);
+                    }
+                    let doc = crate::recovery::load_recovery_document(&dir, &entry);
+                    send_event(&tx, &ctx, IoEvent::RecoveredDocLoaded { seq, entry, doc });
+                }
+                send_event(&tx, &ctx, IoEvent::RecoverTabsDone { seq });
+            })
+            .expect("failed to spawn recovery worker");
+    }
+
+    /// Cancel recovery writes synchronously and queue manifest/file removal off the UI thread.
+    pub fn remove_recovery_entry(&mut self, dir: &Path, tab_id: u64) {
+        self.remove_recovery_entries(dir, &[tab_id]);
+    }
+
+    pub fn remove_recovery_entries(&mut self, dir: &Path, tab_ids: &[u64]) {
+        if tab_ids.is_empty() {
+            return;
+        }
+        crate::recovery::cancel_recovery_tabs(dir, tab_ids);
+        let job = RecoveryMaintenanceJob::Remove {
+            dir: dir.to_path_buf(),
+            tab_ids: tab_ids.to_vec(),
+        };
+        self.recovery_maintenance
+            .get_or_insert_with(RecoveryMaintenance::spawn)
+            .submit(job);
+    }
+
+    /// Invalidate recovery tokens synchronously and purge the directory off the UI thread.
+    pub fn clear_recovery_dir(&mut self, dir: &Path) {
+        crate::recovery::cancel_recovery_dir(dir);
+        let job = RecoveryMaintenanceJob::Clear {
+            dir: dir.to_path_buf(),
+        };
+        self.recovery_maintenance
+            .get_or_insert_with(RecoveryMaintenance::spawn)
+            .submit(job);
+    }
+
+    /// Block until queued recovery maintenance jobs have finished.
+    pub fn flush_recovery_maintenance(&self) {
+        if let Some(maintenance) = self.recovery_maintenance.as_ref() {
+            maintenance.flush();
+        }
+    }
+
     /// Run a heavy document transform on a worker thread and deliver the
     /// transformed document through [`IoEvent::TransformDone`].
     pub fn spawn_document_transform(
@@ -861,12 +1022,8 @@ impl IoManager {
         let gate = self.transform_gate.clone();
         std::thread::spawn(move || {
             #[cfg(test)]
-            if let Some(gate) = gate {
-                let (lock, cv) = &*gate;
-                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !*open {
-                    open = cv.wait(open).unwrap_or_else(|e| e.into_inner());
-                }
+            if let Some(gate) = gate.as_ref() {
+                wait_test_gate(gate);
             }
             let mut doc = doc;
             match op {
@@ -1198,6 +1355,15 @@ pub fn paste_premul_from_clipboard(
 fn send_event(tx: &Sender<IoEvent>, ctx: &egui::Context, event: IoEvent) {
     let _ = tx.send(event);
     ctx.request_repaint();
+}
+
+#[cfg(test)]
+fn wait_test_gate(gate: &Arc<(Mutex<bool>, std::sync::Condvar)>) {
+    let (lock, cv) = &**gate;
+    let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*open {
+        open = cv.wait(open).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 fn complete_with_guard(
@@ -3023,5 +3189,145 @@ mod tests {
         lifted.lifted_before = Some((0, before.clone()));
         commit_floating_onto_document(&mut doc, &lifted);
         assert_eq!(doc.layers[0].pixels, before);
+    }
+
+    #[test]
+    fn spawn_recover_tabs_emits_entries_in_order_and_done() {
+        let root = temp_dir("recover_tabs_events");
+        let doc = Document::new(8, 8);
+        for tab_id in [1u64, 2, 3] {
+            let token = crate::recovery::recovery_token(&root, tab_id);
+            crate::recovery::write_recovery_entry_with_token(
+                &root,
+                tab_id,
+                &doc,
+                format!("Tab {tab_id}"),
+                token,
+            )
+            .unwrap();
+        }
+        let entries = crate::recovery::load_recovery_manifest(&root);
+        assert_eq!(entries.len(), 3);
+        fs::write(root.join(&entries[1].file_name), b"not a zip").unwrap();
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        io.spawn_recover_tabs(ctx, 7, root.clone(), entries);
+        let mut loaded = Vec::new();
+        let start = Instant::now();
+        loop {
+            for event in io.poll_events() {
+                match event {
+                    IoEvent::RecoveredDocLoaded { seq, entry, doc } => {
+                        assert_eq!(seq, 7);
+                        loaded.push((entry.tab_id, doc.is_some()));
+                    }
+                    IoEvent::RecoverTabsDone { seq } => {
+                        assert_eq!(seq, 7);
+                        assert_eq!(loaded, vec![(1, true), (2, false), (3, true)]);
+                        let _ = fs::remove_dir_all(&root);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "timed out waiting for recovery events"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn recovery_remove_entries_runs_off_thread_and_batches() {
+        let root = temp_dir("recovery_remove_batch");
+        let doc = Document::new(8, 8);
+        for tab_id in 1..=3u64 {
+            let token = crate::recovery::recovery_token(&root, tab_id);
+            crate::recovery::write_recovery_entry_with_token(
+                &root,
+                tab_id,
+                &doc,
+                format!("Tab {tab_id}"),
+                token,
+            )
+            .unwrap();
+        }
+        let t1 = crate::recovery::recovery_token(&root, 1);
+        let t2 = crate::recovery::recovery_token(&root, 2);
+        let t3 = crate::recovery::recovery_token(&root, 3);
+        let mut io = IoManager::new();
+        io.remove_recovery_entries(&root, &[1, 3]);
+        assert!(!crate::recovery::recovery_token_is_current(&root, 1, t1));
+        assert!(crate::recovery::recovery_token_is_current(&root, 2, t2));
+        assert!(!crate::recovery::recovery_token_is_current(&root, 3, t3));
+        io.flush_recovery_maintenance();
+        let entries = crate::recovery::load_recovery_manifest(&root);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tab_id, 2);
+        let session = entries[0].session_id;
+        assert!(!root.join(format!("tab_{session}_1.ora")).exists());
+        assert!(root.join(format!("tab_{session}_2.ora")).is_file());
+        assert!(!root.join(format!("tab_{session}_3.ora")).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_clear_dir_runs_off_thread() {
+        let root = temp_dir("recovery_clear_async");
+        let doc = Document::new(8, 8);
+        let token = crate::recovery::recovery_token(&root, 1);
+        crate::recovery::write_recovery_entry_with_token(&root, 1, &doc, "Tab".into(), token)
+            .unwrap();
+        fs::write(root.join("notes.txt"), b"keep").unwrap();
+        let stale = crate::recovery::recovery_token(&root, 1);
+        let mut io = IoManager::new();
+        io.clear_recovery_dir(&root);
+        assert!(!crate::recovery::recovery_token_is_current(&root, 1, stale));
+        io.flush_recovery_maintenance();
+        assert!(!root.join("manifest.json").exists());
+        assert!(root.join("notes.txt").is_file());
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("notes.txt")]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_removal_cancels_in_flight_write() {
+        let root = temp_dir("recovery_remove_inflight");
+        let mut io = IoManager::new();
+        let ctx = egui::Context::default();
+        let doc = Document::new(64, 64);
+        for round in 0..5 {
+            io.spawn_recovery_write(
+                ctx.clone(),
+                root.clone(),
+                5,
+                round + 1,
+                doc.clone(),
+                None,
+                "Draft".into(),
+            );
+            io.remove_recovery_entry(&root, 5);
+            io.flush_recovery_maintenance();
+            let start = Instant::now();
+            while io.recovery_active.is_some() || !io.recovery_pending.is_empty() {
+                io.poll_events();
+                assert!(
+                    start.elapsed() < Duration::from_secs(8),
+                    "timed out waiting for recovery write"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            io.poll_events();
+            assert!(crate::recovery::load_recovery_manifest(&root).is_empty());
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -175,23 +175,35 @@ fn rebuild_manifest_after_corruption(dir: &Path, manifest_path: &Path) -> Recove
     entries.sort_by(|a, b| a.file_name.cmp(&b.file_name));
     let manifest = RecoveryManifest { entries };
     if !manifest.entries.is_empty() {
-        let _ = write_manifest(dir, &manifest);
+        let _ = write_manifest_locked(dir, &manifest);
     }
     manifest
 }
 
-fn read_manifest(dir: &Path) -> RecoveryManifest {
+fn read_manifest_locked(dir: &Path) -> (RecoveryManifest, bool) {
     let path = dir.join("manifest.json");
     match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(m) => m,
-            Err(_) => rebuild_manifest_after_corruption(dir, &path),
+            Ok(m) => (m, false),
+            Err(_) => (rebuild_manifest_after_corruption(dir, &path), true),
         },
-        Err(_) => RecoveryManifest::default(),
+        Err(_) => (RecoveryManifest::default(), false),
     }
 }
 
-fn write_manifest(dir: &Path, m: &RecoveryManifest) -> Result<()> {
+#[cfg(test)]
+fn read_manifest(dir: &Path) -> RecoveryManifest {
+    let (m, rebuilt) = {
+        let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        read_manifest_locked(dir)
+    };
+    if rebuilt {
+        sync_manifest(dir);
+    }
+    m
+}
+
+fn write_manifest_locked(dir: &Path, m: &RecoveryManifest) -> Result<()> {
     use std::io::Write;
     let path = dir.join("manifest.json");
     let n = MANIFEST_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -202,19 +214,37 @@ fn write_manifest(dir: &Path, m: &RecoveryManifest) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(&serde_json::to_vec(m)?)?;
-        file.sync_all()?;
         if std::fs::metadata(&path).is_ok_and(|meta| !meta.is_file()) {
             anyhow::bail!("manifest path {} is not a regular file", path.display());
         }
         std::fs::rename(&tmp, &path)?;
-        #[cfg(not(windows))]
-        if let Ok(dir_file) = std::fs::File::open(dir) {
-            let _ = dir_file.sync_all();
-        }
         Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn sync_manifest(dir: &Path) {
+    let path = dir.join("manifest.json");
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+        let _ = file.sync_all();
+    }
+    #[cfg(not(windows))]
+    if let Ok(dir_file) = std::fs::File::open(dir) {
+        let _ = dir_file.sync_all();
+    }
+}
+
+#[cfg(test)]
+fn write_manifest(dir: &Path, m: &RecoveryManifest) -> Result<()> {
+    let result = {
+        let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        write_manifest_locked(dir, m)
+    };
+    if result.is_ok() {
+        sync_manifest(dir);
     }
     result
 }
@@ -249,76 +279,114 @@ pub fn write_recovery_entry_with_token(
     let file_path = dir.join(&file_name);
     // Recovery archives are only read by load_ora, which ignores merged image and thumbnail.
     doc.save_ora_recovery(&file_path)?;
-    let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !recovery_token_is_current(dir, tab_id, token) {
-        let _ = std::fs::remove_file(&file_path);
-        anyhow::bail!("recovery write cancelled");
-    }
-    let mut m = read_manifest(dir);
-    let e = RecoveryEntry {
-        tab_id,
-        file_name,
-        original_path: doc.path.clone(),
-        title,
-        session_id: session,
-    };
-    let unchanged = match m
-        .entries
-        .iter_mut()
-        .find(|x| x.session_id == session && x.tab_id == tab_id)
-    {
-        Some(old) => {
-            let same = *old == e;
-            if !same {
-                *old = e;
-            }
-            same
-        }
-        None => {
-            m.entries.push(e);
-            false
-        }
-    };
-    if !unchanged {
-        if let Err(err) = write_manifest(dir, &m) {
+    let wrote = {
+        let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !recovery_token_is_current(dir, tab_id, token) {
             let _ = std::fs::remove_file(&file_path);
-            return Err(err);
+            anyhow::bail!("recovery write cancelled");
         }
+        let (mut m, rebuilt) = read_manifest_locked(dir);
+        let e = RecoveryEntry {
+            tab_id,
+            file_name,
+            original_path: doc.path.clone(),
+            title,
+            session_id: session,
+        };
+        let unchanged = match m
+            .entries
+            .iter_mut()
+            .find(|x| x.session_id == session && x.tab_id == tab_id)
+        {
+            Some(old) => {
+                let same = *old == e;
+                if !same {
+                    *old = e;
+                }
+                same
+            }
+            None => {
+                m.entries.push(e);
+                false
+            }
+        };
+        let mut wrote = rebuilt;
+        if !unchanged {
+            if let Err(err) = write_manifest_locked(dir, &m) {
+                let _ = std::fs::remove_file(&file_path);
+                return Err(err);
+            }
+            wrote = true;
+        }
+        wrote
+    };
+    if wrote {
+        sync_manifest(dir);
     }
     Ok(())
 }
 
-pub fn remove_recovery_entry(dir: &Path, tab_id: u64) {
-    let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    CANCEL_STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .bump_tab_cancel(dir, tab_id);
-    let manifest_path = dir.join("manifest.json");
-    if std::fs::symlink_metadata(&manifest_path).is_err() {
+/// Cancel in-flight recovery writes for the given tabs without touching the manifest.
+pub fn cancel_recovery_tabs(dir: &Path, tab_ids: &[u64]) {
+    if tab_ids.is_empty() {
         return;
     }
-    let session = session_id();
-    let mut m = read_manifest(dir);
-    let before = m.entries.len();
-    m.entries.retain(|e| {
-        let remove = e.session_id == session && e.tab_id == tab_id;
-        if remove && valid_entry_file_name(&e.file_name) {
-            let _ = std::fs::remove_file(dir.join(&e.file_name));
-        }
-        !remove
-    });
-    if m.entries.is_empty() {
-        let _ = std::fs::remove_file(&manifest_path);
-    } else if m.entries.len() != before {
-        let _ = write_manifest(dir, &m);
+    let mut state = CANCEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    for &tab_id in tab_ids {
+        state.bump_tab_cancel(dir, tab_id);
     }
+}
+
+/// Remove manifest entries and `.ora` files for the given tabs in one manifest update.
+pub fn remove_recovery_entries(dir: &Path, tab_ids: &[u64]) {
+    if tab_ids.is_empty() {
+        return;
+    }
+    let manifest_path = dir.join("manifest.json");
+    let session = session_id();
+    let wrote = {
+        let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if std::fs::symlink_metadata(&manifest_path).is_err() {
+            return;
+        }
+        let (mut m, rebuilt) = read_manifest_locked(dir);
+        let before = m.entries.len();
+        m.entries.retain(|e| {
+            let remove = e.session_id == session && tab_ids.contains(&e.tab_id);
+            if remove && valid_entry_file_name(&e.file_name) {
+                let _ = std::fs::remove_file(dir.join(&e.file_name));
+            }
+            !remove
+        });
+        if m.entries.is_empty() {
+            let _ = std::fs::remove_file(&manifest_path);
+            false
+        } else if m.entries.len() != before {
+            write_manifest_locked(dir, &m).is_ok()
+        } else {
+            rebuilt
+        }
+    };
+    if wrote {
+        sync_manifest(dir);
+    }
+}
+
+#[cfg(test)]
+pub fn remove_recovery_entry(dir: &Path, tab_id: u64) {
+    cancel_recovery_tabs(dir, &[tab_id]);
+    remove_recovery_entries(dir, &[tab_id]);
 }
 
 /// Load only manifest metadata without decoding any ORA archives.
 pub fn load_recovery_manifest(dir: &Path) -> Vec<RecoveryEntry> {
-    let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut m = read_manifest(dir);
+    let (mut m, rebuilt) = {
+        let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        read_manifest_locked(dir)
+    };
+    if rebuilt {
+        sync_manifest(dir);
+    }
     m.entries.retain(|e| valid_entry_file_name(&e.file_name));
     m.entries
 }
@@ -344,14 +412,17 @@ pub fn load_recovery_entries(dir: &Path) -> Vec<(RecoveryEntry, Document)> {
         .collect()
 }
 
-pub fn clear_recovery_dir(dir: &Path) {
+/// Invalidate all recovery tokens for `dir` without touching the filesystem.
+pub fn cancel_recovery_dir(dir: &Path) {
+    let mut state = CANCEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.bump_clear_epoch(dir);
+    state.tab_cancel.remove(dir);
+    state.tab_floor.remove(dir);
+}
+
+/// Delete recovery files in `dir` without changing cancellation state.
+pub fn purge_recovery_dir(dir: &Path) {
     let _guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    {
-        let mut state = CANCEL_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        state.bump_clear_epoch(dir);
-        state.tab_cancel.remove(dir);
-        state.tab_floor.remove(dir);
-    }
     let Ok(items) = std::fs::read_dir(dir) else {
         return;
     };
@@ -375,6 +446,12 @@ pub fn clear_recovery_dir(dir: &Path) {
     for path in removals {
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[cfg(test)]
+pub fn clear_recovery_dir(dir: &Path) {
+    cancel_recovery_dir(dir);
+    purge_recovery_dir(dir);
 }
 
 #[cfg(test)]
@@ -862,5 +939,142 @@ mod tests {
         assert!(!d.join("tab_1_1.ora").exists());
         assert!(!d.join("manifest.json").exists());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn remove_recovery_entries_batches_and_cancels_tokens() {
+        let d = dir();
+        let doc = Document::new(4, 4);
+        for tab_id in 1..=3 {
+            write_recovery_entry(&d, tab_id, &doc, format!("Tab {tab_id}")).unwrap();
+        }
+        let t1 = recovery_token(&d, 1);
+        let t2 = recovery_token(&d, 2);
+        let t3 = recovery_token(&d, 3);
+        cancel_recovery_tabs(&d, &[1, 3]);
+        assert!(!recovery_token_is_current(&d, 1, t1));
+        assert!(recovery_token_is_current(&d, 2, t2));
+        assert!(!recovery_token_is_current(&d, 3, t3));
+        assert_eq!(read_manifest(&d).entries.len(), 3);
+
+        remove_recovery_entries(&d, &[1, 3]);
+        let m = read_manifest(&d);
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.entries[0].tab_id, 2);
+        assert!(!d.join(format!("tab_{}_1.ora", session_id())).exists());
+        assert!(d.join(format!("tab_{}_2.ora", session_id())).is_file());
+        assert!(!d.join(format!("tab_{}_3.ora", session_id())).exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn remove_recovery_entries_noop_when_manifest_missing() {
+        let d = dir();
+        std::fs::create_dir_all(&d).unwrap();
+        remove_recovery_entries(&d, &[1, 2]);
+        assert!(!d.join("manifest.json").exists());
+        let missing = dir();
+        remove_recovery_entries(&missing, &[1]);
+        assert!(!missing.join("manifest.json").exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn clear_recovery_dir_splits_cancel_and_purge() {
+        let d = dir();
+        let doc = Document::new(4, 4);
+        write_recovery_entry(&d, 1, &doc, "Draft".into()).unwrap();
+        let token = recovery_token(&d, 1);
+        cancel_recovery_dir(&d);
+        assert!(!recovery_token_is_current(&d, 1, token));
+        assert!(d.join("manifest.json").is_file());
+        assert!(d.join(format!("tab_{}_1.ora", session_id())).is_file());
+        purge_recovery_dir(&d);
+        assert!(!d.join("manifest.json").exists());
+        assert!(!d.join(format!("tab_{}_1.ora", session_id())).exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn concurrent_recovery_writes_are_serialized() {
+        let d = dir();
+        std::fs::create_dir_all(&d).unwrap();
+        let doc = Document::new(4, 4);
+        let handles: Vec<_> = (1..=4u64)
+            .map(|tab_id| {
+                let d = d.clone();
+                let doc = doc.clone();
+                std::thread::spawn(move || {
+                    for round in 0..5 {
+                        let token = recovery_token(&d, tab_id);
+                        write_recovery_entry_with_token(
+                            &d,
+                            tab_id,
+                            &doc,
+                            format!("Tab {tab_id} round {round}"),
+                            token,
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let m = read_manifest(&d);
+        assert_eq!(m.entries.len(), 4);
+        for tab_id in 1..=4u64 {
+            let entry = m.entries.iter().find(|e| e.tab_id == tab_id).unwrap();
+            assert_eq!(entry.title, format!("Tab {tab_id} round 4"));
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run with --ignored --nocapture bench_recovery_manifest"]
+    fn bench_recovery_manifest_removal() {
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("wp-bench-recovery-{}", std::process::id()));
+        let make_dir = |label: &str| {
+            let d = base.join(label);
+            let _ = std::fs::remove_dir_all(&d);
+            d
+        };
+        let make_entries = |d: &Path, count: u64| {
+            let doc = Document::new(64, 64);
+            for tab_id in 1..=count {
+                write_recovery_entry(d, tab_id, &doc, format!("Tab {tab_id}")).unwrap();
+            }
+        };
+        let d = make_dir("single");
+        make_entries(&d, 8);
+        let t = std::time::Instant::now();
+        remove_recovery_entry(&d, 1);
+        let single_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        remove_recovery_entry(&d, 999);
+        let noop_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let _ = std::fs::remove_dir_all(&d);
+
+        let d = make_dir("batch8");
+        make_entries(&d, 8);
+        let t = std::time::Instant::now();
+        for tab_id in 1..=8 {
+            remove_recovery_entry(&d, tab_id);
+        }
+        let batch8_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let _ = std::fs::remove_dir_all(&d);
+
+        let missing = make_dir("missing");
+        let t = std::time::Instant::now();
+        remove_recovery_entry(&missing, 1);
+        let missing_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let _ = std::fs::remove_dir_all(&base);
+        println!(
+            "BENCH recovery_manifest_removal single_ms={single_ms:.3} noop_ms={noop_ms:.3} batch8_ms={batch8_ms:.3} missing_ms={missing_ms:.3}"
+        );
     }
 }
