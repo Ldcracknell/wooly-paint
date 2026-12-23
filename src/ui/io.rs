@@ -2,8 +2,8 @@
 
 use crate::document::composite::premultiply_in_place;
 #[cfg(not(test))]
-use crate::document::{premul_to_straight_rgba, MAX_CANVAS_DIMENSION};
-use crate::document::{Document, ScaleFilter};
+use crate::document::premul_to_straight_rgba;
+use crate::document::{Document, ScaleFilter, MAX_CANVAS_DIMENSION};
 use crate::recovery::RecoveryEntry;
 use crate::selection::{region_mask_outline_segments, Selection, SelectionOp};
 use crate::state::{AppState, ClipboardImage, FloatingSelection};
@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::OnceLock;
 
 const PALETTE_FILE_SIZE_CAP: u64 = 2 * 1024 * 1024;
+const CLIPBOARD_IMAGE_BYTES_CAP: u64 = 64 * 1024 * 1024;
 const MAX_CONCURRENT_LOADS: usize = 2;
 const MAX_CONCURRENT_EXPORTS: usize = 1;
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "jpe", "webp", "bmp", "gif", "ora"];
@@ -1174,6 +1175,9 @@ enum ClipboardCommand {
     GetImage {
         reply: Sender<ClipboardRead>,
     },
+    GetText {
+        reply: Sender<Option<String>>,
+    },
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -1198,6 +1202,113 @@ fn classify_clipboard_error(err: &arboard::Error) -> ClipboardRead {
     }
 }
 
+/// Convert an `egui::ColorImage` (e.g. from `egui::Event::PasteImage`) into premultiplied RGBA8.
+pub fn color_image_to_premul(image: &egui::ColorImage) -> Option<(i32, i32, Vec<u8>)> {
+    let w = image.width();
+    let h = image.height();
+    let expected = w.checked_mul(h)?.checked_mul(4)?;
+    let mut bytes = Vec::with_capacity(expected);
+    for px in image.pixels() {
+        bytes.extend_from_slice(&px.to_srgba_unmultiplied());
+    }
+    match prepare_clipboard_image(w, h, bytes, MAX_CANVAS_DIMENSION) {
+        ClipboardRead::Image(wi, hi, premul) => Some((wi, hi, premul)),
+        _ => None,
+    }
+}
+
+/// Decode encoded raster image bytes (PNG, JPEG, WebP, BMP, GIF) into premultiplied RGBA8.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+pub fn decode_clipboard_image_bytes(bytes: &[u8]) -> Option<(i32, i32, Vec<u8>)> {
+    if bytes.is_empty() || bytes.len() as u64 > CLIPBOARD_IMAGE_BYTES_CAP {
+        return None;
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = reader.into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > MAX_CANVAS_DIMENSION || h > MAX_CANVAS_DIMENSION {
+        return None;
+    }
+    let rgba = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    match prepare_clipboard_image(rw as usize, rh as usize, rgba.into_raw(), MAX_CANVAS_DIMENSION) {
+        ClipboardRead::Image(wi, hi, premul) => Some((wi, hi, premul)),
+        _ => None,
+    }
+}
+
+/// Load a copied image file path from the clipboard into premultiplied RGBA8.
+pub fn load_image_file_as_premul(path: &Path) -> Option<(i32, i32, Vec<u8>)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > CLIPBOARD_IMAGE_BYTES_CAP {
+        return None;
+    }
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = reader.into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > MAX_CANVAS_DIMENSION || h > MAX_CANVAS_DIMENSION {
+        return None;
+    }
+    let rgba = image::open(path).ok()?.into_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    match prepare_clipboard_image(rw as usize, rh as usize, rgba.into_raw(), MAX_CANVAS_DIMENSION) {
+        ClipboardRead::Image(wi, hi, premul) => Some((wi, hi, premul)),
+        _ => None,
+    }
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+fn read_wayland_non_png_image() -> Option<(i32, i32, Vec<u8>)> {
+    use wl_clipboard_rs::paste::{self, ClipboardType, MimeType, Seat};
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return None;
+    }
+    const PREFERRED_IMAGE_MIMES: &[&str] = &[
+        "image/png",
+        "image/webp",
+        "image/jpeg",
+        "image/jpg",
+        "image/bmp",
+        "image/x-bmp",
+        "image/gif",
+    ];
+    let offered = paste::get_mime_types_ordered(ClipboardType::Regular, Seat::Unspecified).ok()?;
+    for &mime in PREFERRED_IMAGE_MIMES {
+        if !offered.iter().any(|m| m.eq_ignore_ascii_case(mime)) {
+            continue;
+        }
+        let Ok((mut pipe, _)) = paste::get_contents(
+            ClipboardType::Regular,
+            Seat::Unspecified,
+            MimeType::Specific(mime),
+        ) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if pipe
+            .by_ref()
+            .take(CLIPBOARD_IMAGE_BYTES_CAP + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        if let Some(decoded) = decode_clipboard_image_bytes(&bytes) {
+            return Some(decoded);
+        }
+    }
+    None
+}
+
+#[cfg(all(not(test), not(target_os = "linux")))]
+fn read_wayland_non_png_image() -> Option<(i32, i32, Vec<u8>)> {
+    None
+}
+
 #[cfg(not(test))]
 fn clipboard_worker() -> &'static Sender<ClipboardCommand> {
     static WORKER: OnceLock<Sender<ClipboardCommand>> = OnceLock::new();
@@ -1220,7 +1331,13 @@ fn clipboard_worker() -> &'static Sender<ClipboardCommand> {
                     }
                     ClipboardCommand::GetImage { reply } => {
                         let outcome = match ensure_clipboard(&mut clipboard) {
-                            None => ClipboardRead::Unavailable,
+                            None => {
+                                if let Some((w, h, premul)) = read_wayland_non_png_image() {
+                                    ClipboardRead::Image(w, h, premul)
+                                } else {
+                                    ClipboardRead::Unavailable
+                                }
+                            }
                             Some(cb) => match cb.get_image() {
                                 Ok(image) => prepare_clipboard_image(
                                     image.width,
@@ -1228,16 +1345,55 @@ fn clipboard_worker() -> &'static Sender<ClipboardCommand> {
                                     image.bytes.into_owned(),
                                     MAX_CANVAS_DIMENSION,
                                 ),
-                                Err(err) => classify_clipboard_error(&err),
+                                Err(err) => {
+                                    if let Some((w, h, premul)) = read_wayland_non_png_image() {
+                                        ClipboardRead::Image(w, h, premul)
+                                    } else if let Some((w, h, premul)) = cb
+                                        .get()
+                                        .file_list()
+                                        .ok()
+                                        .and_then(|files| {
+                                            files
+                                                .into_iter()
+                                                .find_map(|p| load_image_file_as_premul(&p))
+                                        })
+                                    {
+                                        ClipboardRead::Image(w, h, premul)
+                                    } else {
+                                        classify_clipboard_error(&err)
+                                    }
+                                }
                             },
                         };
                         let _ = reply.send(outcome);
+                    }
+                    ClipboardCommand::GetText { reply } => {
+                        let text = ensure_clipboard(&mut clipboard)
+                            .and_then(|cb| cb.get_text().ok())
+                            .map(|s| s.replace("\r\n", "\n"))
+                            .filter(|s| !s.is_empty());
+                        let _ = reply.send(text);
                     }
                 }
             }
         });
         tx
     })
+}
+
+/// Read plain text from the OS clipboard for focused `egui::TextEdit` widgets.
+pub fn read_text_from_clipboard() -> Option<String> {
+    #[cfg(not(test))]
+    {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if clipboard_worker()
+            .send(ClipboardCommand::GetText { reply: reply_tx })
+            .is_ok()
+        {
+            return reply_rx.recv().ok().flatten();
+        }
+    }
+    None
 }
 
 fn cap_clipboard_image_in_place(
@@ -3328,6 +3484,44 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(&root).unwrap();
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clipboard_decoders_handle_jpeg_webp_files_and_color_image() {
+        let root = temp_dir("clipboard_decoders");
+        let img = image::RgbaImage::from_pixel(3, 2, image::Rgba([200, 100, 50, 255]));
+
+        let mut jpeg_bytes = Vec::new();
+        let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 95)
+            .encode_image(&rgb)
+            .unwrap();
+        let (jw, jh, jpx) = decode_clipboard_image_bytes(&jpeg_bytes).expect("jpeg decode");
+        assert_eq!((jw, jh), (3, 2));
+        assert_eq!(jpx.len(), 3 * 2 * 4);
+
+        let webp_path = root.join("copied.webp");
+        img.save(&webp_path).unwrap();
+        let (ww, wh, wpx) = load_image_file_as_premul(&webp_path).expect("webp file decode");
+        assert_eq!((ww, wh), (3, 2));
+        assert_eq!(&wpx[0..4], &[200, 100, 50, 255]);
+
+        let txt_path = root.join("notes.txt");
+        fs::write(&txt_path, b"not an image").unwrap();
+        assert!(load_image_file_as_premul(&txt_path).is_none());
+        assert!(decode_clipboard_image_bytes(b"not an image").is_none());
+
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+            [2, 1],
+            &[255, 0, 0, 255, 255, 255, 255, 128],
+        );
+        let (cw, ch, cpx) = color_image_to_premul(&color_img).expect("color image");
+        assert_eq!((cw, ch), (2, 1));
+        assert_eq!(&cpx[0..4], &[255, 0, 0, 255]);
+        assert_eq!(cpx[7], 128);
+        assert!(cpx[4] <= cpx[7] && cpx[5] <= cpx[7] && cpx[6] <= cpx[7]);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

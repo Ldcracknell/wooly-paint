@@ -87,6 +87,10 @@ fn main() -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Wgpu,
+        // Handle Ctrl/Cmd+C/X/V in WoolyApp so canvas copy/cut/paste works for
+        // images (including non-PNG formats, copied files, and in-app fallback)
+        // while still forwarding clipboard events to focused TextEdit widgets.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
 

@@ -28,8 +28,8 @@ use dialogs::{
     UpdateDialogState,
 };
 use io::{
-    clone_tab_doc_with_floating_committed, copy_premul_to_clipboard, initial_dialog_dir,
-    paste_premul_from_clipboard, IoEvent, IoManager,
+    clone_tab_doc_with_floating_committed, color_image_to_premul, copy_premul_to_clipboard,
+    initial_dialog_dir, paste_premul_from_clipboard, read_text_from_clipboard, IoEvent, IoManager,
 };
 use layers_panel::{execute_delete_layer, LayersAction, LayersPanelState};
 use std::borrow::Cow;
@@ -551,6 +551,10 @@ impl WoolyApp {
                     self.cycle_tab(if prev_tab { -1 } else { 1 });
                 }
             }
+        }
+
+        if ctx.egui_wants_keyboard_input() {
+            translate_text_clipboard_shortcuts(&ctx);
         }
 
         let shortcuts_blocked =
@@ -1582,6 +1586,7 @@ impl WoolyApp {
                     self.state.clipboard = fallback;
                 }
                 let Some((w, h, premul)) = result else {
+                    self.show_toast("Clipboard has no image");
                     return;
                 };
                 if as_new_layer {
@@ -1818,7 +1823,12 @@ impl WoolyApp {
                 i.events.iter().any(|e| {
                     matches!(
                         e,
-                        egui::Event::Key { pressed: true, .. } | egui::Event::Text(_)
+                        egui::Event::Key { pressed: true, .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Cut
+                            | egui::Event::Copy
+                            | egui::Event::Paste(_)
+                            | egui::Event::PasteImage(_)
                     )
                 }),
             )
@@ -1870,17 +1880,29 @@ impl WoolyApp {
         } else if consume(egui::Key::Z, egui::Modifiers::COMMAND) {
             self.handle_top_bar_action(ctx, TopBarAction::Undo);
         }
-        if consume(egui::Key::X, egui::Modifiers::COMMAND) && !shift {
+        if consume_event(ctx, |e| matches!(e, egui::Event::Cut))
+            || (consume(egui::Key::X, egui::Modifiers::COMMAND) && !shift)
+        {
             self.handle_top_bar_action(ctx, TopBarAction::Cut);
         }
         if consume(egui::Key::C, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT) {
             self.handle_top_bar_action(ctx, TopBarAction::CopyMerged);
-        } else if consume(egui::Key::C, egui::Modifiers::COMMAND) {
+        } else if consume_event(ctx, |e| matches!(e, egui::Event::Copy))
+            || consume(egui::Key::C, egui::Modifiers::COMMAND)
+        {
             self.handle_top_bar_action(ctx, TopBarAction::Copy);
         }
         if consume(egui::Key::V, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT) {
             self.handle_top_bar_action(ctx, TopBarAction::PasteAsNewLayer);
-        } else if consume(egui::Key::V, egui::Modifiers::COMMAND) {
+        } else if let Some(image) = consume_paste_image_event(ctx) {
+            if let Some((w, h, premul)) = color_image_to_premul(&image) {
+                self.finish_paste(w, h, premul);
+            } else {
+                self.handle_top_bar_action(ctx, TopBarAction::Paste);
+            }
+        } else if consume_event(ctx, |e| matches!(e, egui::Event::Paste(_)))
+            || consume(egui::Key::V, egui::Modifiers::COMMAND)
+        {
             self.handle_top_bar_action(ctx, TopBarAction::Paste);
         }
         if consume(egui::Key::I, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT) {
@@ -3983,6 +4005,57 @@ fn split_close_candidates<'a>(
         }
     }
     (to_close, dirty)
+}
+
+fn consume_event(ctx: &egui::Context, pred: impl Fn(&egui::Event) -> bool) -> bool {
+    ctx.input_mut(|i| {
+        if let Some(idx) = i.events.iter().position(&pred) {
+            i.events.remove(idx);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn consume_paste_image_event(ctx: &egui::Context) -> Option<std::sync::Arc<egui::ColorImage>> {
+    ctx.input_mut(|i| {
+        let idx = i
+            .events
+            .iter()
+            .position(|e| matches!(e, egui::Event::PasteImage(_)))?;
+        match i.events.remove(idx) {
+            egui::Event::PasteImage(img) => Some(img),
+            _ => None,
+        }
+    })
+}
+
+/// Because `NativeOptions::clipboard_shortcuts` is disabled so canvas copy/cut/paste
+/// can handle images directly, forward Ctrl/Cmd+X/C/V to focused `egui::TextEdit` widgets.
+fn translate_text_clipboard_shortcuts(ctx: &egui::Context) {
+    let is_cut = consume_key_logical_or_physical(ctx, egui::Modifiers::COMMAND, egui::Key::X)
+        || (cfg!(target_os = "windows")
+            && consume_key_logical_or_physical(ctx, egui::Modifiers::SHIFT, egui::Key::Delete));
+    if is_cut {
+        ctx.input_mut(|i| i.events.push(egui::Event::Cut));
+    }
+
+    let is_copy = consume_key_logical_or_physical(ctx, egui::Modifiers::COMMAND, egui::Key::C)
+        || (cfg!(target_os = "windows")
+            && consume_key_logical_or_physical(ctx, egui::Modifiers::CTRL, egui::Key::Insert));
+    if is_copy {
+        ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+    }
+
+    let is_paste = consume_key_logical_or_physical(ctx, egui::Modifiers::COMMAND, egui::Key::V)
+        || (cfg!(target_os = "windows")
+            && consume_key_logical_or_physical(ctx, egui::Modifiers::SHIFT, egui::Key::Insert));
+    if is_paste {
+        if let Some(text) = read_text_from_clipboard() {
+            ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
+        }
+    }
 }
 
 fn consume_key_logical_or_physical(
@@ -8991,5 +9064,78 @@ mod visual_tests {
             "BENCH recovery_remove_ui partial4_ui_ms={ui_ms:.3} partial4_worker_ms={worker_ms:.3} rest4_ui_ms={rest_ui_ms:.3} rest4_worker_ms={rest_worker_ms:.3} noop_ui_ms={noop_ui_ms:.3} noop_total_ms={noop_total_ms:.3} clear_ui_ms={clear_ui_ms:.3} clear_total_ms={clear_total_ms:.3}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn paste_image_event_and_clipboard_events_work_in_shortcuts() {
+        let mut state = AppState::new();
+        state.doc = Document::new(16, 16);
+        let mut app = WoolyApp::new_for_test(state);
+        let ctx = egui::Context::default();
+
+        let img = egui::ColorImage::from_rgba_unmultiplied(
+            [4, 3],
+            &[255, 0, 0, 255].repeat(12),
+        );
+        let mut raw = egui::RawInput::default();
+        raw.events
+            .push(egui::Event::PasteImage(std::sync::Arc::new(img)));
+        let mut out = ctx.run_ui(raw, |_| {
+            app.handle_shortcuts(&ctx);
+        });
+        out.textures_delta.clear();
+        let f = app.state.floating.as_ref().expect("floating paste");
+        assert_eq!((f.w, f.h), (4, 3));
+        assert_eq!(&f.data[0..4], &[255, 0, 0, 255]);
+
+        let big = egui::ColorImage::from_rgba_unmultiplied(
+            [32, 32],
+            &[0, 255, 0, 255].repeat(32 * 32),
+        );
+        let mut raw_big = egui::RawInput::default();
+        raw_big
+            .events
+            .push(egui::Event::PasteImage(std::sync::Arc::new(big)));
+        let mut out_big = ctx.run_ui(raw_big, |_| {
+            app.handle_shortcuts(&ctx);
+        });
+        out_big.textures_delta.clear();
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::OversizePaste { w: 32, h: 32, .. })
+        ));
+    }
+
+    #[test]
+    fn text_clipboard_shortcut_translator_emits_copy_and_cut_for_focused_widgets() {
+        let ctx = egui::Context::default();
+        let cmd = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: Some(egui::Key::C),
+            pressed: true,
+            repeat: false,
+            modifiers: cmd,
+        });
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::X,
+            physical_key: Some(egui::Key::X),
+            pressed: true,
+            repeat: false,
+            modifiers: cmd,
+        });
+        let mut out = ctx.run_ui(raw, |_| {
+            translate_text_clipboard_shortcuts(&ctx);
+            ctx.input(|i| {
+                assert!(i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+                assert!(i.events.iter().any(|e| matches!(e, egui::Event::Cut)));
+            });
+        });
+        out.textures_delta.clear();
     }
 }
