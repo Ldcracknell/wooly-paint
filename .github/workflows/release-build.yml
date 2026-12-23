@@ -62,7 +62,7 @@ jobs:
             -v "${{ github.workspace }}:/src:rw" \
             -v "$HOME/.cargo:/cargo-home:rw" \
             -v "$HOME/.rustup:/rustup-home:rw" \
-            archlinux:base-20261220.0.641360@sha256:eb37f58646a901dc7727cf448cae36daaefaba79de33b5058dab79aa4c04aefb \
+            archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334 \
             bash /src/scripts/ci-arch-container-build.sh
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
