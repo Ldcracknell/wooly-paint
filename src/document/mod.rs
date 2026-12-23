@@ -426,21 +426,23 @@ impl Document {
             ScaleFilter::Bicubic => image::imageops::FilterType::CatmullRom,
             ScaleFilter::Lanczos3 => image::imageops::FilterType::Lanczos3,
         };
-        for l in &mut self.layers {
+        let old_w = self.width;
+        let old_h = self.height;
+        self.layers.par_iter_mut().for_each(|l| {
             if l.pixels.is_all_clear() {
                 l.pixels = LayerPixels::new(nw, nh);
             } else if filter == ScaleFilter::Nearest {
                 l.pixels = nearest_scaled_pixels(
                     &l.pixels,
-                    self.width as usize,
-                    self.height as usize,
+                    old_w as usize,
+                    old_h as usize,
                     nw as usize,
                     nh as usize,
                 );
             } else {
                 let mut raw = vec![0u8; l.pixels.len()];
                 l.pixels.read_into(0, &mut raw);
-                let img = RgbaImage::from_raw(self.width, self.height, raw).unwrap();
+                let img = RgbaImage::from_raw(old_w, old_h, raw).unwrap();
                 let resized = image::imageops::resize(&img, nw, nh, ft);
                 drop(img);
                 let mut raw = resized.into_raw();
@@ -449,7 +451,7 @@ impl Document {
             }
             l.width = nw;
             l.height = nh;
-        }
+        });
         self.width = nw;
         self.height = nh;
     }
@@ -3424,6 +3426,55 @@ mod tests {
                 (nw, nh, nw, nh)
             );
             assert!(doc.layers[1].pixels.is_all_clear());
+        }
+    }
+
+    #[test]
+    fn scale_image_normalizes_edge_tiles_and_shares_clear_white() {
+        let mut doc = Document::new(65, 65);
+        doc.layers[0].pixels.fill_color([255, 255, 255, 255]);
+        doc.add_layer();
+        doc.layers[1].pixels.fill_color([0, 0, 0, 0]);
+        doc.scale_image(130, 130, ScaleFilter::Nearest);
+        assert_eq!((doc.width, doc.height), (130, 130));
+        let white = &doc.layers[0].pixels;
+        let clear = &doc.layers[1].pixels;
+        assert!(clear.is_all_clear());
+        for i in 0..white.tile_count() {
+            let (_, _, w, h) = white.tile_bounds(i);
+            let (w, h) = (w as usize, h as usize);
+            let tile = white.tile(i);
+            if w == SIDE && h == SIDE {
+                assert!(tile.iter().all(|&v| v == 255));
+            } else {
+                for y in 0..SIDE {
+                    for x in 0..SIDE {
+                        let v = tile[(y * SIDE + x) * 4];
+                        if y < h && x < w {
+                            assert_eq!(v, 255);
+                        } else {
+                            assert_eq!(v, 0, "padding must be zero at tile {i} ({x},{y})");
+                        }
+                    }
+                }
+            }
+        }
+        let mut doc2 = Document::new(65, 65);
+        doc2.layers[0].pixels.fill_color([255, 255, 255, 255]);
+        doc2.scale_image(130, 130, ScaleFilter::Bilinear);
+        for i in 0..doc2.layers[0].pixels.tile_count() {
+            let (_, _, w, h) = doc2.layers[0].pixels.tile_bounds(i);
+            let (w, h) = (w as usize, h as usize);
+            if w < SIDE || h < SIDE {
+                let tile = doc2.layers[0].pixels.tile(i);
+                for y in 0..SIDE {
+                    for x in 0..SIDE {
+                        if y >= h || x >= w {
+                            assert_eq!(tile[(y * SIDE + x) * 4 + 3], 0);
+                        }
+                    }
+                }
+            }
         }
     }
 
