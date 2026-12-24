@@ -102,6 +102,7 @@ pub enum TopBarAction {
     Keybinds,
     CheckUpdates,
     SelectTab(u64),
+    ReorderTab { from: u64, to: u64 },
     SwitchTool(ToolKind),
     CommitActiveDraft,
     CancelActiveDraft,
@@ -136,7 +137,10 @@ pub fn show_tab_strip(
         let tab_count = state.tabs.len();
         // Leave room for the + button and right-aligned CSD window controls.
         let tabs_width = (ui.available_width() - 36.0 - controls_w - 16.0).max(80.0);
-        egui::ScrollArea::horizontal()
+        let drag_tab_state_id = egui::Id::unique("wooly_dragging_tab");
+        let mut dragging_tab: Option<u64> = ui.data(|d| d.get_temp(drag_tab_state_id));
+        let mut tab_rects: Vec<(u64, egui::Rect)> = Vec::with_capacity(tab_count);
+        let scroll_out = egui::ScrollArea::horizontal()
             .id_salt("tab_strip_scroll")
             .max_width(tabs_width)
             .auto_shrink([true, true])
@@ -162,8 +166,30 @@ pub fn show_tab_strip(
                             active,
                             modified,
                         );
+                        tab_rects.push((id, resp.rect));
+                        if dragging_tab == Some(id) {
+                            ui.painter().rect_stroke(
+                                resp.rect,
+                                egui::CornerRadius::same(6),
+                                egui::Stroke::new(1.0, theme.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         if close_clicked || resp.middle_clicked() {
                             actions.push(TopBarAction::CloseTab(id));
+                        } else if tab_count > 1
+                            && dragging_tab.is_none()
+                            && resp.dragged_by(egui::PointerButton::Primary)
+                            && ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+                                (Some(origin), Some(cur)) => {
+                                    // Don't start a tab drag if the press originated on the close button.
+                                    let close_zone_x = resp.rect.right() - 22.0;
+                                    origin.x < close_zone_x && origin.distance(cur) >= 4.0
+                                }
+                                _ => false,
+                            })
+                        {
+                            dragging_tab = Some(id);
                         } else if resp.clicked() {
                             actions.push(TopBarAction::SelectTab(id));
                         }
@@ -190,6 +216,58 @@ pub fn show_tab_strip(
                     }
                 });
             });
+        paint_horizontal_overflow_hints(ui, theme, &scroll_out, theme.bg_base);
+        if let Some(from_id) = dragging_tab {
+            if !state.tabs.iter().any(|t| t.id == from_id) {
+                dragging_tab = None;
+            } else {
+                let ptr = ui.ctx().pointer_interact_pos();
+                let target = ptr.and_then(|p| {
+                    tab_rects
+                        .iter()
+                        .min_by(|(_, a), (_, b)| {
+                            (p.x - a.center().x)
+                                .abs()
+                                .total_cmp(&(p.x - b.center().x).abs())
+                        })
+                        .copied()
+                });
+                if let Some((to_id, rect)) = target {
+                    if to_id != from_id {
+                        let from_pos = state.tabs.iter().position(|t| t.id == from_id);
+                        let to_pos = state.tabs.iter().position(|t| t.id == to_id);
+                        let indicator_x = if from_pos < to_pos {
+                            rect.right() + 2.0
+                        } else {
+                            rect.left() - 2.0
+                        };
+                        ui.painter().vline(
+                            indicator_x,
+                            rect.y_range(),
+                            egui::Stroke::new(2.0, theme.accent),
+                        );
+                    }
+                }
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    if let Some((to_id, _)) = target {
+                        if to_id != from_id {
+                            actions.push(TopBarAction::ReorderTab {
+                                from: from_id,
+                                to: to_id,
+                            });
+                        }
+                    }
+                    dragging_tab = None;
+                }
+            }
+        }
+        ui.data_mut(|d| {
+            if let Some(id) = dragging_tab {
+                d.insert_temp(drag_tab_state_id, id);
+            } else {
+                d.remove_temp::<u64>(drag_tab_state_id);
+            }
+        });
         if widgets::icon_button(ui, atlas, theme, UiIcon::Plus, false, "New tab").clicked() {
             actions.push(TopBarAction::QuickNewTab);
         }
@@ -409,11 +487,11 @@ fn show_app_menu(
         let (can_delete, can_merge_down, can_merge_visible, can_flatten) =
             layer_menu_flags(state);
 
-        menu_item(ui, "New Layer", "", TopBarAction::LayerAdd, actions);
+        menu_item(ui, "New Layer", "Ctrl+Shift+N", TopBarAction::LayerAdd, actions);
         menu_item(
             ui,
             "Duplicate Layer",
-            "",
+            "Ctrl+J",
             TopBarAction::LayerDuplicate,
             actions,
         );
@@ -647,14 +725,64 @@ fn menu_item(
 
 fn horizontal_toolbar_scroll(
     ui: &mut egui::Ui,
+    theme: &ThemeColors,
     id_salt: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    egui::ScrollArea::horizontal()
+    let out = egui::ScrollArea::horizontal()
         .id_salt(id_salt)
         .auto_shrink([false, true])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(ui, add_contents);
+    paint_horizontal_overflow_hints(ui, theme, &out, theme.bg_surface);
+}
+
+fn paint_horizontal_overflow_hints<R>(
+    ui: &egui::Ui,
+    theme: &ThemeColors,
+    out: &egui::scroll_area::ScrollAreaOutput<R>,
+    bg: egui::Color32,
+) {
+    let rect = out.inner_rect;
+    let max_offset = (out.content_size.x - rect.width()).max(0.0);
+    if max_offset <= 2.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    let fade_w = 14.0_f32.min(rect.width() * 0.25);
+    let offset_x = out.state.clamped_offset().x;
+    if offset_x > 1.0 {
+        for (i, alpha) in [(0, 210u8), (1, 130), (2, 50)] {
+            let x0 = rect.left() + i as f32 * (fade_w / 3.0);
+            let x1 = x0 + fade_w / 3.0;
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom())),
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha),
+            );
+        }
+        painter.vline(
+            rect.left() + 1.0,
+            rect.y_range().shrink(4.0),
+            egui::Stroke::new(1.5, theme.text_muted),
+        );
+    }
+    if offset_x < max_offset - 1.0 {
+        for (i, alpha) in [(0, 50u8), (1, 130), (2, 210)] {
+            let x0 = rect.right() - fade_w + i as f32 * (fade_w / 3.0);
+            let x1 = x0 + fade_w / 3.0;
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom())),
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha),
+            );
+        }
+        painter.vline(
+            rect.right() - 1.0,
+            rect.y_range().shrink(4.0),
+            egui::Stroke::new(1.5, theme.text_muted),
+        );
+    }
 }
 
 pub fn show_workspace_toolbar(
@@ -683,7 +811,7 @@ pub fn show_workspace_toolbar(
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
         ui.set_clip_rect(left_rect);
-        horizontal_toolbar_scroll(ui, "workspace_toolbar_left", |ui| {
+        horizontal_toolbar_scroll(ui, theme, "workspace_toolbar_left", |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.5;
                 if widgets::icon_button_compact(
@@ -818,7 +946,7 @@ pub fn show_tool_options_bar(
 ) {
     let full = ui.available_rect_before_wrap();
     ui.set_min_size(full.size());
-    horizontal_toolbar_scroll(ui, "workspace_tool_options", |ui| {
+    horizontal_toolbar_scroll(ui, theme, "workspace_tool_options", |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             show_tool_options(ui, state, theme, actions);
@@ -837,7 +965,7 @@ fn show_tool_options(
 
     match state.tool {
         ToolKind::Brush => {
-            compact_size_field(ui, theme, &mut state.brush_size, 1.0, 256.0);
+            compact_size_slider_field(ui, theme, &mut state.brush_size, 1.0, 256.0);
             compact_label(ui, theme, "Hard");
             let mut hardness_pct = (state.brush_hardness * 100.0).round() as i32;
             if compact_pct_slider(ui, theme, &mut hardness_pct, 0, 100) {
@@ -850,7 +978,7 @@ fn show_tool_options(
             }
         }
         ToolKind::Pixel => {
-            compact_size_field(ui, theme, &mut state.brush_size, 1.0, 64.0);
+            compact_size_slider_field(ui, theme, &mut state.brush_size, 1.0, 64.0);
             compact_label(ui, theme, "Opacity");
             let mut opacity_pct = (state.brush_opacity * 100.0).round() as i32;
             if compact_pct_slider(ui, theme, &mut opacity_pct, 1, 100) {
@@ -863,7 +991,7 @@ fn show_tool_options(
                 state.eraser_pixel_mode = mode == 1;
             }
             let max_size = if state.eraser_pixel_mode { 64.0 } else { 256.0 };
-            compact_size_field(ui, theme, &mut state.brush_size, 1.0, max_size);
+            compact_size_slider_field(ui, theme, &mut state.brush_size, 1.0, max_size);
             if !state.eraser_pixel_mode {
                 compact_label(ui, theme, "Hard");
                 let mut hardness_pct = (state.brush_hardness * 100.0).round() as i32;
@@ -999,19 +1127,12 @@ fn show_tool_options(
         }
         ToolKind::SelectRect | ToolKind::SelectEllipse | ToolKind::SelectLasso => {
             show_selection_op_control(ui, theme, &mut state.selection_op);
-            if state.selection.is_some() {
-                widgets::subtle_divider(ui, theme);
-                if compact_action_button(ui, theme, "Invert", false) {
-                    actions.push(TopBarAction::InvertSelection);
-                }
-                if compact_action_button(ui, theme, "Crop", false) {
-                    actions.push(TopBarAction::CropToSelection);
-                }
-            }
+            show_active_selection_actions(ui, theme, state, actions);
         }
         ToolKind::MagicSelect => {
             show_tolerance_controls(ui, theme, state);
             show_selection_op_control(ui, theme, &mut state.selection_op);
+            show_active_selection_actions(ui, theme, state, actions);
         }
         ToolKind::Crop => {
             if let Some(d) = state.crop_draft {
@@ -1022,6 +1143,8 @@ fn show_tool_options(
                         .color(theme.text_secondary),
                 );
                 draft_action_buttons(ui, theme, actions, "Apply Crop", true);
+            } else {
+                compact_hint(ui, theme, "Drag on canvas to set crop area · Enter: apply");
             }
         }
         ToolKind::Move => {
@@ -1040,9 +1163,17 @@ fn show_tool_options(
                 }
                 widgets::subtle_divider(ui, theme);
                 draft_action_buttons(ui, theme, actions, "Commit", true);
+            } else {
+                compact_hint(
+                    ui,
+                    theme,
+                    "Drag to lift layer or selection · Shift: 15° rotate / lock aspect · Arrows: nudge",
+                );
             }
         }
-        ToolKind::Hand => {}
+        ToolKind::Hand => {
+            compact_hint(ui, theme, "Drag to pan · Scroll or pinch to zoom · Space: temporary pan");
+        }
     }
 }
 
@@ -1208,6 +1339,58 @@ fn consume_vertical_wheel_steps(ui: &egui::Ui, id: egui::Id, active: bool) -> i3
     steps
 }
 
+fn show_active_selection_actions(
+    ui: &mut egui::Ui,
+    theme: &ThemeColors,
+    state: &AppState,
+    actions: &mut Vec<TopBarAction>,
+) {
+    if state.selection.is_some() {
+        widgets::subtle_divider(ui, theme);
+        if compact_action_button(ui, theme, "Invert", false) {
+            actions.push(TopBarAction::InvertSelection);
+        }
+        if compact_action_button(ui, theme, "Crop", false) {
+            actions.push(TopBarAction::CropToSelection);
+        }
+        if compact_action_button(ui, theme, "Deselect", false) {
+            actions.push(TopBarAction::Deselect);
+        }
+    }
+}
+
+fn compact_hint(ui: &mut egui::Ui, theme: &ThemeColors, text: &'static str) {
+    let id = egui::Id::unique(("compact_hint", text, theme.dark));
+    let galley = cached_galley(ui, id, || {
+        (
+            text.to_owned(),
+            egui::FontId::proportional(11.0),
+            theme.text_muted,
+        )
+    });
+    ui.label(galley);
+}
+
+fn compact_size_slider_field(
+    ui: &mut egui::Ui,
+    theme: &ThemeColors,
+    value: &mut f64,
+    min: f64,
+    max: f64,
+) {
+    compact_label(ui, theme, "Size");
+    // Quadratic mapping gives fine 1px control at small sizes while reaching max smoothly.
+    let clamped = value.clamp(min, max);
+    let span = (max - min).max(1.0);
+    let t = ((clamped - min) / span).clamp(0.0, 1.0).sqrt();
+    let mut slider_pos = (t * 1000.0).round() as i32;
+    if widgets::darkline_slider(ui, theme, &mut slider_pos, 0, 1000, 68.0).changed() {
+        let nt = (slider_pos as f64 / 1000.0).clamp(0.0, 1.0);
+        *value = (min + nt * nt * span).round().clamp(min, max);
+    }
+    compact_size(ui, value, min, max);
+}
+
 fn compact_size_field(
     ui: &mut egui::Ui,
     theme: &ThemeColors,
@@ -1298,12 +1481,17 @@ fn cached_galley(
     id: egui::Id,
     build: impl FnOnce() -> (String, egui::FontId, egui::Color32),
 ) -> std::sync::Arc<egui::Galley> {
-    if let Some(galley) = ui.data(|d| d.get_temp::<std::sync::Arc<egui::Galley>>(id)) {
-        return galley;
+    let atlas_epoch = super::theme::font_atlas_epoch(ui.ctx());
+    if let Some((cached_epoch, galley)) =
+        ui.data(|d| d.get_temp::<(u64, std::sync::Arc<egui::Galley>)>(id))
+    {
+        if cached_epoch == atlas_epoch {
+            return galley;
+        }
     }
     let (text, font_id, color) = build();
     let galley = ui.painter().layout_no_wrap(text, font_id, color);
-    ui.data_mut(|d| d.insert_temp(id, galley.clone()));
+    ui.data_mut(|d| d.insert_temp(id, (atlas_epoch, galley.clone())));
     galley
 }
 
@@ -1313,16 +1501,17 @@ fn cached_keyed_galley<K: PartialEq + Clone + Send + Sync + 'static>(
     key: K,
     build: impl FnOnce() -> (String, egui::FontId, egui::Color32),
 ) -> std::sync::Arc<egui::Galley> {
-    if let Some((cached_key, galley)) =
-        ui.data(|d| d.get_temp::<(K, std::sync::Arc<egui::Galley>)>(id))
+    let atlas_epoch = super::theme::font_atlas_epoch(ui.ctx());
+    if let Some((cached_epoch, cached_key, galley)) =
+        ui.data(|d| d.get_temp::<(u64, K, std::sync::Arc<egui::Galley>)>(id))
     {
-        if cached_key == key {
+        if cached_epoch == atlas_epoch && cached_key == key {
             return galley;
         }
     }
     let (text, font_id, color) = build();
     let galley = ui.painter().layout_no_wrap(text, font_id, color);
-    ui.data_mut(|d| d.insert_temp(id, (key, galley.clone())));
+    ui.data_mut(|d| d.insert_temp(id, (atlas_epoch, key, galley.clone())));
     galley
 }
 
@@ -1381,16 +1570,22 @@ pub fn show_status_hud(
             } else {
                 theme.text_secondary
             };
+            let atlas_epoch = super::theme::font_atlas_epoch(ui.ctx());
             let id = egui::Id::unique(("hud_layer", theme.dark));
             let hit = ui.data_mut(|d| {
                 let entry = d.get_temp_mut_or_insert_with(id, || {
                     (
+                        0u64,
                         (usize::MAX, String::new(), false),
                         None::<std::sync::Arc<egui::Galley>>,
                     )
                 });
-                if entry.0.0 == layer_idx && entry.0.2 == warn && entry.0.1 == layer.name {
-                    entry.1.clone()
+                if entry.0 == atlas_epoch
+                    && entry.1 .0 == layer_idx
+                    && entry.1 .2 == warn
+                    && entry.1 .1 == layer.name
+                {
+                    entry.2.clone()
                 } else {
                     None
                 }
@@ -1409,7 +1604,7 @@ pub fn show_status_hud(
                         egui::FontId::proportional(11.0),
                         color,
                     );
-                    ui.data_mut(|d| d.insert_temp(id, (key, Some(text.clone()))));
+                    ui.data_mut(|d| d.insert_temp(id, (atlas_epoch, key, Some(text.clone()))));
                     text
                 }
             };
@@ -1466,13 +1661,14 @@ pub fn show_status_hud(
                 ui.label(text);
             }
             if let Some(msg) = toast {
+                let atlas_epoch = super::theme::font_atlas_epoch(ui.ctx());
                 let id = egui::Id::unique(("hud_toast", theme.dark));
                 let hit = ui.data_mut(|d| {
                     let entry = d.get_temp_mut_or_insert_with(id, || {
-                        (None::<String>, None::<std::sync::Arc<egui::Galley>>)
+                        (0u64, None::<String>, None::<std::sync::Arc<egui::Galley>>)
                     });
-                    if entry.0.as_deref() == Some(msg) {
-                        entry.1.clone()
+                    if entry.0 == atlas_epoch && entry.1.as_deref() == Some(msg) {
+                        entry.2.clone()
                     } else {
                         None
                     }
@@ -1486,7 +1682,10 @@ pub fn show_status_hud(
                             theme.text_primary,
                         );
                         ui.data_mut(|d| {
-                            d.insert_temp(id, (Some(msg.to_owned()), Some(text.clone())))
+                            d.insert_temp(
+                                id,
+                                (atlas_epoch, Some(msg.to_owned()), Some(text.clone())),
+                            )
                         });
                         text
                     }

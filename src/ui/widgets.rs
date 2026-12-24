@@ -199,6 +199,14 @@ fn paint_segmented_pills<'a>(
     for (i, (pill, galley)) in pills.enumerate() {
         let id = response.id.with(i);
         let pill_resp = ui.interact(pill, id, Sense::click());
+        pill_resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::Tab,
+                ui.is_enabled(),
+                *selected == i,
+                galley.text(),
+            )
+        });
         if pill_resp.clicked() {
             *selected = i;
             response.mark_changed();
@@ -498,7 +506,7 @@ pub fn tab_pill_with_tooltip(
     let close_px = 12.0;
     let dot_w = if modified { 8.0 } else { 0.0 };
     let width = 8.0 + icon_px + 6.0 + galley.size().x + dot_w + 6.0 + close_px + 6.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click_and_drag());
     let fill = if active {
         theme.bg_active
     } else if response.hovered() {

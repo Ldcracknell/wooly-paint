@@ -332,6 +332,10 @@ pub struct AppState {
     pub pressure_opacity: bool,
     pub current_pressure: f32,
     pub check_updates_on_launch: bool,
+    pub last_new_doc_width: u32,
+    pub last_new_doc_height: u32,
+    /// `0` = Transparent, `1` = White, `2` = BG color.
+    pub last_new_doc_fill: u8,
     pub left_sidebar_width: f32,
     pub right_sidebar_width: f32,
     pub live_filter_backup: Option<LiveFilterBackup>,
@@ -496,6 +500,9 @@ impl AppState {
             pressure_opacity: false,
             current_pressure: 1.0,
             check_updates_on_launch: true,
+            last_new_doc_width: 800,
+            last_new_doc_height: 600,
+            last_new_doc_fill: 1,
             left_sidebar_width: 236.0,
             right_sidebar_width: 228.0,
             live_filter_backup: None,
@@ -1295,6 +1302,24 @@ impl AppState {
 
     pub fn tab_ids(&self) -> Vec<u64> {
         self.tabs.iter().map(|t| t.id).collect()
+    }
+
+    pub fn move_tab(&mut self, from_id: u64, to_id: u64) -> bool {
+        if from_id == to_id {
+            return false;
+        }
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == from_id) else {
+            return false;
+        };
+        let Some(to_idx) = self.tabs.iter().position(|t| t.id == to_id) else {
+            return false;
+        };
+        if from_idx == to_idx {
+            return false;
+        }
+        let slot = self.tabs.remove(from_idx);
+        self.tabs.insert(to_idx, slot);
+        true
     }
 
     fn slot_doc<'a>(&'a self, slot: &'a TabSlot) -> Option<&'a Document> {

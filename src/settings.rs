@@ -61,6 +61,9 @@ struct FileSettings {
     pressure_size: bool,
     pressure_opacity: bool,
     check_updates_on_launch: bool,
+    last_new_doc_width: u32,
+    last_new_doc_height: u32,
+    last_new_doc_fill: u8,
 }
 
 impl Default for FileSettings {
@@ -80,6 +83,9 @@ impl Default for FileSettings {
             pressure_size: true,
             pressure_opacity: false,
             check_updates_on_launch: true,
+            last_new_doc_width: 800,
+            last_new_doc_height: 600,
+            last_new_doc_fill: 1,
         }
     }
 }
@@ -107,6 +113,9 @@ struct FileSettingsRef<'a> {
     pressure_size: bool,
     pressure_opacity: bool,
     check_updates_on_launch: bool,
+    last_new_doc_width: u32,
+    last_new_doc_height: u32,
+    last_new_doc_fill: u8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -270,6 +279,13 @@ fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (ColorTheme, bool) {
     state.pressure_size = parsed.pressure_size;
     state.pressure_opacity = parsed.pressure_opacity;
     state.check_updates_on_launch = parsed.check_updates_on_launch;
+    state.last_new_doc_width = parsed
+        .last_new_doc_width
+        .clamp(1, crate::document::MAX_CANVAS_DIMENSION);
+    state.last_new_doc_height = parsed
+        .last_new_doc_height
+        .clamp(1, crate::document::MAX_CANVAS_DIMENSION);
+    state.last_new_doc_fill = parsed.last_new_doc_fill.min(2);
     state.recent_files = parsed
         .recent_files
         .into_iter()
@@ -355,6 +371,13 @@ fn file_settings_ref(state: &AppState) -> FileSettingsRef<'_> {
         pressure_size: state.pressure_size,
         pressure_opacity: state.pressure_opacity,
         check_updates_on_launch: state.check_updates_on_launch,
+        last_new_doc_width: state
+            .last_new_doc_width
+            .clamp(1, crate::document::MAX_CANVAS_DIMENSION),
+        last_new_doc_height: state
+            .last_new_doc_height
+            .clamp(1, crate::document::MAX_CANVAS_DIMENSION),
+        last_new_doc_fill: state.last_new_doc_fill.min(2),
     }
 }
 
@@ -388,6 +411,13 @@ fn file_settings(state: &AppState) -> FileSettings {
         pressure_size: state.pressure_size,
         pressure_opacity: state.pressure_opacity,
         check_updates_on_launch: state.check_updates_on_launch,
+        last_new_doc_width: state
+            .last_new_doc_width
+            .clamp(1, crate::document::MAX_CANVAS_DIMENSION),
+        last_new_doc_height: state
+            .last_new_doc_height
+            .clamp(1, crate::document::MAX_CANVAS_DIMENSION),
+        last_new_doc_fill: state.last_new_doc_fill.min(2),
     }
 }
 
@@ -813,10 +843,16 @@ mod tests {
         load_from_bytes(&mut state, b"{}");
         assert!(state.check_updates_on_launch);
         state.check_updates_on_launch = false;
+        state.last_new_doc_width = 1280;
+        state.last_new_doc_height = 720;
+        state.last_new_doc_fill = 0;
         let bytes = serde_json::to_vec(&file_settings(&state)).unwrap();
         let mut restored = AppState::new();
         load_from_bytes(&mut restored, &bytes);
         assert!(!restored.check_updates_on_launch);
+        assert_eq!(restored.last_new_doc_width, 1280);
+        assert_eq!(restored.last_new_doc_height, 720);
+        assert_eq!(restored.last_new_doc_fill, 0);
     }
 
     #[test]

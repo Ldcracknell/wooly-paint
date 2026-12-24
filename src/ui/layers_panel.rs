@@ -89,6 +89,7 @@ struct OpacityLabelCache {
     pct: i32,
     color: Color32,
     pixels_per_point: u32,
+    atlas_epoch: u64,
     galley: std::sync::Arc<Galley>,
 }
 
@@ -108,6 +109,8 @@ pub struct LayersPanelState {
     rename_buf: String,
     rename_just_started: bool,
     opacity_drag_before: Option<(u64, usize, LayerMetaSnapshot)>,
+    blend_preview_orig: Option<(u64, usize, BlendMode)>,
+    solo_restore: Option<(u64, usize, Vec<bool>)>,
     dragging_layer: Option<usize>,
     row_rects: Vec<(usize, egui::Rect)>,
     thumb_caches: HashMap<u64, ThumbCache>,
@@ -123,6 +126,8 @@ impl Default for LayersPanelState {
             rename_buf: String::new(),
             rename_just_started: false,
             opacity_drag_before: None,
+            blend_preview_orig: None,
+            solo_restore: None,
             dragging_layer: None,
             row_rects: Vec::new(),
             thumb_caches: HashMap::new(),
@@ -157,6 +162,16 @@ impl LayersPanelState {
 
     /// Commit or discard transient edits before the active tab changes.
     pub fn flush_pending_edits(&mut self, state: &mut AppState) {
+        if let Some((tab_id, idx, orig)) = self.blend_preview_orig.take() {
+            if tab_id == state.active_tab_id {
+                if let Some(layer) = state.doc.layers.get_mut(idx) {
+                    if layer.blend != orig {
+                        layer.blend = orig;
+                        state.bump_layer_properties(idx);
+                    }
+                }
+            }
+        }
         if let Some((tab_id, idx, before)) = self.opacity_drag_before.take() {
             if tab_id == state.active_tab_id {
                 state.commit_layer_meta_undoable(idx, before);
@@ -172,7 +187,6 @@ impl LayersPanelState {
         self.rename_just_started = true;
     }
 
-    #[cfg(test)]
     pub fn is_renaming(&self) -> bool {
         self.renaming_layer.is_some()
     }
@@ -217,6 +231,7 @@ impl LayersPanelState {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let list_start_y = ui.cursor().top();
                 let len = state.doc.layers.len();
                 for i in (0..len).rev() {
                     let (rect, next) = self.layer_row(ui, state, atlas, theme, i);
@@ -225,6 +240,20 @@ impl LayersPanelState {
                         action = next;
                     }
                     ui.add_space(4.0);
+                }
+
+                if self.dragging_layer.is_none() && self.renaming_layer.is_none() {
+                    let used_h = (ui.cursor().top() - list_start_y).max(0.0);
+                    let rem_h = (list_h - used_h - 4.0).max(0.0);
+                    if rem_h > 12.0 {
+                        let (_, empty_resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), rem_h),
+                            Sense::click(),
+                        );
+                        if empty_resp.double_clicked() {
+                            action = Self::add_layer(state);
+                        }
+                    }
                 }
 
                 if let Some(from) = self.dragging_layer {
@@ -339,7 +368,26 @@ impl LayersPanelState {
             }
             _ => {}
         }
-        let mut blend = state.doc.layers[active].blend;
+        let current_blend = state.doc.layers[active].blend;
+        let base_blend = match self.blend_preview_orig {
+            Some((tab_id, idx, orig)) if tab_id == state.active_tab_id && idx == active => orig,
+            Some((tab_id, idx, orig)) => {
+                if tab_id == state.active_tab_id {
+                    if let Some(layer) = state.doc.layers.get_mut(idx) {
+                        if layer.blend != orig {
+                            layer.blend = orig;
+                            state.bump_layer_properties(idx);
+                        }
+                    }
+                }
+                self.blend_preview_orig = None;
+                current_blend
+            }
+            None => current_blend,
+        };
+        let mut selected_blend = base_blend;
+        let mut hovered_blend: Option<BlendMode> = None;
+        let mut blend_popup_open = false;
         let mut opacity_pct = (state.doc.layers[active].opacity * 100.0).round() as i32;
         let alpha_lock = state.doc.layers[active].alpha_lock;
         let locked = state.doc.layers[active].locked;
@@ -352,14 +400,18 @@ impl LayersPanelState {
             ui.horizontal(|ui| {
                 property_label(ui, theme, PROP_LABEL_W, 22.0, "Blend");
                 let combo_w = (ui.available_width() - 2.0).max(48.0);
-                egui::ComboBox::from_id_salt("layer_blend")
-                    .selected_text(blend.as_str())
+                let combo = egui::ComboBox::from_id_salt("layer_blend")
+                    .selected_text(state.doc.layers[active].blend.as_str())
                     .width(combo_w)
                     .show_ui(ui, |ui| {
                         for mode in BlendMode::ALL {
-                            ui.selectable_value(&mut blend, mode, mode.as_str());
+                            let item = ui.selectable_value(&mut selected_blend, mode, mode.as_str());
+                            if item.hovered() {
+                                hovered_blend = Some(mode);
+                            }
                         }
                     });
+                blend_popup_open = combo.inner.is_some();
             });
             ui.horizontal(|ui| {
                 property_label(ui, theme, PROP_LABEL_W, 18.0, "Opacity");
@@ -369,11 +421,13 @@ impl LayersPanelState {
                     widgets::darkline_slider(ui, theme, &mut opacity_pct, 0, 100, slider_w);
                 let color = theme.text_secondary;
                 let ppp = ui.ctx().pixels_per_point().to_bits();
+                let atlas_epoch = super::theme::font_atlas_epoch(ui.ctx());
                 let galley = match &self.opacity_label {
                     Some(cache)
                         if cache.pct == opacity_pct
                             && cache.color == color
-                            && cache.pixels_per_point == ppp =>
+                            && cache.pixels_per_point == ppp
+                            && cache.atlas_epoch == atlas_epoch =>
                     {
                         cache.galley.clone()
                     }
@@ -387,6 +441,7 @@ impl LayersPanelState {
                             pct: opacity_pct,
                             color,
                             pixels_per_point: ppp,
+                            atlas_epoch,
                             galley: galley.clone(),
                         });
                         galley
@@ -446,8 +501,29 @@ impl LayersPanelState {
             });
         });
 
-        if blend != state.doc.layers[active].blend {
-            state.set_layer_blend_undoable(active, blend);
+        if selected_blend != base_blend {
+            // Restore the true original blend before committing undoable change.
+            state.doc.layers[active].blend = base_blend;
+            self.blend_preview_orig = None;
+            state.set_layer_blend_undoable(active, selected_blend);
+        } else if blend_popup_open {
+            if self.blend_preview_orig.is_none() {
+                self.blend_preview_orig = Some((state.active_tab_id, active, base_blend));
+            }
+            let preview_target = hovered_blend.unwrap_or(base_blend);
+            if state.doc.layers[active].blend != preview_target {
+                state.doc.layers[active].blend = preview_target;
+                state.bump_layer_properties(active);
+            }
+        } else if let Some((tab_id, idx, orig)) = self.blend_preview_orig.take() {
+            if tab_id == state.active_tab_id {
+                if let Some(layer) = state.doc.layers.get_mut(idx) {
+                    if layer.blend != orig {
+                        layer.blend = orig;
+                        state.bump_layer_properties(idx);
+                    }
+                }
+            }
         }
         if opacity_changed {
             state.doc.layers[active].opacity = (opacity_pct as f32 / 100.0).clamp(0.0, 1.0);
@@ -503,16 +579,31 @@ impl LayersPanelState {
         let mut menu = RowMenuState::default();
         let mut select = false;
         let mut toggle_vis = false;
+        let mut solo_vis = false;
         let mut commit_rename = false;
         let mut cancel_rename = false;
+        let mut eye_rect = egui::Rect::NOTHING;
 
         let inner = frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let eye = if visible { UiIcon::Eye } else { UiIcon::EyeOff };
-                if widgets::icon_button(ui, atlas, theme, eye, false, "Visibility").clicked() {
-                    toggle_vis = true;
+                let eye_resp = widgets::icon_button(
+                    ui,
+                    atlas,
+                    theme,
+                    eye,
+                    false,
+                    "Visibility (Alt+Click to solo)",
+                );
+                eye_rect = eye_resp.rect;
+                if eye_resp.clicked() {
+                    if ui.input(|i| i.modifiers.alt) && len > 1 {
+                        solo_vis = true;
+                    } else {
+                        toggle_vis = true;
+                    }
                 }
 
                 let (thumb_rect, thumb_resp) =
@@ -540,10 +631,19 @@ impl LayersPanelState {
                     Stroke::new(1.0, theme.border_subtle),
                     StrokeKind::Inside,
                 );
+                let drag_distance_ok =
+                    ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+                        (Some(origin), Some(cur)) => origin.distance(cur) >= 4.0,
+                        _ => false,
+                    });
                 if thumb_resp.clicked() {
                     select = true;
                 }
-                if thumb_resp.drag_started_by(egui::PointerButton::Primary) && len > 1 {
+                if thumb_resp.dragged_by(egui::PointerButton::Primary)
+                    && drag_distance_ok
+                    && len > 1
+                    && self.dragging_layer.is_none()
+                {
                     self.dragging_layer = Some(index);
                 }
                 thumb_resp.context_menu(|ui| {
@@ -622,7 +722,11 @@ impl LayersPanelState {
                     } else if resp.clicked() {
                         select = true;
                     }
-                    if resp.drag_started_by(egui::PointerButton::Primary) && len > 1 {
+                    if resp.dragged_by(egui::PointerButton::Primary)
+                        && drag_distance_ok
+                        && len > 1
+                        && self.dragging_layer.is_none()
+                    {
                         self.dragging_layer = Some(index);
                     }
                     resp.context_menu(|ui| {
@@ -662,12 +766,97 @@ impl LayersPanelState {
                             });
                         }
                         if let Some(galley) = badge_galley {
-                            ui.add(egui::Label::new(galley));
+                            let badge_resp =
+                                ui.add(egui::Label::new(galley).sense(Sense::click_and_drag()));
+                            if badge_resp.double_clicked() && !renaming {
+                                menu.start_rename = true;
+                            } else if badge_resp.clicked() {
+                                select = true;
+                            }
+                            if badge_resp.dragged_by(egui::PointerButton::Primary)
+                                && drag_distance_ok
+                                && len > 1
+                                && self.dragging_layer.is_none()
+                            {
+                                self.dragging_layer = Some(index);
+                            }
+                            badge_resp.context_menu(|ui| {
+                                Self::row_context_menu(
+                                    ui,
+                                    state,
+                                    index,
+                                    alpha_lock,
+                                    locked,
+                                    &mut menu,
+                                    &mut action,
+                                );
+                            });
                         }
                     });
                 }
             });
         });
+
+        let row_rect = inner.response.rect;
+        if !renaming {
+            let right_trim = (if alpha_lock { 14.0 } else { 0.0 })
+                + (if locked { 14.0 } else { 0.0 })
+                + if alpha_lock || locked { 8.0 } else { 0.0 };
+            let body_left = (eye_rect.right() + 2.0).min(row_rect.right());
+            let body_right = (row_rect.right() - right_trim).max(body_left);
+            let body_rect = egui::Rect::from_min_max(
+                egui::pos2(body_left, row_rect.top()),
+                egui::pos2(body_right, row_rect.bottom()),
+            );
+            let row_bg = ui.interact(
+                body_rect,
+                ui.scope_id().with(("layer_row_bg", index)),
+                Sense::click_and_drag(),
+            );
+            if row_bg.double_clicked() {
+                menu.start_rename = true;
+            } else if row_bg.clicked() {
+                select = true;
+            }
+            if row_bg.dragged_by(egui::PointerButton::Primary)
+                && len > 1
+                && self.dragging_layer.is_none()
+                && ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+                    (Some(origin), Some(cur)) => origin.distance(cur) >= 4.0,
+                    _ => false,
+                })
+            {
+                self.dragging_layer = Some(index);
+            }
+            row_bg.context_menu(|ui| {
+                Self::row_context_menu(
+                    ui,
+                    state,
+                    index,
+                    alpha_lock,
+                    locked,
+                    &mut menu,
+                    &mut action,
+                );
+            });
+            row_bg.on_hover_ui(|ui| {
+                ui.label(name.as_ref());
+            });
+            // Subtle drag-grip dots on the left edge when hovering a reorderable row.
+            if len > 1
+                && ui
+                    .ctx()
+                    .pointer_hover_pos()
+                    .is_some_and(|p| row_rect.contains(p))
+            {
+                let gx = row_rect.left() + 3.0;
+                let cy = row_rect.center().y;
+                for dy in [-4.0_f32, 0.0, 4.0] {
+                    ui.painter()
+                        .circle_filled(egui::pos2(gx, cy + dy), 1.0, theme.text_muted);
+                }
+            }
+        }
 
         let delete_name = menu.delete_row.then(|| name.into_owned());
         if select {
@@ -679,7 +868,66 @@ impl LayersPanelState {
                 state.doc.active_layer = index;
             }
         }
-        if toggle_vis {
+        if solo_vis {
+            let already_solo = state
+                .doc
+                .layers
+                .iter()
+                .enumerate()
+                .all(|(i, l)| l.visible == (i == index));
+            let restore = match self.solo_restore.take() {
+                Some((tab_id, solo_idx, prev))
+                    if already_solo
+                        && tab_id == state.active_tab_id
+                        && solo_idx == index
+                        && prev.len() == len =>
+                {
+                    Some(prev)
+                }
+                _ => None,
+            };
+            if let Some(prev) = restore {
+                state.push_document_snapshot_and_apply(false, |doc| {
+                    let mut changed = false;
+                    for (l, vis) in doc.layers.iter_mut().zip(prev) {
+                        if l.visible != vis {
+                            l.visible = vis;
+                            changed = true;
+                        }
+                    }
+                    changed
+                });
+            } else if already_solo {
+                // Already the only visible layer without a saved restore mask: reveal all layers.
+                state.push_document_snapshot_and_apply(false, |doc| {
+                    let mut changed = false;
+                    for l in doc.layers.iter_mut() {
+                        if !l.visible {
+                            l.visible = true;
+                            changed = true;
+                        }
+                    }
+                    changed
+                });
+            } else {
+                let prev: Vec<bool> = state.doc.layers.iter().map(|l| l.visible).collect();
+                let applied = state.push_document_snapshot_and_apply(false, |doc| {
+                    let mut changed = false;
+                    for (i, l) in doc.layers.iter_mut().enumerate() {
+                        let target = i == index;
+                        if l.visible != target {
+                            l.visible = target;
+                            changed = true;
+                        }
+                    }
+                    changed
+                });
+                if applied {
+                    self.solo_restore = Some((state.active_tab_id, index, prev));
+                }
+            }
+        } else if toggle_vis {
+            self.solo_restore = None;
             state.set_layer_visible_undoable(index, !visible);
         }
         if menu.toggle_alpha_lock && Self::commit_floating_if_needed(state) {

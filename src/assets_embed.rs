@@ -136,6 +136,8 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<ColorImage> {
     ))
 }
 
+pub const CURSOR_LOGICAL_PX: f32 = 24.0;
+
 /// Lazily uploads white PNG icons as egui textures.
 pub struct IconAtlas {
     textures: HashMap<UiIcon, TextureHandle>,
@@ -162,7 +164,7 @@ impl IconAtlas {
         self.texture_ref(ctx, icon).clone()
     }
 
-    pub fn cursor_texture(&mut self, ctx: &Context, tool: ToolKind) -> (TextureHandle, (i32, i32)) {
+    pub fn cursor_texture(&mut self, ctx: &Context, tool: ToolKind) -> (TextureHandle, (f32, f32)) {
         let idx = tool.dropdown_index() as usize;
         let assets = tool_assets(tool);
         if let Some(handle) = &self.cursor_textures[idx] {
@@ -170,7 +172,7 @@ impl IconAtlas {
         }
         let image = decode_png_rgba(assets.cursor)
             .unwrap_or_else(|| ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]));
-        let handle = ctx.load_texture(format!("tool-cursor-{idx}"), image, TextureOptions::NEAREST);
+        let handle = ctx.load_texture(format!("tool-cursor-{idx}"), image, TextureOptions::LINEAR);
         self.cursor_textures[idx] = Some(handle.clone());
         (handle, assets.hotspot)
     }
@@ -191,7 +193,7 @@ impl IconAtlas {
 
 struct ToolAsset {
     cursor: &'static [u8],
-    hotspot: (i32, i32),
+    hotspot: (f32, f32),
     icon: &'static [u8],
 }
 
@@ -377,10 +379,11 @@ mod tests {
             let assets = tool_assets(tool);
             let image =
                 decode_png_rgba(assets.cursor).unwrap_or_else(|| panic!("{tool:?} cursor decodes"));
-            assert_eq!(image.resolution(), [24, 24], "{tool:?} cursor size");
+            assert_eq!(image.resolution(), [48, 48], "{tool:?} cursor size");
             let (hx, hy) = assets.hotspot;
             assert!(
-                (0..24).contains(&hx) && (0..24).contains(&hy),
+                (0.0..=CURSOR_LOGICAL_PX).contains(&hx)
+                    && (0.0..=CURSOR_LOGICAL_PX).contains(&hy),
                 "{tool:?} hotspot ({hx}, {hy}) out of bounds"
             );
             let ui = decode_png_rgba(UiIcon::Tool(tool).png_bytes())

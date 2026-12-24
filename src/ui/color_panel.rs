@@ -614,7 +614,6 @@ impl ColorPanelState {
         let active_pal = state.palette_book.active;
         let colors = state.palette_book.active_colors();
         let mut picked = None;
-        let mut remove_idx = None;
         let mut append = false;
         let mut persist = false;
         let (cols, swatch) = palette_grid_metrics(content_w);
@@ -651,7 +650,7 @@ impl ColorPanelState {
                     if idx < colors.len() {
                         let color = colors[idx];
                         let id = ui.scope_id().with(("pal_swatch", idx));
-                        let (slot, middle_clicked, start_drag) = paint_palette_swatch_in_rect(
+                        let (slot, start_drag) = paint_palette_swatch_in_rect(
                             ui,
                             id,
                             tile_rect,
@@ -662,9 +661,6 @@ impl ColorPanelState {
                         );
                         if let Some(slot) = slot {
                             picked = Some((slot, color));
-                        }
-                        if middle_clicked {
-                            remove_idx = Some(idx);
                         }
                         if start_drag && colors.len() > 1 {
                             self.dragging_swatch = Some(idx);
@@ -738,12 +734,7 @@ impl ColorPanelState {
         self.drag_tile_rects = tile_rects;
         self.drag_row_rects = row_rects;
 
-        if let Some(idx) = remove_idx {
-            self.dragging_swatch = None;
-            if state.palette_book.remove_color_at(active_pal, idx) {
-                persist = true;
-            }
-        } else if let Some((slot, color)) = picked {
+        if let Some((slot, color)) = picked {
             if self.dragging_swatch.is_none() {
                 self.pick_swatch(state, slot, color);
             }
@@ -1492,11 +1483,10 @@ fn paint_palette_swatch_in_rect(
     radius: f32,
     checker: Option<SizedTexture>,
     theme: &ThemeColors,
-) -> (Option<ColorSlot>, bool, bool) {
+) -> (Option<ColorSlot>, bool) {
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     paint_swatch_base(ui, rect, color, radius as u8, checker, theme.border_subtle);
     let slot = clicked_slot(&resp);
-    let middle_clicked = resp.middle_clicked();
     let start_drag = resp.dragged_by(PointerButton::Primary)
         && ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
             (Some(origin), Some(cur)) => origin.distance(cur) >= 4.0,
@@ -1504,11 +1494,11 @@ fn paint_palette_swatch_in_rect(
         });
     resp.on_hover_ui(|ui| {
         ui.label(format!(
-            "{}  ·  LMB: FG · RMB: BG · Drag: reorder · MMB: remove",
+            "{}  ·  LMB: FG · RMB: BG · Drag: reorder",
             format_hex(color)
         ));
     });
-    (slot, middle_clicked, start_drag)
+    (slot, start_drag)
 }
 
 fn paint_swatch_in_rect(
@@ -2579,7 +2569,7 @@ mod tests {
         assert_eq!(a, ColorPanelAction::PersistSettings);
         assert_eq!(state.palette_book.active_colors(), &[green, blue, red]);
 
-        // Middle-click middle swatch (blue) to remove it.
+        // Middle-click must NOT remove swatches from the sidebar (removal lives in Manage Palettes).
         let p1 = tile_center(1);
         step(
             &mut panel,
@@ -2591,7 +2581,7 @@ mod tests {
             &mut state,
             release_events(p1, egui::PointerButton::Middle),
         );
-        assert_eq!(a, ColorPanelAction::PersistSettings);
-        assert_eq!(state.palette_book.active_colors(), &[green, red]);
+        assert_eq!(a, ColorPanelAction::None);
+        assert_eq!(state.palette_book.active_colors(), &[green, blue, red]);
     }
 }

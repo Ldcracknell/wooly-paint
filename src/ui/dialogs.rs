@@ -68,6 +68,24 @@ pub enum CanvasFillMode {
     BgColor,
 }
 
+impl CanvasFillMode {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Transparent => 0,
+            Self::White => 1,
+            Self::BgColor => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Transparent,
+            2 => Self::BgColor,
+            _ => Self::White,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResizeAnchor {
     TopLeft,
@@ -350,12 +368,28 @@ fn modal_blocks_escape(modal: &ModalDialog) -> bool {
 }
 
 /// Draw the dimmed scrim and the active Darkline modal. Returns the user's action.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn show_modal_dialog(
     ctx: &egui::Context,
     modal: &mut ModalDialog,
     state: &mut AppState,
     atlas: &mut IconAtlas,
     theme: &ThemeColors,
+) -> DialogOutcome {
+    let mut comparing = false;
+    show_modal_dialog_with_options(ctx, modal, state, atlas, theme, 0.0, &mut comparing)
+}
+
+/// Draw the active Darkline modal with an optional right inset for live-filter windows
+/// (so they stay inside the canvas left of the Layers panel) and a Hold-to-Compare flag.
+pub fn show_modal_dialog_with_options(
+    ctx: &egui::Context,
+    modal: &mut ModalDialog,
+    state: &mut AppState,
+    atlas: &mut IconAtlas,
+    theme: &ThemeColors,
+    live_filter_right_inset: f32,
+    live_filter_comparing: &mut bool,
 ) -> DialogOutcome {
     let live_filter = is_live_filter_modal(modal);
     if !live_filter {
@@ -416,7 +450,7 @@ pub fn show_modal_dialog(
         ModalDialog::FlattenSaveWarning { .. } | ModalDialog::OverwriteConfirm { .. } => 440.0,
         ModalDialog::BrightnessContrast { .. }
         | ModalDialog::HueSaturation { .. }
-        | ModalDialog::GaussianBlur { .. } => 320.0,
+        | ModalDialog::GaussianBlur { .. } => 332.0,
         _ => 360.0,
     };
 
@@ -437,10 +471,11 @@ pub fn show_modal_dialog(
     window = if live_filter {
         let screen = ctx.content_rect();
         window.movable(true).default_pos(egui::pos2(
-            (screen.right() - min_width - 24.0).max(screen.left()),
-            screen.top() + 96.0,
+            (screen.right() - live_filter_right_inset - min_width - 20.0).max(screen.left() + 12.0),
+            screen.top() + 124.0,
         ))
     } else {
+        *live_filter_comparing = false;
         ctx.memory_mut(|m| {
             m.set_modal_layer(egui::LayerId::new(Order::Foreground, window_id));
         });
@@ -541,6 +576,7 @@ pub fn show_modal_dialog(
                 brightness,
                 contrast,
                 last_applied,
+                live_filter_comparing,
                 just_opened,
             ),
             ModalDialog::HueSaturation {
@@ -556,12 +592,21 @@ pub fn show_modal_dialog(
                 saturation,
                 lightness,
                 last_applied,
+                live_filter_comparing,
                 just_opened,
             ),
             ModalDialog::GaussianBlur {
                 radius,
                 last_applied,
-            } => show_gaussian_blur(ui, ctx, theme, radius, last_applied, just_opened),
+            } => show_gaussian_blur(
+                ui,
+                ctx,
+                theme,
+                radius,
+                last_applied,
+                live_filter_comparing,
+                just_opened,
+            ),
             ModalDialog::CrashRecovery { entries } => show_crash_recovery(ui, theme, entries),
             ModalDialog::OverwriteConfirm { path, pending } => {
                 show_overwrite_confirm(ui, ctx, theme, path, pending, just_opened)
@@ -743,14 +788,14 @@ fn confirm_cancel_row(
     make_outcome: impl FnOnce() -> DialogOutcome,
 ) -> DialogOutcome {
     let mut outcome = DialogOutcome::KeepOpen;
-    ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            outcome = DialogOutcome::Closed;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if darkline_button(ui, theme, confirm_label, kind) || enter_pressed(ctx, just_opened) {
+            outcome = make_outcome();
         }
         if matches!(outcome, DialogOutcome::KeepOpen)
-            && (darkline_button(ui, theme, confirm_label, kind) || enter_pressed(ctx, just_opened))
+            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
         {
-            outcome = make_outcome();
+            outcome = DialogOutcome::Closed;
         }
     });
     outcome
@@ -1266,6 +1311,19 @@ fn show_keybinds(
     just_opened: bool,
 ) -> DialogOutcome {
     heading(ui, theme, "Keybinds");
+    let tab_id = Id::unique("wooly_keybinds_tab");
+    let mut active_tab: usize = ui.data(|d| d.get_temp(tab_id).unwrap_or(0));
+    if capturing.is_some() {
+        active_tab = 0;
+    }
+    widgets::segmented_control_full_width(
+        ui,
+        theme,
+        &["Tool Keybinds", "All Shortcuts"],
+        &mut active_tab,
+    );
+    ui.data_mut(|d| d.insert_temp(tab_id, active_tab));
+    ui.add_space(8.0);
     ensure_keybind_draft(draft);
     let mut bound_keys: [Option<char>; TOOL_COUNT] = [None; TOOL_COUNT];
     let mut bound_seen = [false; TOOL_COUNT];
@@ -1299,58 +1357,69 @@ fn show_keybinds(
     }
 
     egui::ScrollArea::vertical()
-        .id_salt("keybind_list")
-        .max_height(380.0)
+        .id_salt(if active_tab == 0 {
+            "keybind_list"
+        } else {
+            "shortcut_reference_list"
+        })
+        .max_height(350.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for tool in TOOLS {
-                let tool_idx = tool.dropdown_index() as usize;
-                ui.horizontal(|ui| {
-                    let _ = widgets::icon_button(
-                        ui,
-                        atlas,
-                        theme,
-                        UiIcon::Tool(tool),
-                        false,
-                        tool.display_name(),
-                    );
-                    ui.label(egui::RichText::new(tool.display_name()).color(theme.text_primary));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if darkline_button(ui, theme, "Clear", ButtonKind::Secondary) {
-                            if let Some((_, bound)) = draft.iter_mut().find(|(t, _)| *t == tool) {
-                                *bound = None;
-                            }
-                            bound_keys[tool_idx] = None;
-                            if *capturing == Some(tool) {
-                                *capturing = None;
-                            }
-                            *error = None;
-                        }
-                        let capturing_this = *capturing == Some(tool);
-                        let pill: Cow<'static, str> = if capturing_this {
-                            Cow::Borrowed("Press a key…")
-                        } else {
-                            match bound_keys[tool_idx] {
-                                Some(k) => Cow::Owned(k.to_string()),
-                                None => Cow::Borrowed("Unassigned"),
-                            }
-                        };
-                        if darkline_button(
+            if active_tab == 0 {
+                for tool in TOOLS {
+                    let tool_idx = tool.dropdown_index() as usize;
+                    ui.horizontal(|ui| {
+                        let _ = widgets::icon_button(
                             ui,
+                            atlas,
                             theme,
-                            pill,
-                            if capturing_this {
-                                ButtonKind::Primary
+                            UiIcon::Tool(tool),
+                            false,
+                            tool.display_name(),
+                        );
+                        ui.label(
+                            egui::RichText::new(tool.display_name()).color(theme.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if darkline_button(ui, theme, "Clear", ButtonKind::Secondary) {
+                                if let Some((_, bound)) = draft.iter_mut().find(|(t, _)| *t == tool)
+                                {
+                                    *bound = None;
+                                }
+                                bound_keys[tool_idx] = None;
+                                if *capturing == Some(tool) {
+                                    *capturing = None;
+                                }
+                                *error = None;
+                            }
+                            let capturing_this = *capturing == Some(tool);
+                            let pill: Cow<'static, str> = if capturing_this {
+                                Cow::Borrowed("Press a key…")
                             } else {
-                                ButtonKind::Secondary
-                            },
-                        ) {
-                            *capturing = Some(tool);
-                            *error = None;
-                        }
+                                match bound_keys[tool_idx] {
+                                    Some(k) => Cow::Owned(k.to_string()),
+                                    None => Cow::Borrowed("Unassigned"),
+                                }
+                            };
+                            if darkline_button(
+                                ui,
+                                theme,
+                                pill,
+                                if capturing_this {
+                                    ButtonKind::Primary
+                                } else {
+                                    ButtonKind::Secondary
+                                },
+                            ) {
+                                *capturing = Some(tool);
+                                *error = None;
+                            }
+                        });
                     });
-                });
-                ui.add_space(2.0);
+                    ui.add_space(2.0);
+                }
+            } else {
+                show_builtin_shortcuts_reference(ui, theme);
             }
         });
 
@@ -1362,24 +1431,99 @@ fn show_keybinds(
     let mut outcome = DialogOutcome::KeepOpen;
     let mut reset_clicked = false;
     ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Reset Defaults", ButtonKind::Secondary) {
+        if active_tab == 0 && darkline_button(ui, theme, "Reset Defaults", ButtonKind::Secondary) {
             *draft = AppState::default_tool_keybinds();
             *capturing = None;
             *error = None;
             reset_clicked = true;
         }
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            outcome = DialogOutcome::Closed;
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && !reset_clicked
-            && (darkline_button(ui, theme, "Save", ButtonKind::Primary)
-                || (capturing.is_none() && enter_pressed(ctx, just_opened)))
-        {
-            outcome = DialogOutcome::SaveKeybinds(draft.clone());
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !reset_clicked
+                && (darkline_button(ui, theme, "Save", ButtonKind::Primary)
+                    || (capturing.is_none() && enter_pressed(ctx, just_opened)))
+            {
+                outcome = DialogOutcome::SaveKeybinds(draft.clone());
+            }
+            if matches!(outcome, DialogOutcome::KeepOpen)
+                && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
+            {
+                outcome = DialogOutcome::Closed;
+            }
+        });
     });
     outcome
+}
+
+fn show_builtin_shortcuts_reference(ui: &mut Ui, theme: &ThemeColors) {
+    const GROUPS: &[(&str, &[(&str, &str)])] = &[
+        (
+            "Canvas & Navigation",
+            &[
+                ("Pan canvas", "Space + Drag / Middle-Drag"),
+                ("Zoom in / out", "Scroll / Pinch / Ctrl+±"),
+                ("Fit / 100%", "Ctrl+0 / Ctrl+1"),
+                ("Toggle pixel grid", "'"),
+                ("Toggle sidebars (Zen)", "Tab"),
+                ("Switch tabs", "Ctrl+Tab / Ctrl+Shift+Tab"),
+            ],
+        ),
+        (
+            "Painting & Colors",
+            &[
+                ("Resize brush", "[ / ] or Ctrl+Alt+Drag"),
+                ("Temporary eyedropper", "Hold Alt"),
+                ("Swap FG / BG", "X"),
+                ("Default Black / White", "D"),
+                ("Secondary color stroke", "Right-click drag"),
+            ],
+        ),
+        (
+            "Selection & Transform",
+            &[
+                ("Select All / Deselect", "Ctrl+A / Ctrl+D"),
+                ("Invert selection", "Ctrl+Shift+I"),
+                ("Add / Subtract / Intersect", "Shift / Alt / Shift+Alt"),
+                ("Lock 1:1 / Snap 15°", "Hold Shift"),
+                ("Nudge floating selection", "Arrows / Shift+Arrows"),
+                ("Commit / Cancel draft", "Enter / Esc"),
+            ],
+        ),
+        (
+            "Layers & Clipboard",
+            &[
+                ("New / Duplicate layer", "Ctrl+Shift+N / Ctrl+J"),
+                ("Solo / Unsolo layer", "Alt+Click Eye"),
+                ("Undo / Redo", "Ctrl+Z / Ctrl+Shift+Z"),
+                ("Copy / Copy Merged", "Ctrl+C / Ctrl+Shift+C"),
+                ("Paste / Paste as Layer", "Ctrl+V / Ctrl+Shift+V"),
+            ],
+        ),
+    ];
+
+    for (gi, (title, rows)) in GROUPS.iter().enumerate() {
+        if gi > 0 {
+            ui.add_space(8.0);
+        }
+        muted_label(ui, theme, *title);
+        ui.add_space(3.0);
+        for (action, keys) in *rows {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(*action)
+                        .size(12.0)
+                        .color(theme.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(*keys)
+                            .monospace()
+                            .size(11.0)
+                            .color(theme.text_secondary),
+                    );
+                });
+            });
+        }
+    }
 }
 
 fn swallow_capture_navigation_keys(ctx: &egui::Context) {
@@ -1922,6 +2066,7 @@ fn live_filter_actions(
     ctx: &egui::Context,
     theme: &ThemeColors,
     reset: impl FnOnce(),
+    comparing: &mut bool,
     just_opened: bool,
 ) -> Option<LiveFilterAction> {
     ui.add_space(12.0);
@@ -1932,16 +2077,43 @@ fn live_filter_actions(
             reset();
             reset_clicked = true;
         }
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            action = Some(LiveFilterAction::Cancel);
-        }
-        if action.is_none()
-            && !reset_clicked
-            && (darkline_button(ui, theme, "Apply", ButtonKind::Primary)
-                || enter_pressed(ctx, just_opened))
-        {
-            action = Some(LiveFilterAction::Apply);
-        }
+        let compare_btn = ui.add(
+            egui::Button::new(
+                egui::RichText::new("Original")
+                    .color(if *comparing {
+                        if theme.dark {
+                            theme.bg_base
+                        } else {
+                            Color32::WHITE
+                        }
+                    } else {
+                        theme.text_primary
+                    })
+                    .size(12.0),
+            )
+            .fill(if *comparing {
+                theme.accent
+            } else {
+                theme.bg_elevated
+            })
+            .stroke(Stroke::new(1.0, theme.border_strong))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(62.0, 28.0)),
+        );
+        *comparing = compare_btn.is_pointer_button_down_on();
+        compare_btn.on_hover_text("Hold to compare with original");
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !reset_clicked
+                && (darkline_button(ui, theme, "Apply", ButtonKind::Primary)
+                    || enter_pressed(ctx, just_opened))
+            {
+                action = Some(LiveFilterAction::Apply);
+            }
+            if action.is_none() && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
+                action = Some(LiveFilterAction::Cancel);
+            }
+        });
     });
     action
 }
@@ -1962,6 +2134,7 @@ fn live_filter_action_outcome(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_brightness_contrast(
     ui: &mut Ui,
     ctx: &egui::Context,
@@ -1969,6 +2142,7 @@ fn show_brightness_contrast(
     brightness: &mut f32,
     contrast: &mut f32,
     last_applied: &mut (f32, f32),
+    comparing: &mut bool,
     just_opened: bool,
 ) -> DialogOutcome {
     heading(ui, theme, "Brightness / Contrast");
@@ -1982,6 +2156,7 @@ fn show_brightness_contrast(
             *brightness = 0.0;
             *contrast = 0.0;
         },
+        comparing,
         just_opened,
     );
     if let Some(outcome) = live_filter_action_outcome(action, || {
@@ -2012,6 +2187,7 @@ fn show_hue_saturation(
     saturation: &mut f32,
     lightness: &mut f32,
     last_applied: &mut (f32, f32, f32),
+    comparing: &mut bool,
     just_opened: bool,
 ) -> DialogOutcome {
     heading(ui, theme, "Hue / Saturation");
@@ -2027,6 +2203,7 @@ fn show_hue_saturation(
             *saturation = 0.0;
             *lightness = 0.0;
         },
+        comparing,
         just_opened,
     );
     if let Some(outcome) = live_filter_action_outcome(action, || {
@@ -2056,6 +2233,7 @@ fn show_gaussian_blur(
     theme: &ThemeColors,
     radius: &mut f32,
     last_applied: &mut f32,
+    comparing: &mut bool,
     just_opened: bool,
 ) -> DialogOutcome {
     heading(ui, theme, "Gaussian Blur");
@@ -2069,6 +2247,7 @@ fn show_gaussian_blur(
         || {
             *radius = 0.0;
         },
+        comparing,
         just_opened,
     );
     if let Some(outcome) = live_filter_action_outcome(action, || {

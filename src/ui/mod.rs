@@ -216,6 +216,8 @@ pub struct WoolyApp {
     modal: Option<ModalDialog>,
     layers_open: bool,
     sidebar_open: bool,
+    zen_restore: Option<(bool, bool)>,
+    live_filter_comparing: bool,
     pending_open_paths: Vec<PathBuf>,
     pending_recovery: Vec<RecoveryEntry>,
     recovery_dir: PathBuf,
@@ -310,6 +312,8 @@ impl WoolyApp {
             modal: None,
             layers_open: true,
             sidebar_open: true,
+            zen_restore: None,
+            live_filter_comparing: false,
             pending_open_paths: open_paths,
             pending_recovery: Vec::new(),
             recovery_dir: crate::recovery::recovery_dir(),
@@ -360,6 +364,7 @@ impl WoolyApp {
         self.toast = Some((message.into(), Instant::now()));
     }
 
+    #[cfg(test)]
     fn active_toast(&self) -> Option<&str> {
         self.toast.as_ref().and_then(|(msg, at)| {
             if at.elapsed() < TOAST_DURATION {
@@ -549,6 +554,52 @@ impl WoolyApp {
                         ctx.memory_mut(|m| m.surrender_focus(focused));
                     }
                     self.cycle_tab(if prev_tab { -1 } else { 1 });
+                }
+            }
+
+            // Plain Tab toggles zen mode (hide/restore sidebars). Handle it before egui's
+            // focus pass consumes `FocusDirection::Next` on a toolbar widget, which would
+            // otherwise leave `egui_wants_keyboard_input()` true and block the next Tab press.
+            let canvas_drag_active = self.state.brush_stroke_in_progress
+                || self.state.floating_drag.is_some()
+                || !self.state.lasso_points.is_empty()
+                || self.state.shape_drag_preview.is_some();
+            let zen_tab_allowed = !canvas_drag_active
+                && !ctx.text_edit_focused()
+                && !ctx.any_popup_open()
+                && self.state.text_draft.is_none()
+                && !self.layers_panel.is_renaming();
+            if zen_tab_allowed {
+                let mut any_plain_tab = false;
+                let mut fresh_plain_tab = false;
+                ctx.input_mut(|i| {
+                    i.events.retain(|e| match e {
+                        egui::Event::Key {
+                            key: egui::Key::Tab,
+                            pressed: true,
+                            repeat,
+                            modifiers,
+                            ..
+                        } if !modifiers.any() => {
+                            any_plain_tab = true;
+                            if !*repeat {
+                                fresh_plain_tab = true;
+                            }
+                            false
+                        }
+                        _ => true,
+                    });
+                });
+                if any_plain_tab {
+                    ctx.memory_mut(|m| {
+                        m.move_focus(egui::FocusDirection::None);
+                        if let Some(focused) = m.focused() {
+                            m.surrender_focus(focused);
+                        }
+                    });
+                    if fresh_plain_tab {
+                        self.toggle_zen_panels();
+                    }
                 }
             }
         }
@@ -803,11 +854,28 @@ impl WoolyApp {
                                     &self.io,
                                     &theme,
                                     self.cursor_doc_pos,
-                                    self.active_toast(),
+                                    None,
                                 );
                             });
                         },
                     );
+
+                    if let Some((msg, started)) = self.toast.as_ref() {
+                        let elapsed = started.elapsed();
+                        if elapsed < TOAST_DURATION {
+                            let rem = (TOAST_DURATION - elapsed).as_secs_f32();
+                            let alpha = (rem / 0.35).clamp(0.0, 1.0);
+                            paint_floating_toast(ui.ctx(), &theme, canvas_rect, msg.as_ref(), alpha);
+                            if rem <= 0.36 {
+                                ctx.request_repaint();
+                            } else {
+                                ctx.request_repaint_after(
+                                    (TOAST_DURATION - elapsed)
+                                        .saturating_sub(Duration::from_millis(350)),
+                                );
+                            }
+                        }
+                    }
                 });
             });
 
@@ -817,15 +885,31 @@ impl WoolyApp {
 
         if !busy {
             if let Some(modal) = self.modal.as_mut() {
-                let outcome = dialogs::show_modal_dialog(
+                let prev_comparing = self.live_filter_comparing;
+                let right_inset = if self.layers_open {
+                    self.state.right_sidebar_width.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W) + 16.0
+                } else {
+                    0.0
+                };
+                let outcome = dialogs::show_modal_dialog_with_options(
                     &ctx,
                     modal,
                     &mut self.state,
                     &mut self.atlas,
                     &theme,
+                    right_inset,
+                    &mut self.live_filter_comparing,
                 );
+                if self.live_filter_comparing != prev_comparing {
+                    self.apply_live_filter_compare_state();
+                }
                 self.handle_dialog_outcome(&ctx, outcome);
+            } else {
+                self.live_filter_comparing = false;
             }
+        }
+        if !busy && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            paint_drop_files_overlay(&ctx, &theme, self.canvas.last_viewport_rect);
         }
         if let Some(pending) = self.pending_transform.as_ref() {
             let label = pending.kind.label();
@@ -1082,6 +1166,7 @@ impl WoolyApp {
     }
 
     fn cancel_live_filter(&mut self) {
+        self.live_filter_comparing = false;
         self.live_filter_generation = self.live_filter_generation.wrapping_add(1);
         self.live_filter_session = self.live_filter_session.wrapping_add(1);
         self.pending_live_filter = None;
@@ -1850,8 +1935,13 @@ impl WoolyApp {
             return;
         }
 
-        if consume(egui::Key::N, egui::Modifiers::COMMAND) && !shift {
+        if consume(egui::Key::N, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT) {
+            self.handle_top_bar_action(ctx, TopBarAction::LayerAdd);
+        } else if consume(egui::Key::N, egui::Modifiers::COMMAND) && !shift {
             self.handle_top_bar_action(ctx, TopBarAction::NewTab);
+        }
+        if consume(egui::Key::J, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::LayerDuplicate);
         }
         if consume(egui::Key::O, egui::Modifiers::COMMAND) && !shift {
             self.handle_top_bar_action(ctx, TopBarAction::Open);
@@ -1958,11 +2048,16 @@ impl WoolyApp {
                     (egui::Key::ArrowDown, 0.0, 1.0),
                 ] {
                     if consume(key, egui::Modifiers::SHIFT) {
+                        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
                         canvas::CanvasViewState::nudge_floating(&mut self.state, vx * 10.0, vy * 10.0);
                     } else if consume(key, egui::Modifiers::NONE) {
+                        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
                         canvas::CanvasViewState::nudge_floating(&mut self.state, vx, vy);
                     }
                 }
+            }
+            if consume(egui::Key::Quote, egui::Modifiers::NONE) && !shift {
+                self.handle_top_bar_action(ctx, TopBarAction::TogglePixelGrid);
             }
             if consume(egui::Key::OpenBracket, egui::Modifiers::NONE) {
                 self.nudge_brush_size(false);
@@ -2121,7 +2216,11 @@ impl WoolyApp {
         match action {
             TopBarAction::NewTab => self.open_new_document_dialog(),
             TopBarAction::QuickNewTab => {
-                self.create_new_document(800, 600, CanvasFillMode::White);
+                self.create_new_document(
+                    self.state.last_new_doc_width,
+                    self.state.last_new_doc_height,
+                    CanvasFillMode::from_u8(self.state.last_new_doc_fill),
+                );
             }
             TopBarAction::Open => {
                 self.io
@@ -2292,19 +2391,19 @@ impl WoolyApp {
             }
             TopBarAction::ZoomIn => {
                 if self.canvas.last_viewport_rect.is_positive() {
-                    canvas::CanvasViewState::zoom_step(
+                    canvas::CanvasViewState::zoom_step_clean(
                         &mut self.state,
                         self.canvas.last_viewport_rect,
-                        1.25,
+                        true,
                     );
                 }
             }
             TopBarAction::ZoomOut => {
                 if self.canvas.last_viewport_rect.is_positive() {
-                    canvas::CanvasViewState::zoom_step(
+                    canvas::CanvasViewState::zoom_step_clean(
                         &mut self.state,
                         self.canvas.last_viewport_rect,
-                        1.0 / 1.25,
+                        false,
                     );
                 }
             }
@@ -2347,7 +2446,9 @@ impl WoolyApp {
                 if self.state.color_theme != theme {
                     self.state.color_theme = theme;
                     self.theme_applied = false;
+                    self.sync_theme(ctx);
                     settings::persist(&self.state);
+                    ctx.request_repaint();
                 }
             }
             TopBarAction::SetGpuCompositing(enabled) => {
@@ -2380,6 +2481,9 @@ impl WoolyApp {
                 self.io.spawn_check_updates(ctx.clone(), false);
             }
             TopBarAction::SelectTab(id) => self.switch_to_tab(id),
+            TopBarAction::ReorderTab { from, to } => {
+                let _ = self.state.move_tab(from, to);
+            }
             TopBarAction::SwitchTool(tool) => {
                 canvas::CanvasViewState::switch_tool(&mut self.state, tool);
             }
@@ -2666,8 +2770,10 @@ impl WoolyApp {
                 return;
             };
             backup.preview = Some(result.dst);
-            let preview = backup.preview.as_ref().expect("preview stored");
-            layer.pixels = preview.clone();
+            if !self.live_filter_comparing {
+                let preview = backup.preview.as_ref().expect("preview stored");
+                layer.pixels = preview.clone();
+            }
             (idx, result.bounds)
         };
         self.state.modified = true;
@@ -2687,6 +2793,7 @@ impl WoolyApp {
         f: impl FnOnce(&LayerPixels, &mut LayerPixels, bool, Option<&Selection>) -> Option<DirtyRect>,
     ) {
         self.modal = None;
+        self.live_filter_comparing = false;
         self.live_filter_generation = self.live_filter_generation.wrapping_add(1);
         self.live_filter_session = self.live_filter_session.wrapping_add(1);
         self.pending_live_filter = None;
@@ -2742,11 +2849,41 @@ impl WoolyApp {
         }
     }
 
+    fn apply_live_filter_compare_state(&mut self) {
+        let Some(backup) = self.state.live_filter_backup.as_ref() else {
+            return;
+        };
+        let idx = backup.layer_index;
+        let pixels = if self.live_filter_comparing {
+            backup.before.clone()
+        } else if let Some(preview) = backup.preview.as_ref() {
+            preview.clone()
+        } else {
+            backup.before.clone()
+        };
+        if let Some(layer) = self.state.doc.layers.get_mut(idx) {
+            layer.pixels = pixels;
+            self.state.bump_layer_pixels(idx);
+        }
+    }
+
+    fn toggle_zen_panels(&mut self) {
+        if self.sidebar_open || self.layers_open {
+            self.zen_restore = Some((self.sidebar_open, self.layers_open));
+            self.sidebar_open = false;
+            self.layers_open = false;
+        } else {
+            let (left, right) = self.zen_restore.take().unwrap_or((true, true));
+            self.sidebar_open = left;
+            self.layers_open = right;
+        }
+    }
+
     fn open_new_document_dialog(&mut self) {
         self.replace_modal(ModalDialog::NewDocument {
-            width: 800,
-            height: 600,
-            fill: CanvasFillMode::White,
+            width: self.state.last_new_doc_width as i32,
+            height: self.state.last_new_doc_height as i32,
+            fill: CanvasFillMode::from_u8(self.state.last_new_doc_fill),
         });
     }
 
@@ -3227,6 +3364,10 @@ impl WoolyApp {
                 fill,
             } => {
                 self.modal = None;
+                self.state.last_new_doc_width = width;
+                self.state.last_new_doc_height = height;
+                self.state.last_new_doc_fill = fill.to_u8();
+                settings::persist(&self.state);
                 self.create_new_document(width, height, fill);
             }
             DialogOutcome::ResizeCanvas {
@@ -4005,6 +4146,105 @@ fn split_close_candidates<'a>(
         }
     }
     (to_close, dirty)
+}
+
+fn paint_floating_toast(
+    ctx: &egui::Context,
+    theme: &ThemeColors,
+    canvas_rect: egui::Rect,
+    message: &str,
+    alpha: f32,
+) {
+    if !canvas_rect.is_positive() || alpha <= 0.01 {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("wooly_floating_toast"),
+    ));
+    let scale_alpha = |c: egui::Color32, mul: f32| {
+        let a = ((c.a() as f32) * mul).round().clamp(0.0, 255.0) as u8;
+        egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+    };
+    let text_color = scale_alpha(theme.text_primary, alpha);
+    let galley = painter.layout_no_wrap(
+        message.to_owned(),
+        egui::FontId::proportional(12.0),
+        text_color,
+    );
+    let pad = egui::vec2(12.0, 6.0);
+    let size = galley.size() + pad * 2.0;
+    let center_x = canvas_rect.center().x;
+    let bottom_y = (canvas_rect.bottom() - 14.0).max(canvas_rect.top() + size.y + 4.0);
+    let rect = egui::Rect::from_min_size(
+        egui::pos2((center_x - size.x * 0.5).round(), (bottom_y - size.y).round()),
+        size,
+    );
+    let bg = scale_alpha(theme.bg_surface, alpha * 0.94);
+    let border = scale_alpha(theme.border_strong, alpha);
+    painter.rect_filled(rect, 8.0, bg);
+    painter.rect_stroke(
+        rect,
+        8.0,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, text_color);
+}
+
+fn paint_drop_files_overlay(
+    ctx: &egui::Context,
+    theme: &ThemeColors,
+    canvas_rect: egui::Rect,
+) {
+    let rect = ctx.content_rect();
+    if !rect.is_positive() {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("wooly_drop_files_overlay"),
+    ));
+    let scrim = if theme.dark {
+        egui::Color32::from_black_alpha(130)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(245, 245, 245, 165)
+    };
+    painter.rect_filled(rect, 0.0, scrim);
+    let target = if canvas_rect.is_positive() {
+        canvas_rect.shrink(12.0)
+    } else {
+        rect.shrink(16.0)
+    };
+    if target.is_positive() {
+        painter.rect_stroke(
+            target,
+            10.0,
+            egui::Stroke::new(2.0, theme.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let galley = painter.layout_no_wrap(
+        "Drop image to open".to_owned(),
+        egui::FontId::proportional(15.0),
+        theme.text_primary,
+    );
+    let pad = egui::vec2(20.0, 12.0);
+    let card_size = galley.size() + pad * 2.0;
+    let card_center = if target.is_positive() {
+        target.center()
+    } else {
+        rect.center()
+    };
+    let card = egui::Rect::from_center_size(card_center, card_size);
+    painter.rect_filled(card, 10.0, theme.bg_surface);
+    painter.rect_stroke(
+        card,
+        10.0,
+        egui::Stroke::new(1.0, theme.border_strong),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(card.min + pad, galley, theme.text_primary);
 }
 
 fn consume_event(ctx: &egui::Context, pred: impl Fn(&egui::Event) -> bool) -> bool {
@@ -7556,18 +7796,18 @@ mod visual_tests {
         let doc_cache_id = egui::Id::unique(("hud_doc", theme.dark));
         let cached_before = ctx
             .data(|d| {
-                d.get_temp::<((u32, u32), std::sync::Arc<egui::Galley>)>(doc_cache_id)
+                d.get_temp::<(u64, (u32, u32), std::sync::Arc<egui::Galley>)>(doc_cache_id)
             })
-            .map(|(_, galley)| galley)
+            .map(|(_, _, galley)| galley)
             .expect("doc galley cached");
         let ((), allocs, bytes) = measure_allocs(|| {
             let _ = run_hud(Some((10.5, 20.25)), Some("Saved"));
         });
         let cached_after = ctx
             .data(|d| {
-                d.get_temp::<((u32, u32), std::sync::Arc<egui::Galley>)>(doc_cache_id)
+                d.get_temp::<(u64, (u32, u32), std::sync::Arc<egui::Galley>)>(doc_cache_id)
             })
-            .map(|(_, galley)| galley)
+            .map(|(_, _, galley)| galley)
             .expect("doc galley cached");
         assert!(
             std::sync::Arc::ptr_eq(&cached_before, &cached_after),
@@ -9137,5 +9377,707 @@ mod visual_tests {
             });
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn switching_theme_invalidates_cached_hud_and_layers_galleys() {
+        let mut state = AppState::new();
+        state.doc = Document::new(800, 600);
+        state.color_theme = ColorTheme::Dark;
+        let mut app = WoolyApp::new_for_test(state);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 640.0));
+        let run_frame = |app: &mut WoolyApp| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.show(ui));
+            out.textures_delta.clear();
+        };
+
+        // 1. Steady Dark frames populate HUD and layers caches.
+        run_frame(&mut app);
+        run_frame(&mut app);
+        let dark_doc_id = egui::Id::unique(("hud_doc", true));
+        let (epoch_dark_1, _, dark_galley_1) = ctx
+            .data(|d| {
+                d.get_temp::<(u64, (u32, u32), std::sync::Arc<egui::Galley>)>(dark_doc_id)
+            })
+            .expect("dark doc galley cached");
+
+        // 2. Switch Dark -> Light (simulate mid-frame sync_theme, which used to
+        //    poison the Light cache with Dark-atlas UVs).
+        app.state.color_theme = ColorTheme::Light;
+        app.theme_applied = false;
+        run_frame(&mut app);
+        run_frame(&mut app);
+        let light_doc_id = egui::Id::unique(("hud_doc", false));
+        let (epoch_light, _, light_galley) = ctx
+            .data(|d| {
+                d.get_temp::<(u64, (u32, u32), std::sync::Arc<egui::Galley>)>(light_doc_id)
+            })
+            .expect("light doc galley cached");
+        assert!(
+            epoch_light > epoch_dark_1,
+            "font atlas epoch must bump after switching Dark -> Light"
+        );
+        let fresh_light = ctx.fonts_mut(|f| {
+            f.layout_no_wrap(
+                "800 × 600 px".to_owned(),
+                egui::FontId::monospace(11.0),
+                ThemeColors::light().text_secondary,
+            )
+        });
+        assert_eq!(
+            light_galley.rows[0].glyphs.len(),
+            fresh_light.rows[0].glyphs.len()
+        );
+        for (cached_g, fresh_g) in light_galley.rows[0]
+            .glyphs
+            .iter()
+            .zip(fresh_light.rows[0].glyphs.iter())
+        {
+            assert_eq!(
+                cached_g.uv_rect, fresh_g.uv_rect,
+                "cached Light galley UV rect must match rebuilt Light font atlas"
+            );
+        }
+
+        // 3. Switch Light -> Dark via TopBarAction::SetTheme.
+        app.handle_top_bar_action(&ctx, TopBarAction::SetTheme(ColorTheme::Dark));
+        run_frame(&mut app);
+        let (epoch_dark_2, _, dark_galley_2) = ctx
+            .data(|d| {
+                d.get_temp::<(u64, (u32, u32), std::sync::Arc<egui::Galley>)>(dark_doc_id)
+            })
+            .expect("rebuilt dark doc galley cached");
+        assert!(
+            epoch_dark_2 > epoch_light,
+            "font atlas epoch must bump after switching Light -> Dark"
+        );
+        assert!(
+            !std::sync::Arc::ptr_eq(&dark_galley_1, &dark_galley_2),
+            "switching back to Dark must not reuse pre-reset galley"
+        );
+        let fresh_dark = ctx.fonts_mut(|f| {
+            f.layout_no_wrap(
+                "800 × 600 px".to_owned(),
+                egui::FontId::monospace(11.0),
+                ThemeColors::dark().text_secondary,
+            )
+        });
+        for (cached_g, fresh_g) in dark_galley_2.rows[0]
+            .glyphs
+            .iter()
+            .zip(fresh_dark.rows[0].glyphs.iter())
+        {
+            assert_eq!(
+                cached_g.uv_rect, fresh_g.uv_rect,
+                "rebuilt Dark galley UV rect must match rebuilt Dark font atlas"
+            );
+        }
+    }
+
+    #[test]
+    fn ux_polish_zen_mode_shortcuts_tab_reorder_zoom_stops_and_new_doc_memory() {
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        let tab1 = state.active_tab_id;
+        state.add_tab(Document::new(40, 40), false, false, true);
+        let tab2 = state.active_tab_id;
+        let mut app = WoolyApp::new_for_test(state);
+        let ctx = egui::Context::default();
+        app.canvas.last_viewport_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+
+        // Tab reorder
+        assert_eq!(app.state.tab_ids(), vec![tab1, tab2]);
+        app.handle_top_bar_action(&ctx, TopBarAction::ReorderTab { from: tab2, to: tab1 });
+        assert_eq!(app.state.tab_ids(), vec![tab2, tab1]);
+
+        // Clean zoom stops
+        app.state.zoom = 1.03;
+        app.handle_top_bar_action(&ctx, TopBarAction::ZoomIn);
+        assert!((app.state.zoom - 1.25).abs() < 1e-6);
+        app.handle_top_bar_action(&ctx, TopBarAction::ZoomOut);
+        assert!((app.state.zoom - 1.0).abs() < 1e-6);
+
+        // Zen mode (Tab) remembers partial sidebar state
+        app.sidebar_open = true;
+        app.layers_open = false;
+        app.toggle_zen_panels();
+        assert!(!app.sidebar_open && !app.layers_open);
+        app.toggle_zen_panels();
+        assert!(app.sidebar_open && !app.layers_open);
+
+        // Remember last New Document dimensions & fill mode for QuickNewTab
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::CreateNewDocument {
+                width: 320,
+                height: 240,
+                fill: CanvasFillMode::Transparent,
+            },
+        );
+        assert_eq!(app.state.last_new_doc_width, 320);
+        assert_eq!(app.state.last_new_doc_height, 240);
+        assert_eq!(app.state.last_new_doc_fill, 0);
+        app.handle_top_bar_action(&ctx, TopBarAction::QuickNewTab);
+        assert_eq!((app.state.doc.width, app.state.doc.height), (320, 240));
+        assert_eq!(app.state.doc.layers[0].pixel_premul(0, 0)[3], 0);
+
+        // New shortcuts: Ctrl+Shift+N (new layer), Ctrl+J (duplicate), ' (pixel grid)
+        let layers_before = app.state.doc.layers.len();
+        let grid_before = app.state.show_pixel_grid;
+        let cmd_shift = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+        let cmd = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::N,
+            physical_key: Some(egui::Key::N),
+            pressed: true,
+            repeat: false,
+            modifiers: cmd_shift,
+        });
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::J,
+            physical_key: Some(egui::Key::J),
+            pressed: true,
+            repeat: false,
+            modifiers: cmd,
+        });
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Quote,
+            physical_key: Some(egui::Key::Quote),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(raw, |_| {
+            app.handle_shortcuts(&ctx);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.state.doc.layers.len(), layers_before + 2);
+        assert_eq!(app.state.show_pixel_grid, !grid_before);
+    }
+
+    #[test]
+    fn tab_key_toggles_zen_mode_reliably_across_frames_without_stealing_focus() {
+        let mut state = AppState::new();
+        state.doc = Document::new(32, 32);
+        let mut app = WoolyApp::new_for_test(state);
+        let ctx = egui::Context::default();
+
+        let run_frame = |app: &mut WoolyApp, events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.show(ui);
+            });
+            out.textures_delta.clear();
+        };
+
+        let tab_event = |pressed: bool| egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: Some(egui::Key::Tab),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // Initial frame to populate widgets.
+        run_frame(&mut app, vec![]);
+        assert!(app.sidebar_open && app.layers_open);
+
+        // Press Tab repeatedly across real UI frames: must toggle every time and never focus a widget.
+        run_frame(&mut app, vec![tab_event(true)]);
+        assert!(!app.sidebar_open && !app.layers_open, "1st Tab should hide panels");
+        assert_eq!(ctx.memory(|m| m.focused()), None, "1st Tab must not leave a widget focused");
+
+        // Key repeat Tab (pressed again while still held down) must neither flicker nor steal focus.
+        run_frame(&mut app, vec![tab_event(true)]);
+        assert!(!app.sidebar_open && !app.layers_open, "repeat Tab must not toggle");
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+
+        // Release Tab, then press Tab again to restore panels.
+        run_frame(&mut app, vec![tab_event(false)]);
+        run_frame(&mut app, vec![tab_event(true)]);
+        assert!(app.sidebar_open && app.layers_open, "2nd Tab should restore panels");
+        assert_eq!(ctx.memory(|m| m.focused()), None, "2nd Tab must not leave a widget focused");
+        run_frame(&mut app, vec![tab_event(false)]);
+
+        // Single-key shortcuts (like ' for pixel grid) must still work immediately after Tab.
+        let grid_before = app.state.show_pixel_grid;
+        run_frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Quote,
+                physical_key: Some(egui::Key::Quote),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.state.show_pixel_grid, !grid_before);
+
+        // Even if a non-text widget holds focus, plain Tab should still toggle zen mode.
+        let dummy_button_id = egui::Id::unique("non_text_focused_widget");
+        ctx.memory_mut(|m| m.request_focus(dummy_button_id));
+        run_frame(&mut app, vec![tab_event(true)]);
+        assert!(!app.sidebar_open && !app.layers_open, "Tab must work when a non-text widget is focused");
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+        run_frame(&mut app, vec![tab_event(false)]);
+
+        // When a TextEdit is genuinely focused, Tab must NOT toggle zen mode.
+        let mut buf = String::from("editing");
+        let text_id = egui::Id::unique("zen_tab_text_edit");
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let edit = ui.add(egui::TextEdit::singleline(&mut buf).id(text_id));
+                edit.request_focus();
+            },
+        );
+        out.textures_delta.clear();
+        assert!(ctx.text_edit_focused());
+        run_frame(&mut app, vec![tab_event(true)]);
+        assert!(!app.sidebar_open && !app.layers_open, "Tab must not toggle while a TextEdit has focus");
+    }
+
+    #[test]
+    fn qa_ux_polish_interactive_end_to_end() {
+        let _guard = lock_visual_tests();
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        state.brush_size = 1.0;
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+
+        let set_mods = |h: &mut Harness<'_, WoolyApp>, modifiers: egui::Modifiers| {
+            h.input_mut()
+                .events
+                .push(egui::Event::ModifiersChanged(modifiers));
+        };
+        let press_at =
+            |h: &mut Harness<'_, WoolyApp>, pos: egui::Pos2, modifiers: egui::Modifiers| {
+                h.input_mut().events.push(egui::Event::PointerMoved(pos));
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                });
+            };
+        let release_at =
+            |h: &mut Harness<'_, WoolyApp>, pos: egui::Pos2, modifiers: egui::Modifiers| {
+                h.input_mut().events.push(egui::Event::PointerMoved(pos));
+                h.input_mut().events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                });
+            };
+        let click_with_mods =
+            |h: &mut Harness<'_, WoolyApp>, pos: egui::Pos2, modifiers: egui::Modifiers| {
+                set_mods(h, modifiers);
+                press_at(h, pos, modifiers);
+                h.step();
+                release_at(h, pos, modifiers);
+                h.step();
+            };
+
+        let viewport = harness.state().canvas.last_viewport_rect;
+        assert!(viewport.is_positive());
+        let center = viewport.center();
+
+        // 1. Space hold shows Grab cursor immediately, and drag pans with Grabbing.
+        harness.hover_at(center);
+        harness.key_down(egui::Key::Space);
+        harness.step();
+        assert_eq!(
+            harness.output().platform_output.cursor_icon,
+            egui::CursorIcon::Grab,
+            "holding Space over canvas must show Grab cursor"
+        );
+        let pan_before = (harness.state().state.pan_x, harness.state().state.pan_y);
+        press_at(&mut harness, center, egui::Modifiers::NONE);
+        harness.step();
+        harness.hover_at(center + egui::vec2(40.0, 20.0));
+        harness.step();
+        assert_eq!(
+            harness.output().platform_output.cursor_icon,
+            egui::CursorIcon::Grabbing,
+            "Space+Drag must show Grabbing cursor"
+        );
+        release_at(
+            &mut harness,
+            center + egui::vec2(40.0, 20.0),
+            egui::Modifiers::NONE,
+        );
+        harness.key_up(egui::Key::Space);
+        harness.step();
+        let pan_after = (harness.state().state.pan_x, harness.state().state.pan_y);
+        assert!(
+            (pan_after.0 - pan_before.0).abs() > 10.0,
+            "Space+Drag should pan canvas"
+        );
+
+        // 2. Pinch-to-zoom (Event::Zoom) zooms smoothly toward pointer.
+        let zoom_before = harness.state().state.zoom;
+        harness.input_mut().events.push(egui::Event::Zoom(1.5));
+        harness.hover_at(center);
+        harness.step();
+        assert!(
+            harness.state().state.zoom > zoom_before * 1.4,
+            "pinch zoom should increase zoom"
+        );
+        // Reset zoom to fit for predictable visual coordinates.
+        let ctx_clone = harness.ctx.clone();
+        harness
+            .state_mut()
+            .handle_top_bar_action(&ctx_clone, TopBarAction::ZoomFit);
+        harness.run_steps(2);
+
+        // 3. Ctrl+Alt+Drag resizes brush smoothly even from 1 px and renders live size badge.
+        let ctrl_alt = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            alt: true,
+            ..Default::default()
+        };
+        set_mods(&mut harness, ctrl_alt);
+        press_at(&mut harness, center, ctrl_alt);
+        harness.step();
+        harness.hover_at(center + egui::vec2(90.0, 0.0));
+        harness.step();
+        assert!(
+            harness.state().state.brush_size >= 4.0,
+            "Ctrl+Alt+Drag right from 1px should resize smoothly, got {}",
+            harness.state().state.brush_size
+        );
+        assert_eq!(
+            harness.output().platform_output.cursor_icon,
+            egui::CursorIcon::ResizeHorizontal
+        );
+        let resize_shot = harness.render().expect("render brush resize drag");
+        assert_frame(&resize_shot);
+        save_png(&resize_shot, "wooly_qa_brush_resize.png");
+        release_at(&mut harness, center + egui::vec2(90.0, 0.0), ctrl_alt);
+        set_mods(&mut harness, egui::Modifiers::NONE);
+        harness.step();
+
+        // 4. Alt-hold Eyedropper loupe over painted canvas + floating toast visual check.
+        harness.state_mut().show_toast("Copied merged");
+        set_mods(&mut harness, egui::Modifiers::ALT);
+        harness.hover_at(center);
+        harness.run_steps(2);
+        let loupe_toast_shot = harness.render().expect("render eyedropper loupe + toast");
+        assert_frame(&loupe_toast_shot);
+        save_png(&loupe_toast_shot, "wooly_qa_loupe_toast.png");
+        set_mods(&mut harness, egui::Modifiers::NONE);
+        harness.step();
+
+        // 5. Idle tool hints (Hand, Move, Crop).
+        for tool in [ToolKind::Hand, ToolKind::Move, ToolKind::Crop] {
+            harness.state_mut().state.tool = tool;
+            harness.run_steps(2);
+        }
+        let crop_hint_shot = harness.render().expect("render crop hint");
+        assert_frame(&crop_hint_shot);
+        save_png(&crop_hint_shot, "wooly_qa_crop_hint.png");
+        harness.state_mut().state.tool = ToolKind::Brush;
+
+        // 6. Drag-and-drop overlay when hovering a file.
+        harness.input_mut().hovered_files.push(egui::HoveredFile {
+            path: Some(std::path::PathBuf::from("/tmp/sample.png")),
+            mime: "image/png".to_owned(),
+        });
+        harness.step();
+        let drop_shot = harness.render().expect("render drop overlay");
+        assert_frame(&drop_shot);
+        save_png(&drop_shot, "wooly_qa_drop_overlay.png");
+        harness.input_mut().hovered_files.clear();
+        harness.step();
+
+        // 7. Live filter dialog positioned left of Layers panel + Original hold-to-compare.
+        let ctx_clone = harness.ctx.clone();
+        harness
+            .state_mut()
+            .handle_top_bar_action(&ctx_clone, TopBarAction::FilterBrightnessContrast);
+        if let Some(ModalDialog::BrightnessContrast { brightness, .. }) =
+            harness.state_mut().modal.as_mut()
+        {
+            *brightness = 50.0;
+        }
+        harness.run_steps(3);
+        for _ in 0..40 {
+            if harness.state().live_filter_preview_applied {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        assert!(harness.state().live_filter_preview_applied);
+        let filter_shot = harness.render().expect("render live filter dialog");
+        assert_frame(&filter_shot);
+        save_png(&filter_shot, "wooly_qa_live_filter.png");
+
+        let active_idx = harness.state().state.doc.active_layer;
+        let preview_px = harness.state().state.doc.layers[active_idx].pixels.clone();
+        let before_px = harness
+            .state()
+            .state
+            .live_filter_backup
+            .as_ref()
+            .unwrap()
+            .before
+            .clone();
+        assert_ne!(preview_px, before_px, "preview must differ from original");
+        let orig_center = harness.get_by_label("Original").rect().center();
+        press_at(&mut harness, orig_center, egui::Modifiers::NONE);
+        harness.run_steps(2);
+        assert!(harness.state().live_filter_comparing);
+        assert_eq!(
+            harness.state().state.doc.layers[active_idx].pixels, before_px,
+            "holding Original must show before pixels"
+        );
+        release_at(&mut harness, orig_center, egui::Modifiers::NONE);
+        harness.run_steps(2);
+        assert!(!harness.state().live_filter_comparing);
+        assert_eq!(
+            harness.state().state.doc.layers[active_idx].pixels, preview_px,
+            "releasing Original must restore preview pixels"
+        );
+        let cancel_center = harness.get_by_label("Cancel").rect().center();
+        pointer_click(&mut harness, cancel_center);
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_none());
+        assert_eq!(harness.state().state.doc.layers[active_idx].pixels, before_px);
+
+        // 8. Keybinds dialog -> "All Shortcuts" tab renders cleanly.
+        let ctx_clone = harness.ctx.clone();
+        harness
+            .state_mut()
+            .handle_top_bar_action(&ctx_clone, TopBarAction::Keybinds);
+        harness.run_steps(4);
+        let all_shortcuts_center = harness.get_by_label("All Shortcuts").rect().center();
+        pointer_click(&mut harness, all_shortcuts_center);
+        harness.run_steps(3);
+        // Verify All Shortcuts content is actually rendered and visible.
+        let _ = harness.get_by_label("Canvas & Navigation");
+        let _ = harness.get_by_label("Toggle sidebars (Zen)");
+        let shortcuts_shot = harness.render().expect("render all shortcuts tab");
+        assert_frame(&shortcuts_shot);
+        save_png(&shortcuts_shot, "wooly_qa_all_shortcuts.png");
+        let close_center = harness.get_by_label("Cancel").rect().center();
+        pointer_click(&mut harness, close_center);
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_none());
+
+        // 9. Alt+Click layer eye solo/unsolo + fallback reveal-all when manually soloed.
+        assert_eq!(harness.state().state.doc.layers.len(), 2);
+        assert!(harness.state().state.doc.layers[0].visible);
+        assert!(harness.state().state.doc.layers[1].visible);
+        let layers_rect = panel_outer_rect(&harness, "layers");
+        assert!(layers_rect.is_positive());
+        let layer2_row_y = harness
+            .get_all_by_label("Layer 2")
+            .find(|n| layers_rect.contains(n.rect().center()))
+            .expect("Layer 2 row in layers panel")
+            .rect()
+            .center()
+            .y;
+        let eye_pos = egui::pos2(layers_rect.left() + 26.0, layer2_row_y);
+        click_with_mods(&mut harness, eye_pos, egui::Modifiers::ALT);
+        set_mods(&mut harness, egui::Modifiers::NONE);
+        harness.step();
+        assert!(
+            !harness.state().state.doc.layers[0].visible
+                && harness.state().state.doc.layers[1].visible,
+            "Alt+Click eye should solo Layer 2"
+        );
+        click_with_mods(&mut harness, eye_pos, egui::Modifiers::ALT);
+        set_mods(&mut harness, egui::Modifiers::NONE);
+        harness.step();
+        assert!(
+            harness.state().state.doc.layers[0].visible
+                && harness.state().state.doc.layers[1].visible,
+            "2nd Alt+Click eye should restore previous visibility"
+        );
+        // Manually solo Layer 2 (without solo_restore), then Alt+Click must reveal all layers.
+        harness.state_mut().state.doc.layers[0].visible = false;
+        harness.run_steps(1);
+        click_with_mods(&mut harness, eye_pos, egui::Modifiers::ALT);
+        set_mods(&mut harness, egui::Modifiers::NONE);
+        harness.step();
+        assert!(
+            harness.state().state.doc.layers[0].visible
+                && harness.state().state.doc.layers[1].visible,
+            "Alt+Click on already-soloed layer without saved restore should reveal all layers"
+        );
+
+        // 10. Double-click empty area of Layers panel adds a new layer.
+        // Note: egui_kittest defaults to step_dt=0.25s and max_double_click_delay=0.3s,
+        // so send click 1 and click 2 one step (0.25s) apart.
+        let empty_pos = egui::pos2(layers_rect.center().x, layers_rect.bottom() - 80.0);
+        press_at(&mut harness, empty_pos, egui::Modifiers::NONE);
+        release_at(&mut harness, empty_pos, egui::Modifiers::NONE);
+        harness.step();
+        press_at(&mut harness, empty_pos, egui::Modifiers::NONE);
+        release_at(&mut harness, empty_pos, egui::Modifiers::NONE);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().state.doc.layers.len(),
+            3,
+            "double-clicking empty layers area should add a layer"
+        );
+
+        // 11. Live Dark -> Light -> Dark theme toggle renders crisply with zero corruption.
+        let ctx_clone = harness.ctx.clone();
+        harness
+            .state_mut()
+            .handle_top_bar_action(&ctx_clone, TopBarAction::SetTheme(ColorTheme::Light));
+        harness.run_steps(3);
+        let light_after_switch = harness.render().expect("render after Dark->Light");
+        assert_frame(&light_after_switch);
+        save_png(&light_after_switch, "wooly_qa_switched_light.png");
+        harness
+            .state_mut()
+            .handle_top_bar_action(&ctx_clone, TopBarAction::SetTheme(ColorTheme::Dark));
+        harness.run_steps(3);
+        let dark_after_switch = harness.render().expect("render after Light->Dark");
+        assert_frame(&dark_after_switch);
+        save_png(&dark_after_switch, "wooly_qa_switched_dark.png");
+    }
+
+    #[test]
+    fn qa_gradient_live_preview_updates_while_dragging() {
+        let _guard = lock_visual_tests();
+        let mut state = AppState::new();
+        state.doc = Document::new(320, 240);
+        state.doc.layers[0].pixels.fill_color([255, 255, 255, 255]);
+        state.tool = ToolKind::Gradient;
+        state.gradient_kind = crate::tools::GradientKind::Linear;
+        state.gradient_mode = crate::tools::GradientColorMode::FgToBg;
+        state.fg = [235, 65, 50, 255];
+        state.bg = [40, 110, 240, 255];
+        state.active_tab_needs_fit = true;
+
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+
+        let before_shot = harness.render().expect("render before gradient");
+        let p_start = canvas_doc_to_screen(harness.state(), 40.0, 120.0);
+        let p_mid = canvas_doc_to_screen(harness.state(), 160.0, 120.0);
+        let p_end = canvas_doc_to_screen(harness.state(), 280.0, 120.0);
+        let sample_px = canvas_doc_to_screen(harness.state(), 200.0, 60.0);
+
+        // Press and hold LMB, drag to p_mid.
+        harness.input_mut().events.push(egui::Event::PointerMoved(p_start));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: p_start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        harness.hover_at(p_mid);
+        harness.run_steps(2);
+
+        // Document must still be untouched while LMB is held, yet rendered frame shows live gradient!
+        assert_eq!(
+            harness.state().state.doc.layers[0].pixel_premul(200, 120),
+            [255, 255, 255, 255],
+            "holding LMB must not commit gradient to document yet"
+        );
+        let mid_shot = harness.render().expect("render linear gradient mid drag");
+        assert_frame(&mid_shot);
+        save_png(&mid_shot, "wooly_qa_gradient_linear_a.png");
+        let sx = sample_px.x.round() as u32;
+        let sy = sample_px.y.round() as u32;
+        let px_before = before_shot.get_pixel(sx, sy).0;
+        let px_mid = mid_shot.get_pixel(sx, sy).0;
+        assert_ne!(px_mid, px_before, "live gradient preview must visibly paint canvas");
+        assert!(
+            px_mid[2] > px_mid[0] + 100,
+            "at x=200 past p_mid=160, linear gradient preview should be blue-dominant, got {px_mid:?}"
+        );
+
+        // Continue dragging to p_end while still holding LMB: x=200 should shift from pure blue toward red/purple!
+        harness.hover_at(p_end);
+        harness.run_steps(2);
+        let end_shot = harness.render().expect("render linear gradient end drag");
+        assert_frame(&end_shot);
+        save_png(&end_shot, "wooly_qa_gradient_linear_b.png");
+        let px_end = end_shot.get_pixel(sx, sy).0;
+        assert!(
+            px_end[0] > px_mid[0] + 40,
+            "moving gradient endpoint must update preview live (mid={px_mid:?}, end={px_end:?})"
+        );
+
+        // Release LMB to commit gradient.
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: p_end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        assert!(harness.state().state.shape_drag_preview.is_none());
+        assert_ne!(
+            harness.state().state.doc.layers[0].pixel_premul(200, 120),
+            [255, 255, 255, 255],
+            "releasing LMB must commit gradient"
+        );
+
+        // Radial gradient live preview check.
+        harness.state_mut().state.gradient_kind = crate::tools::GradientKind::Radial;
+        harness.state_mut().state.fg = [255, 220, 40, 255];
+        harness.state_mut().state.bg = [20, 30, 90, 255];
+        let r_center = canvas_doc_to_screen(harness.state(), 160.0, 120.0);
+        let r_edge = canvas_doc_to_screen(harness.state(), 260.0, 120.0);
+        harness.input_mut().events.push(egui::Event::PointerMoved(r_center));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: r_center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        harness.hover_at(r_edge);
+        harness.run_steps(2);
+        let radial_shot = harness.render().expect("render radial gradient drag");
+        assert_frame(&radial_shot);
+        save_png(&radial_shot, "wooly_qa_gradient_radial.png");
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: r_edge,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
     }
 }

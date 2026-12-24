@@ -7,20 +7,27 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Total bitmap size (smaller cursors).
-const CURSOR_PX: u32 = 24;
-/// Inset so the icon glyph is visibly smaller than the bitmap.
-const MARGIN: f32 = 4.0;
+/// Logical cursor size in egui points (drawn at 24×24 pt).
+const CURSOR_LOGICAL_PX: u32 = 24;
+/// Rasterize cursors at 2× (48×48 px) for crisp HiDPI / fractional scaling.
+const CURSOR_PX: u32 = CURSOR_LOGICAL_PX * 2;
+/// Inset at 2× bitmap scale (2.5 pt logical margin -> 19 pt glyph inside 24 pt box).
+const MARGIN: f32 = 5.0;
 
 /// Monochrome UI icons (tinted at runtime in egui).
 const UI_ICON_PX: u32 = 48;
 const UI_ICON_MARGIN: f32 = 5.0;
 const UI_STROKE_WHITE: &str = "#ffffff";
 
-/// Lucide cursors use `stroke-width="2"` on the root; draw a wider white stroke underneath for contrast on black.
-const CURSOR_OUTLINE_STROKE: &str = "5";
+/// Cursor foreground (crisp white) over tight dark contrast rim (drawn in two full passes so
+/// overlapping paths never slice through each other).
+const CURSOR_FG_STROKE: &str = "#ffffff";
+const CURSOR_FG_WIDTH: &str = "2";
+const CURSOR_OUTLINE_COLOR: &str = "#09090b";
+const CURSOR_OUTLINE_STROKE: &str = "4.2";
 
-/// Duplicate each stroked shape with a white underlay (no filters).
+/// Render all cursor shapes in two full `<g>` passes: dark contrast outline underneath,
+/// crisp white foreground icon on top.
 fn inject_cursor_stroke_halo(svg: &str) -> String {
     let Some(svg_start) = svg.find("<svg") else {
         return svg.to_string();
@@ -34,63 +41,23 @@ fn inject_cursor_stroke_halo(svg: &str) -> String {
         return svg.to_string();
     };
     let body = &svg[body_start..close_pos];
-    let mut out = String::with_capacity(svg.len() + body.len().saturating_mul(6));
+    let mut out = String::with_capacity(svg.len() + body.len() * 2 + 256);
     out.push_str(&svg[..body_start]);
-    svg_body_insert_stroke_outlines(body, &mut out);
+    out.push_str("\n  <g fill=\"none\" stroke=\"");
+    out.push_str(CURSOR_OUTLINE_COLOR);
+    out.push_str("\" stroke-width=\"");
+    out.push_str(CURSOR_OUTLINE_STROKE);
+    out.push_str("\" stroke-linecap=\"round\" stroke-linejoin=\"round\">");
+    out.push_str(body);
+    out.push_str("</g>\n  <g fill=\"none\" stroke=\"");
+    out.push_str(CURSOR_FG_STROKE);
+    out.push_str("\" stroke-width=\"");
+    out.push_str(CURSOR_FG_WIDTH);
+    out.push_str("\" stroke-linecap=\"round\" stroke-linejoin=\"round\">");
+    out.push_str(body);
+    out.push_str("</g>\n");
     out.push_str(&svg[close_pos..]);
     out
-}
-
-fn svg_body_insert_stroke_outlines(body: &str, out: &mut String) {
-    const SHAPES: &[(&str, &str, &str)] = &[
-        (
-            "path",
-            "<path",
-            " stroke-linecap=\"round\" stroke-linejoin=\"round\"",
-        ),
-        ("circle", "<circle", ""),
-        ("rect", "<rect", ""),
-    ];
-    let mut i = 0usize;
-    while i < body.len() {
-        let rest = &body[i..];
-        if let Some((label, tag, suffix)) = SHAPES.iter().find(|(_, tag, _)| rest.starts_with(tag))
-        {
-            let stripped = &rest[tag.len()..];
-            let idx = stripped
-                .find("/>")
-                .unwrap_or_else(|| panic!("cursor svg: expected {label} `/>` after byte {i}"));
-            let inner = &stripped[..idx];
-            let orig_len = tag.len() + idx + 2;
-            out.push_str("  ");
-            out.push_str(tag);
-            out.push_str(inner);
-            out.push_str(" fill=\"none\" stroke=\"");
-            out.push_str(UI_STROKE_WHITE);
-            out.push_str("\" stroke-width=\"");
-            out.push_str(CURSOR_OUTLINE_STROKE);
-            out.push('"');
-            out.push_str(suffix);
-            out.push_str(" />\n");
-            out.push_str(&rest[..orig_len]);
-            i += orig_len;
-        } else {
-            match rest.find('<') {
-                Some(0) => {
-                    out.push('<');
-                    i += 1;
-                }
-                Some(n) => {
-                    out.push_str(&rest[..n]);
-                    i += n;
-                }
-                None => {
-                    out.push_str(rest);
-                    i = body.len();
-                }
-            }
-        }
-    }
 }
 
 /// Render `svg` into a transparent `px`×`px` PNG, returning the glyph `(scale, tx, ty)`.
@@ -109,8 +76,8 @@ fn render_svg_to_png(
     let scale = inner / w.max(h);
     let tx = margin + (inner - w * scale) * 0.5;
     let ty = margin + (inner - h * scale) * 0.5;
-    let transform = tiny_skia::Transform::from_translate(tx, ty)
-        .post_concat(tiny_skia::Transform::from_scale(scale, scale));
+    // Scale first, then translate: x' = x * scale + tx, y' = y * scale + ty.
+    let transform = tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, tx, ty);
 
     let mut pixmap = tiny_skia::Pixmap::new(px, px).ok_or_else(|| format!("pixmap {label}"))?;
     resvg::render(&tree, transform, &mut pixmap.as_mut());
@@ -127,14 +94,14 @@ fn rasterize_cursor(
     hx_svg: f32,
     hy_svg: f32,
     options: &usvg::Options,
-) -> Result<(i32, i32), String> {
+) -> Result<(f32, f32), String> {
     let svg = inject_cursor_stroke_halo(raw);
     let (scale, tx, ty) = render_svg_to_png(&svg, label, png_path, CURSOR_PX, MARGIN, options)?;
-    let hx_pix_f = tx + hx_svg * scale;
-    let hy_pix_f = ty + hy_svg * scale;
-    let max = (CURSOR_PX - 1) as f32;
-    let hx = hx_pix_f.round().clamp(0.0, max) as i32;
-    let hy = hy_pix_f.round().clamp(0.0, max) as i32;
+    // Hotspots are emitted in exact logical cursor points (0.0..=CURSOR_LOGICAL_PX).
+    let scale_down = CURSOR_LOGICAL_PX as f32 / CURSOR_PX as f32;
+    let max = CURSOR_LOGICAL_PX as f32;
+    let hx = ((tx + hx_svg * scale) * scale_down).clamp(0.0, max);
+    let hy = ((ty + hy_svg * scale) * scale_down).clamp(0.0, max);
     Ok((hx, hy))
 }
 
@@ -170,38 +137,45 @@ fn main() {
     let svg_dir = Path::new("assets/cursors/svg");
 
     // (rust stem / png name, svg file, hotspot in SVG user space matching Lucide 24×24 viewBox)
-    // Coordinates are tuned against the rasterized 24×24 PNG (margin + scale in `rasterize_cursor`), not
-    // raw path math only — so the visible dab / tip / corner lines up with `widget_to_doc`.
+    // Mapped with the exact same scale + translate transform as the rendered glyph.
     let icons: &[(&str, &str, f32, f32)] = &[
-        // Center of the bristle blob in the bitmap (not handle geometry in SVG space).
-        ("brush", "brush.svg", 3.0, 18.0),
-        // Pencil nib tip (`floor` doc cell under the tip for `stamp_square`).
-        ("pixel", "pencil.svg", 0.0, 19.5),
-        // Eraser pad centroid in the raster.
-        ("eraser", "eraser.svg", 10.5, 16.5),
-        // Intake tip at path origin m2 22.
+        // Pointed tip of the brush bristle (`(2.07, 19.98)` in brush.svg) so the tip
+        // meets the exact center of the brush-size indicator circle.
+        ("brush", "brush.svg", 2.1, 20.0),
+        // Pencil nib tip (`(2.2, 21.8)` in pencil.svg).
+        ("pixel", "pencil.svg", 2.2, 21.8),
+        // Bottom-left wiping corner of the eraser pad (`M22 21H7` corner at `(7, 21)`).
+        ("eraser", "eraser.svg", 7.0, 21.0),
+        // Intake tip at path origin `m2 22`.
         ("eyedropper", "pipette.svg", 2.0, 22.0),
-        // Pour / fill origin above drip.
-        ("fill", "paint-bucket.svg", 10.5, 9.6),
+        // Tip of the pouring paint droplet (`M22 20a2 2 0 1 1-4 0...` bottom at `(20, 21)`).
+        ("fill", "paint-bucket.svg", 20.0, 21.0),
         ("gradient", "gradient.svg", 12.0, 12.0),
-        // Slash endpoint at (2,22) — first click anchors the line here.
+        // Slash bottom-left endpoint at `(2, 22)`.
         ("line", "slash.svg", 2.0, 22.0),
+        // Center of the bottom-left spline anchor circle (`cx="5" cy="19"`).
         ("curve", "spline.svg", 5.0, 19.0),
-        // Outer top-left of the square stroke in the bitmap (~1px inset from centerline at (3,3)).
-        ("rect", "square.svg", 2.0, 2.0),
-        // Outer top-left of the circle stroke (fractional coords so 24px raster rounds to (4,4)).
-        ("ellipse", "circle.svg", 0.6, 0.6),
-        ("polygon", "pentagon.svg", 12.0, 2.5),
+        // Top-left corner of the square stroke (`x="3" y="3"`).
+        ("rect", "square.svg", 3.0, 3.0),
+        // Top-left rim of the circle (`12 - 10 / sqrt(2)`).
+        ("ellipse", "circle.svg", 4.93, 4.93),
+        // Top apex of the pentagon.
+        ("polygon", "pentagon.svg", 12.0, 2.38),
+        // Center of the `T` stem.
         ("text", "type.svg", 12.0, 12.0),
-        // Marquee corner aligned with rect cursor.
-        ("select", "square-dashed.svg", 2.0, 2.0),
-        ("select_ellipse", "circle-dashed.svg", 2.0, 2.0),
-        ("lasso", "lasso.svg", 5.0, 18.0),
-        // Tip of wand shaft (path `m3 21 9-9` → (12,12)), not the sparkles centroid.
-        ("wand", "wand.svg", 12.0, 12.0),
+        // Top-left corner of the dashed marquee (`x="3" y="3"`).
+        ("select", "square-dashed.svg", 3.0, 3.0),
+        // Top-left arc of the dashed ellipse (`12 - 10 / sqrt(2)`).
+        ("select_ellipse", "circle-dashed.svg", 4.93, 4.93),
+        // Center of the lasso knot loop (`cx="5" cy="16"`).
+        ("lasso", "lasso.svg", 5.0, 16.0),
+        // Center of the magic wand sparkle burst (`M15 9h.01`).
+        ("wand", "wand.svg", 15.0, 9.0),
+        // Top-left crop corner intersection (`(6, 6)`).
         ("crop", "crop.svg", 6.0, 6.0),
+        // Exact center of the 4-way cross (`(12, 12)`).
         ("move", "move.svg", 12.0, 12.0),
-        // Palm / grab centroid for pan.
+        // Palm center for pan.
         ("hand", "hand.svg", 12.0, 14.0),
     ];
 
@@ -224,7 +198,7 @@ fn main() {
         match rasterize_cursor(&raw, &label, &png, *hx_svg, *hy_svg, &options) {
             Ok((hx, hy)) => {
                 hs.push_str(&format!(
-                    "pub const HOTSPOT_{}: (i32, i32) = ({hx}, {hy});\n",
+                    "pub const HOTSPOT_{}: (f32, f32) = ({hx:.3}, {hy:.3});\n",
                     stem.to_ascii_uppercase()
                 ));
             }

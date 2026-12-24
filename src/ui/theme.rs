@@ -30,6 +30,67 @@ pub struct ThemeColors {
     pub dark: bool,
 }
 
+#[derive(Clone)]
+struct FontAtlasStamp {
+    pass_nr: u64,
+    options: egui::epaint::TextOptions,
+    pixels_per_point_bits: u32,
+    definitions_ptr: usize,
+    max_fill_ratio: f32,
+    epoch: u64,
+}
+
+/// Monotonic epoch that bumps whenever egui's font glyph atlas is reset or
+/// invalidated (e.g. Dark↔Light theme switch, DPI change, font reload, or
+/// >80% atlas clear). Any `Arc<egui::Galley>` cached across frames must key on
+/// this epoch so it never renders stale UV coordinates into a rebuilt atlas.
+pub fn font_atlas_epoch(ctx: &egui::Context) -> u64 {
+    let id = egui::Id::unique("wooly_font_atlas_epoch");
+    let pass_nr = ctx.cumulative_pass_nr();
+    if let Some(epoch) = ctx.data(|d| {
+        d.get_temp::<FontAtlasStamp>(id)
+            .filter(|stamp| stamp.pass_nr == pass_nr)
+            .map(|stamp| stamp.epoch)
+    }) {
+        return epoch;
+    }
+
+    let (options, fill_ratio, definitions_ptr) = ctx.fonts(|fonts| {
+        (
+            *fonts.options(),
+            fonts.font_atlas_fill_ratio(),
+            fonts.definitions() as *const egui::FontDefinitions as usize,
+        )
+    });
+    let pixels_per_point_bits = ctx.pixels_per_point().to_bits();
+
+    ctx.data_mut(|d| {
+        let stamp = d.get_temp_mut_or_insert_with(id, || FontAtlasStamp {
+            pass_nr,
+            options,
+            pixels_per_point_bits,
+            definitions_ptr,
+            max_fill_ratio: fill_ratio,
+            epoch: 1,
+        });
+        let invalidated = stamp.options != options
+            || stamp.pixels_per_point_bits != pixels_per_point_bits
+            || stamp.definitions_ptr != definitions_ptr
+            || fill_ratio + 1e-6 < stamp.max_fill_ratio;
+        if invalidated {
+            stamp.epoch = stamp.epoch.wrapping_add(1);
+            stamp.options = options;
+            stamp.pixels_per_point_bits = pixels_per_point_bits;
+            stamp.definitions_ptr = definitions_ptr;
+            stamp.max_fill_ratio = fill_ratio;
+        } else {
+            stamp.max_fill_ratio = stamp.max_fill_ratio.max(fill_ratio);
+        }
+        stamp.pass_nr = pass_nr;
+        stamp.epoch
+    })
+}
+
 impl ThemeColors {
     pub const DARK: Self = Self::dark();
     pub const LIGHT: Self = Self::light();

@@ -45,6 +45,7 @@ use std::sync::Arc;
 
 const MAGIC_SELECT_ASYNC_PIXELS: u64 = 512 * 512;
 const SHAPE_PREVIEW_MAX_SIDE: i32 = 2048;
+const GRADIENT_PREVIEW_MAX_SIDE: u32 = 512;
 
 type InStackFloatKey = (u64, u64, u64, u64, u64, u64, bool, bool, usize, u64);
 type LoopWithBounds = (crate::tools::DirtyRect, Vec<(i32, i32)>);
@@ -52,6 +53,24 @@ type LoopWithBounds = (crate::tools::DirtyRect, Vec<(i32, i32)>);
 struct CachedOutlineLoops {
     outline: Arc<Vec<crate::selection::RegionOutlineSegment>>,
     loops: Vec<LoopWithBounds>,
+}
+
+#[derive(PartialEq, Eq)]
+struct GradientPreviewKey {
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    kind: GradientKind,
+    color0: [u8; 4],
+    color1: [u8; 4],
+    alpha_lock: bool,
+    active_layer: usize,
+    doc_revision: u64,
+    selection_key: (u8, usize, i32, i32, i32, i32),
+    rect: (i32, i32, i32, i32),
+    tex_size: (u32, u32),
+    nearest: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -143,9 +162,12 @@ pub struct CanvasViewState {
     shape_preview_cache: crate::tools::BrushStampCache,
     shape_preview_layer: Option<Layer>,
     shape_preview_pixels: Vec<u8>,
+    gradient_preview_tex: Option<(GradientPreviewKey, egui::TextureHandle)>,
+    gradient_preview_pixels: Vec<u8>,
     floating_mesh: Option<Arc<Mesh>>,
-    cursor_icon_cache: Option<(ToolKind, egui::TextureId, Vec2, (i32, i32))>,
+    cursor_icon_cache: Option<(ToolKind, egui::TextureId, Vec2, (f32, f32))>,
     content_bbox_cache: Option<ContentBboxCache>,
+    brush_resize_drag: Option<(Pos2, f64)>,
 }
 
 type ContentBboxCache = (u64, usize, u32, u32, Option<(i32, i32, i32, i32)>);
@@ -186,9 +208,12 @@ impl CanvasViewState {
             shape_preview_cache: crate::tools::BrushStampCache::new(),
             shape_preview_layer: None,
             shape_preview_pixels: Vec::new(),
+            gradient_preview_tex: None,
+            gradient_preview_pixels: Vec::new(),
             floating_mesh: None,
             cursor_icon_cache: None,
             content_bbox_cache: None,
+            brush_resize_drag: None,
         }
     }
 
@@ -234,6 +259,7 @@ impl CanvasViewState {
         self.in_stack_float_raster = None;
         self.cached_outline_loops = None;
         self.shape_preview_tex = None;
+        self.gradient_preview_tex = None;
         self.floating_mesh = None;
         self.cursor_icon_cache = None;
         self.content_bbox_cache = None;
@@ -263,6 +289,36 @@ impl CanvasViewState {
         state.active_tab_needs_fit = false;
         let center = viewport.center();
         Self::zoom_at_screen_pos(state, viewport, center, factor);
+    }
+
+    /// Snap zoom in/out through crisp percentage stops (25%, 50%, 100%, 200%, …).
+    pub fn zoom_step_clean(state: &mut AppState, viewport: Rect, zoom_in: bool) {
+        if !viewport.is_positive() {
+            return;
+        }
+        const STOPS: &[f64] = &[
+            0.05, 0.1, 0.15, 0.2, 0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0,
+            6.0, 8.0, 12.0, 16.0, 24.0, 32.0,
+        ];
+        let cur = state.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+        let eps = 0.01;
+        let target = if zoom_in {
+            STOPS
+                .iter()
+                .copied()
+                .find(|&s| s > cur * (1.0 + eps))
+                .unwrap_or(ZOOM_MAX)
+        } else {
+            STOPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&s| s < cur * (1.0 - eps))
+                .unwrap_or(ZOOM_MIN)
+        };
+        if (target - cur).abs() > 1e-9 {
+            Self::zoom_step(state, viewport, target / cur);
+        }
     }
 
     pub fn zoom_at_screen_pos(state: &mut AppState, viewport: Rect, cursor: Pos2, factor: f64) {
@@ -730,6 +786,7 @@ impl CanvasViewState {
         } else {
             self.reset_pan();
             self.alt_eyedropper_active = false;
+            self.brush_resize_drag = None;
         }
 
         // Include the current pointer sample (especially the release) in this frame.
@@ -744,23 +801,37 @@ impl CanvasViewState {
         let panning = self.mmb_panning
             || self.space_panning
             || state.active_drag_tool == Some(ToolKind::Hand);
-        let alt_held = !modal_open && ui.input(|i| i.modifiers.alt);
+        let (alt_held, ctrl_held) =
+            ui.input(|i| (!modal_open && i.modifiers.alt, i.modifiers.ctrl || i.modifiers.command));
         let alt_pick = self.alt_eyedropper_active
             || (alt_held
+                && !ctrl_held
+                && self.brush_resize_drag.is_none()
                 && state.active_drag_tool.is_none()
                 && is_alt_eyedropper_tool(state.tool));
         let active_cursor_pos = if canvas_hovered {
             pointer_in
-        } else if state.active_drag_tool.is_some() {
+        } else if state.active_drag_tool.is_some() || self.brush_resize_drag.is_some() {
             pointer
         } else {
             None
         };
-        let show_canvas_cursor =
-            !modal_open && (canvas_hovered || panning || state.active_drag_tool.is_some());
+        let dropping_files = ui.input(|i| !i.raw.hovered_files.is_empty());
+        let show_canvas_cursor = !modal_open
+            && !dropping_files
+            && (canvas_hovered
+                || panning
+                || state.active_drag_tool.is_some()
+                || self.brush_resize_drag.is_some());
 
-        if show_canvas_cursor {
-            if let Some(os_cursor) = hardware_override_cursor(state, panning, self.cursor_doc_pos) {
+        if let Some((origin, _)) = self.brush_resize_drag {
+            paint_brush_size_preview(ui.ctx(), state, viewport, state.tool, origin);
+            paint_brush_size_badge(ui.ctx(), theme, state.brush_size, origin);
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        } else if show_canvas_cursor {
+            if let Some(os_cursor) =
+                hardware_override_cursor(state, panning, space_held, self.cursor_doc_pos)
+            {
                 ui.ctx().set_cursor_icon(os_cursor);
             } else if let Some(pos) = active_cursor_pos {
                 let display_tool = if alt_pick {
@@ -770,6 +841,13 @@ impl CanvasViewState {
                 };
                 if !alt_pick && !panning {
                     paint_brush_size_preview(ui.ctx(), state, viewport, display_tool, pos);
+                }
+                if display_tool == ToolKind::Eyedropper {
+                    if let Some(doc) = self.cursor_doc_pos {
+                        if let Some(sampled) = peek_eyedropper_color(state, doc) {
+                            paint_eyedropper_loupe(ui.ctx(), theme, pos, viewport, sampled, state.fg);
+                        }
+                    }
                 }
                 paint_tool_cursor_icon(
                     ui.ctx(),
@@ -1344,6 +1422,15 @@ impl CanvasViewState {
         let doc_rect = doc_screen_rect(state, viewport).round();
         let visible = doc_rect.intersect(viewport);
         if visible.is_positive() {
+            // Subtle elevation shadow separating the artwork from the canvas well in both themes.
+            let shadow_alpha = if theme.dark { 70 } else { 24 };
+            for (expand, alpha) in [(6.0, shadow_alpha / 3), (3.0, shadow_alpha / 2), (1.0, shadow_alpha)] {
+                painter.rect_filled(
+                    doc_rect.expand(expand).translate(Vec2::new(0.0, expand * 0.35)),
+                    0.0,
+                    Color32::from_black_alpha(alpha),
+                );
+            }
             let (dark, texture) = self.checkerboard.get_or_insert_with(|| {
                 (theme.dark, ui.ctx().load_texture(
                     "canvas_checkerboard",
@@ -1402,9 +1489,24 @@ impl CanvasViewState {
         }
 
         if let Some((tool, x0, y0, x1, y1)) = state.shape_drag_preview {
-            if matches!(tool, ToolKind::Line | ToolKind::Rect | ToolKind::Ellipse)
+            if tool == ToolKind::Gradient {
+                self.shape_preview_tex = None;
+                self.paint_gradient_preview(
+                    ui.ctx(),
+                    &painter,
+                    state,
+                    viewport,
+                    doc_rect,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                );
+                paint_shape_preview(&painter, state, viewport, doc_rect, tool, x0, y0, x1, y1);
+            } else if matches!(tool, ToolKind::Line | ToolKind::Rect | ToolKind::Ellipse)
                 && matches!(state.selection, Some(Selection::Region { .. }))
             {
+                self.gradient_preview_tex = None;
                 self.paint_region_clipped_shape_preview(
                     ui.ctx(),
                     &painter,
@@ -1418,10 +1520,12 @@ impl CanvasViewState {
                 );
             } else {
                 self.shape_preview_tex = None;
+                self.gradient_preview_tex = None;
                 paint_shape_preview(&painter, state, viewport, doc_rect, tool, x0, y0, x1, y1);
             }
         } else {
             self.shape_preview_tex = None;
+            self.gradient_preview_tex = None;
         }
 
         if state.show_pixel_grid && state.zoom >= 4.0 {
@@ -1657,7 +1761,8 @@ impl CanvasViewState {
         }
 
         let (mmb_down, mmb_pressed, mmb_released, primary_down, secondary_down, primary_pressed,
-            secondary_pressed, primary_released, secondary_released, shift, alt, scroll_dy) =
+            secondary_pressed, primary_released, secondary_released, shift, alt, ctrl, scroll_dy,
+            zoom_delta) =
             ui.input(|i| {
                 (
                     i.pointer.middle_down(),
@@ -1671,15 +1776,57 @@ impl CanvasViewState {
                     i.pointer.secondary_released(),
                     i.modifiers.shift,
                     i.modifiers.alt,
+                    i.modifiers.ctrl || i.modifiers.command,
                     i.smooth_scroll_delta.y,
+                    i.zoom_delta() as f64,
                 )
             });
 
-        // Smooth wheel zoom toward the pointer. Ignore dy == 0 so a horizontal swipe cannot zoom.
-        if hovered && scroll_dy != 0.0 {
+        // Pinch-to-zoom (trackpad / touch) toward the pointer.
+        if hovered && (zoom_delta - 1.0).abs() > 1e-4 {
+            if let Some(p) = pointer {
+                Self::zoom_at_screen_pos(state, viewport, p, zoom_delta);
+            }
+        } else if hovered && scroll_dy != 0.0 {
+            // Smooth wheel zoom toward the pointer. Ignore dy == 0 so a horizontal swipe cannot zoom.
             if let Some(p) = pointer {
                 let factor = 1.0018_f64.powf(scroll_dy as f64);
                 Self::zoom_at_screen_pos(state, viewport, p, factor);
+            }
+        }
+
+        // Ctrl+Alt+Drag dynamically resizes Brush / Pixel / Eraser on-canvas.
+        let resizable_tool = matches!(state.tool, ToolKind::Brush | ToolKind::Pixel | ToolKind::Eraser);
+        if let Some((origin, start_size)) = self.brush_resize_drag {
+            if primary_down && !primary_released {
+                if let Some(p) = pointer {
+                    let dx = (p.x - origin.x) as f64;
+                    let max_sz = if state.tool == ToolKind::Pixel
+                        || (state.tool == ToolKind::Eraser && state.eraser_pixel_mode)
+                    {
+                        64.0
+                    } else {
+                        256.0
+                    };
+                    let factor = 2.0_f64.powf(dx / 90.0);
+                    state.brush_size =
+                        ((start_size + 3.0) * factor - 3.0).round().clamp(1.0, max_sz);
+                }
+            } else {
+                self.brush_resize_drag = None;
+            }
+            return;
+        }
+        if hovered
+            && ctrl
+            && alt
+            && primary_pressed
+            && resizable_tool
+            && state.active_drag_tool.is_none()
+        {
+            if let Some(p) = pointer {
+                self.brush_resize_drag = Some((p, state.brush_size));
+                return;
             }
         }
 
@@ -1840,6 +1987,184 @@ impl CanvasViewState {
             text_preview_dims,
             outcome,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_gradient_preview(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        state: &AppState,
+        viewport: Rect,
+        doc_rect: Rect,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+    ) {
+        let Some(layer) = state.doc.layers.get(state.doc.active_layer) else {
+            self.gradient_preview_tex = None;
+            return;
+        };
+        if !layer.visible || layer.opacity <= 0.0 {
+            self.gradient_preview_tex = None;
+            return;
+        }
+        let doc_w = state.doc.width as i32;
+        let doc_h = state.doc.height as i32;
+        if doc_w <= 0 || doc_h <= 0 {
+            self.gradient_preview_tex = None;
+            return;
+        }
+
+        let (sel_x0, sel_y0, sel_x1, sel_y1, sel_key, region_mask) = match state.selection.as_ref()
+        {
+            None => (0, 0, doc_w, doc_h, (0u8, 0usize, 0, 0, doc_w, doc_h), None),
+            Some(Selection::Rect(sx, sy, sw, sh)) => {
+                let bx0 = (*sx).clamp(0, doc_w);
+                let by0 = (*sy).clamp(0, doc_h);
+                let bx1 = (*sx + *sw).clamp(0, doc_w);
+                let by1 = (*sy + *sh).clamp(0, doc_h);
+                (bx0, by0, bx1, by1, (1u8, 0usize, *sx, *sy, *sw, *sh), None)
+            }
+            Some(Selection::Region {
+                mask,
+                tight_bbox,
+                width: sel_w,
+                height: sel_h,
+                ..
+            }) => {
+                let Some((sx, sy, sw, sh)) = tight_bbox
+                    .or_else(|| crate::tools::region_tight_bbox(mask, *sel_w, *sel_h))
+                else {
+                    self.gradient_preview_tex = None;
+                    return;
+                };
+                let bx0 = sx.clamp(0, doc_w);
+                let by0 = sy.clamp(0, doc_h);
+                let bx1 = (sx + sw).clamp(0, doc_w);
+                let by1 = (sy + sh).clamp(0, doc_h);
+                (
+                    bx0,
+                    by0,
+                    bx1,
+                    by1,
+                    (2u8, Arc::as_ptr(mask) as usize, sx, sy, sw, sh),
+                    Some(mask),
+                )
+            }
+        };
+
+        let (vd0x, vd0y) = screen_to_doc(state, viewport, viewport.min);
+        let (vd1x, vd1y) = screen_to_doc(state, viewport, viewport.max);
+        let rx0 = sel_x0.max(vd0x.floor() as i32);
+        let ry0 = sel_y0.max(vd0y.floor() as i32);
+        let rx1 = sel_x1.min(vd1x.ceil() as i32);
+        let ry1 = sel_y1.min(vd1y.ceil() as i32);
+        let rw = rx1 - rx0;
+        let rh = ry1 - ry0;
+        if rw <= 0 || rh <= 0 {
+            self.gradient_preview_tex = None;
+            return;
+        }
+
+        let screen_w = (rw as f64 * state.zoom).ceil().max(1.0);
+        let screen_h = (rh as f64 * state.zoom).ceil().max(1.0);
+        let mut tw = (rw as f64).min(screen_w);
+        let mut th = (rh as f64).min(screen_h);
+        let max_side = GRADIENT_PREVIEW_MAX_SIDE as f64;
+        let longest = tw.max(th);
+        if longest > max_side {
+            let scale = max_side / longest;
+            tw *= scale;
+            th *= scale;
+        }
+        let pw = (tw.round() as u32).clamp(1, rw as u32);
+        let ph = (th.round() as u32).clamp(1, rh as u32);
+        let nearest = pw == rw as u32 && ph == rh as u32 && state.zoom >= 1.5;
+
+        let color0 = state.active_paint_color();
+        let secondary = secondary_paint_color(state);
+        let color1 = match state.gradient_mode {
+            GradientColorMode::FgToBg => secondary,
+            GradientColorMode::FgToTransparent => [color0[0], color0[1], color0[2], 0],
+        };
+        let kind = state.gradient_kind;
+        let alpha_lock = layer.alpha_lock;
+        let key = GradientPreviewKey {
+            x0: x0.to_bits(),
+            y0: y0.to_bits(),
+            x1: x1.to_bits(),
+            y1: y1.to_bits(),
+            kind,
+            color0,
+            color1,
+            alpha_lock,
+            active_layer: state.doc.active_layer,
+            doc_revision: if alpha_lock {
+                state.document_visual_revision
+            } else {
+                0
+            },
+            selection_key: sel_key,
+            rect: (rx0, ry0, rw, rh),
+            tex_size: (pw, ph),
+            nearest,
+        };
+
+        let needs_rebuild = self
+            .gradient_preview_tex
+            .as_ref()
+            .is_none_or(|(k, _)| *k != key);
+        if needs_rebuild {
+            let mut pixels = std::mem::take(&mut self.gradient_preview_pixels);
+            pixels.resize((pw as usize) * (ph as usize) * 4, 0);
+            fill_gradient_preview_pixels(
+                &mut pixels,
+                pw,
+                ph,
+                (rx0, ry0, rw, rh),
+                (x0, y0, x1, y1),
+                kind,
+                color0,
+                color1,
+                region_mask.map(|m| m.as_ref()),
+                alpha_lock.then_some(layer),
+            );
+            let img = ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], &pixels);
+            self.gradient_preview_pixels = pixels;
+            let opts = if nearest {
+                TextureOptions::NEAREST
+            } else {
+                TextureOptions::LINEAR
+            };
+            let tex = match self.gradient_preview_tex.take() {
+                Some((_, mut existing)) => {
+                    existing.set(img, opts);
+                    existing
+                }
+                None => ctx.load_texture("wooly_gradient_preview", img, opts),
+            };
+            self.gradient_preview_tex = Some((key, tex));
+        }
+
+        if let Some((key, ref tex)) = self.gradient_preview_tex.as_ref() {
+            let clip = painter.clip_rect().intersect(doc_rect);
+            if !clip.is_positive() {
+                return;
+            }
+            let (px, py, pw_doc, ph_doc) = key.rect;
+            let min = doc_to_screen(state, viewport, px as f64, py as f64);
+            let max = doc_to_screen(state, viewport, (px + pw_doc) as f64, (py + ph_doc) as f64);
+            let op = (layer.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let tint = Color32::from_rgba_premultiplied(op, op, op, op);
+            painter.with_clip_rect(clip).image(
+                tex.id(),
+                Rect::from_min_max(min, max),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                tint,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2413,14 +2738,152 @@ fn paint_shape_preview(
             painter.line_segment([p0, p1], Stroke::new(1.0, Color32::WHITE));
             if state.gradient_kind == GradientKind::Radial {
                 let r_screen = p0.distance(p1);
-                painter.circle_stroke(p0, r_screen, Stroke::new(1.0, Color32::from_white_alpha(160)));
+                painter.circle_stroke(p0, r_screen, Stroke::new(2.0, Color32::from_black_alpha(130)));
+                painter.circle_stroke(p0, r_screen, Stroke::new(1.0, Color32::from_white_alpha(195)));
             }
+            painter.circle_stroke(p0, 6.0, Stroke::new(1.0, Color32::from_black_alpha(180)));
             painter.circle_filled(p0, 5.0, color());
             painter.circle_stroke(p0, 5.0, Stroke::new(1.0, Color32::WHITE));
+            painter.circle_stroke(p1, 6.0, Stroke::new(1.0, Color32::from_black_alpha(180)));
             painter.circle_filled(p1, 5.0, end_col);
             painter.circle_stroke(p1, 5.0, Stroke::new(1.0, Color32::WHITE));
         }
         _ => {}
+    }
+}
+
+#[inline(always)]
+fn div255_preview(v: u32) -> u32 {
+    (v + 128 + ((v + 128) >> 8)) >> 8
+}
+
+#[inline(always)]
+fn straight_to_premul_preview(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
+    if a == 255 {
+        return [r, g, b, 255];
+    }
+    if a == 0 {
+        return [0, 0, 0, 0];
+    }
+    let a32 = a as u32;
+    [
+        div255_preview(r as u32 * a32) as u8,
+        div255_preview(g as u32 * a32) as u8,
+        div255_preview(b as u32 * a32) as u8,
+        a,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_gradient_preview_pixels(
+    pixels: &mut [u8],
+    pw: u32,
+    ph: u32,
+    doc_rect: (i32, i32, i32, i32),
+    endpoints: (f64, f64, f64, f64),
+    kind: GradientKind,
+    color0: [u8; 4],
+    color1: [u8; 4],
+    region_mask: Option<&crate::selection::RegionMask>,
+    alpha_lock_layer: Option<&Layer>,
+) {
+    let (rx0, ry0, rw, rh) = doc_rect;
+    let (x0, y0, x1, y1) = endpoints;
+    let vx = x1 - x0;
+    let vy = y1 - y0;
+    let len2 = vx * vx + vy * vy;
+    let len = len2.sqrt();
+    let constant = len <= 1e-9 || color0 == color1;
+    let src0 = straight_to_premul_preview(color0[0], color0[1], color0[2], color0[3]);
+    let src1 = straight_to_premul_preview(color1[0], color1[1], color1[2], color1[3]);
+    let c0 = [
+        color0[0] as f64,
+        color0[1] as f64,
+        color0[2] as f64,
+        color0[3] as f64,
+    ];
+    let d = [
+        color1[0] as f64 - c0[0],
+        color1[1] as f64 - c0[1],
+        color1[2] as f64 - c0[2],
+        color1[3] as f64 - c0[3],
+    ];
+    let src_at = |t: f64| -> [u8; 4] {
+        let r = (c0[0] + d[0] * t).round().clamp(0.0, 255.0) as u8;
+        let g = (c0[1] + d[1] * t).round().clamp(0.0, 255.0) as u8;
+        let b = (c0[2] + d[2] * t).round().clamp(0.0, 255.0) as u8;
+        let a = (c0[3] + d[3] * t).round().clamp(0.0, 255.0) as u8;
+        if a == 0 {
+            [0; 4]
+        } else {
+            straight_to_premul_preview(r, g, b, a)
+        }
+    };
+    let step_x = rw as f64 / pw as f64;
+    let step_y = rh as f64 / ph as f64;
+    let pw_usize = pw as usize;
+    let max_doc_x = (rx0 + rw - 1).max(0);
+    let max_doc_y = (ry0 + rh - 1).max(0);
+    for iy in 0..ph as usize {
+        let py = ry0 as f64 + (iy as f64 + 0.5) * step_y;
+        let doc_y = (py.floor() as i32).clamp(0, max_doc_y) as u32;
+        let row_term = (py - y0) * vy;
+        let dy = py - y0;
+        let row_dy2 = dy * dy;
+        let row_off = iy * pw_usize * 4;
+        for ix in 0..pw_usize {
+            let px = rx0 as f64 + (ix as f64 + 0.5) * step_x;
+            let doc_x = (px.floor() as i32).clamp(0, max_doc_x) as u32;
+            let out_off = row_off + ix * 4;
+            if let Some(mask) = region_mask {
+                if mask.get(doc_x as usize, doc_y as usize) == 0 {
+                    pixels[out_off..out_off + 4].fill(0);
+                    continue;
+                }
+            }
+            let mut src = if constant {
+                src0
+            } else {
+                match kind {
+                    GradientKind::Linear => {
+                        let num = (px - x0) * vx + row_term;
+                        if num <= 0.0 {
+                            src0
+                        } else if num >= len2 {
+                            src1
+                        } else {
+                            src_at(num / len2)
+                        }
+                    }
+                    GradientKind::Radial => {
+                        let dx = px - x0;
+                        let d2 = dx * dx + row_dy2;
+                        if d2 <= 0.0 {
+                            src0
+                        } else if d2 >= len2 {
+                            src1
+                        } else {
+                            src_at(d2.sqrt() / len)
+                        }
+                    }
+                }
+            };
+            if let Some(layer) = alpha_lock_layer {
+                let dst_a = layer.pixel_premul(doc_x, doc_y)[3];
+                if dst_a == 0 {
+                    src = [0; 4];
+                } else if dst_a < 255 && src[3] > 0 {
+                    let da = dst_a as u32;
+                    src = [
+                        div255_preview(src[0] as u32 * da) as u8,
+                        div255_preview(src[1] as u32 * da) as u8,
+                        div255_preview(src[2] as u32 * da) as u8,
+                        div255_preview(src[3] as u32 * da) as u8,
+                    ];
+                }
+            }
+            pixels[out_off..out_off + 4].copy_from_slice(&src);
+        }
     }
 }
 
@@ -2858,18 +3321,25 @@ fn paint_tool_cursor_icon(
     atlas: &mut IconAtlas,
     tool: ToolKind,
     pos: Pos2,
-    cache: &mut Option<(ToolKind, egui::TextureId, Vec2, (i32, i32))>,
+    cache: &mut Option<(ToolKind, egui::TextureId, Vec2, (f32, f32))>,
 ) {
     let (tex_id, size, (hx, hy)) = match *cache {
         Some((cached_tool, id, size, hotspot)) if cached_tool == tool => (id, size, hotspot),
         _ => {
             let (tex, hotspot) = atlas.cursor_texture(ctx, tool);
-            let entry = (tool, tex.id(), tex.resolution_vec2(), hotspot);
+            let entry = (
+                tool,
+                tex.id(),
+                Vec2::splat(crate::assets_embed::CURSOR_LOGICAL_PX),
+                hotspot,
+            );
             *cache = Some(entry);
             (entry.1, entry.2, entry.3)
         }
     };
-    let min = Pos2::new((pos.x - hx as f32).round(), (pos.y - hy as f32).round());
+    let ppp = ctx.pixels_per_point().max(1.0);
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let min = Pos2::new(snap(pos.x - hx), snap(pos.y - hy));
     let rect = Rect::from_min_size(min, size);
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
@@ -2884,14 +3354,18 @@ fn paint_tool_cursor_icon(
 }
 
 /// Hardware OS cursor overrides for grabbing/panning or floating transform resize/rotate handles.
-/// Returns `None` when the custom white-haloed Lucide tool cursor should be drawn instead.
+/// Returns `None` when the custom tool cursor should be drawn instead.
 fn hardware_override_cursor(
     state: &AppState,
     panning: bool,
+    space_held: bool,
     pointer_doc: Option<(f64, f64)>,
 ) -> Option<CursorIcon> {
     if panning {
         return Some(CursorIcon::Grabbing);
+    }
+    if space_held && state.active_drag_tool.is_none() {
+        return Some(CursorIcon::Grab);
     }
     if state.tool == ToolKind::Move {
         let (x, y) = pointer_doc?;
@@ -3186,8 +3660,8 @@ fn paint_brush_size_preview(
     )).with_clip_rect(viewport);
     if tool == ToolKind::Brush || (tool == ToolKind::Eraser && !state.eraser_pixel_mode) {
         let r = (state.brush_size * 0.5 * state.zoom).max(1.0) as f32;
-        painter.circle_stroke(screen_pos, r, Stroke::new(1.5, Color32::from_black_alpha(190)));
-        painter.circle_stroke(screen_pos, r, Stroke::new(1.0, Color32::from_white_alpha(230)));
+        painter.circle_stroke(screen_pos, r, Stroke::new(2.2, Color32::from_black_alpha(185)));
+        painter.circle_stroke(screen_pos, r, Stroke::new(1.0, Color32::from_white_alpha(240)));
     } else if tool == ToolKind::Pixel || (tool == ToolKind::Eraser && state.eraser_pixel_mode) {
         let doc = screen_to_doc(state, viewport, screen_pos);
         let s = (state.brush_size.floor() as i32).max(1);
@@ -3861,14 +4335,121 @@ fn drag_brush(state: &mut AppState, tool: ToolKind, doc: (f64, f64)) {
     state.last_doc_pos = Some((sx, sy));
 }
 
-fn sample_eyedropper(state: &mut AppState, doc: (f64, f64), outcome: &mut CanvasOutcome) {
+fn paint_brush_size_badge(
+    ctx: &egui::Context,
+    theme: &ThemeColors,
+    brush_size: f64,
+    anchor: Pos2,
+) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("wooly_brush_size_badge"),
+    ));
+    let label = format!("{} px", brush_size.round() as i32);
+    let galley = painter.layout_no_wrap(label, egui::FontId::monospace(11.0), theme.text_primary);
+    let pad = Vec2::new(7.0, 3.0);
+    let size = galley.size() + pad * 2.0;
+    let min = Pos2::new(anchor.x + 14.0, anchor.y - size.y - 10.0);
+    let rect = Rect::from_min_size(min, size);
+    painter.rect_filled(rect, 6.0, theme.bg_surface);
+    painter.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, theme.border_strong),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, theme.text_primary);
+}
+
+fn paint_eyedropper_loupe(
+    ctx: &egui::Context,
+    theme: &ThemeColors,
+    cursor: Pos2,
+    viewport: Rect,
+    sampled: [u8; 4],
+    current_fg: [u8; 4],
+) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("wooly_eyedropper_loupe"),
+    ));
+    let hex = if sampled[3] == 255 {
+        format!("#{:02X}{:02X}{:02X}", sampled[0], sampled[1], sampled[2])
+    } else {
+        format!(
+            "#{:02X}{:02X}{:02X}{:02X}",
+            sampled[0], sampled[1], sampled[2], sampled[3]
+        )
+    };
+    let galley = painter.layout_no_wrap(hex, egui::FontId::monospace(11.0), theme.text_primary);
+    let swatch_w: f32 = 24.0;
+    let swatch_h: f32 = 14.0;
+    let pad = Vec2::new(7.0, 5.0);
+    let gap = 6.0;
+    let size = Vec2::new(
+        pad.x * 2.0 + swatch_w + gap + galley.size().x,
+        pad.y * 2.0 + swatch_h.max(galley.size().y),
+    );
+    let mut min = Pos2::new(cursor.x + 16.0, cursor.y - size.y - 12.0);
+    if min.x + size.x > viewport.right() - 4.0 {
+        min.x = (cursor.x - size.x - 16.0).max(viewport.left() + 4.0);
+    }
+    if min.y < viewport.top() + 4.0 {
+        min.y = (cursor.y + 18.0).min(viewport.bottom() - size.y - 4.0);
+    }
+    let rect = Rect::from_min_size(min, size);
+    painter.rect_filled(rect, 6.0, theme.bg_surface);
+    painter.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, theme.border_strong),
+        StrokeKind::Inside,
+    );
+    let sw_y = rect.center().y - swatch_h * 0.5;
+    let left_sw = Rect::from_min_size(Pos2::new(rect.left() + pad.x, sw_y), Vec2::new(swatch_w * 0.5, swatch_h));
+    let right_sw = Rect::from_min_size(Pos2::new(left_sw.right(), sw_y), Vec2::new(swatch_w * 0.5, swatch_h));
+    let full_sw = left_sw.union(right_sw);
+    painter.rect_filled(full_sw, 3.0, Color32::from_gray(205));
+    if sampled[3] < 255 || current_fg[3] < 255 {
+        let cell_w = full_sw.width() / 4.0;
+        let cell_h = full_sw.height() / 2.0;
+        for row in 0..2 {
+            for col in 0..4 {
+                if (row + col) % 2 == 1 {
+                    let c = Rect::from_min_size(
+                        Pos2::new(full_sw.left() + col as f32 * cell_w, full_sw.top() + row as f32 * cell_h),
+                        Vec2::new(cell_w, cell_h),
+                    );
+                    painter.rect_filled(c, 0.0, Color32::from_gray(135));
+                }
+            }
+        }
+    }
+    painter.rect_filled(
+        left_sw,
+        egui::CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 },
+        rgba_to_color32(sampled),
+    );
+    painter.rect_filled(
+        right_sw,
+        egui::CornerRadius { nw: 0, sw: 0, ne: 3, se: 3 },
+        rgba_to_color32(current_fg),
+    );
+    painter.rect_stroke(full_sw, 3.0, Stroke::new(1.0, theme.border_strong), StrokeKind::Inside);
+    painter.galley(
+        Pos2::new(full_sw.right() + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme.text_primary,
+    );
+}
+
+fn peek_eyedropper_color(state: &mut AppState, doc: (f64, f64)) -> Option<[u8; 4]> {
     let x = doc.0.floor() as i32;
     let y = doc.1.floor() as i32;
-    // Bounds check BEFORE compositing.
     if x < 0 || y < 0 || x >= state.doc.width as i32 || y >= state.doc.height as i32 {
-        return;
+        return None;
     }
-    let straight = if state.eyedropper_sample_all_layers {
+    if state.eyedropper_sample_all_layers {
         ensure_composite_cache(state);
         sample_composite_premul(
             &state.composite_cache_premul,
@@ -3894,8 +4475,11 @@ fn sample_eyedropper(state: &mut AppState, doc: (f64, f64), outcome: &mut Canvas
                 ]
             }
         })
-    };
-    let Some(straight) = straight else {
+    }
+}
+
+fn sample_eyedropper(state: &mut AppState, doc: (f64, f64), outcome: &mut CanvasOutcome) {
+    let Some(straight) = peek_eyedropper_color(state, doc) else {
         return;
     };
     if state.pointer_drag_button == 3 {
@@ -8101,6 +8685,65 @@ mod b5_tests {
                 .all(|(pos, res, ..)| *pos == Some([0, 0]) && *res == [12, 12]),
             "full refresh must not upload stale float restore strips"
         );
+    }
+
+    #[test]
+    fn gradient_preview_matches_committed_pixels_and_respects_selection_and_alpha_lock() {
+        let w = 24u32;
+        let h = 16u32;
+        let c0 = [230, 50, 40, 255];
+        let c1 = [30, 120, 240, 180];
+        let sel = Selection::from_ellipse(4.0, 2.0, 20.0, 14.0, w, h).expect("ellipse sel");
+        let mask = match &sel {
+            Selection::Region { mask, .. } => mask.as_ref(),
+            _ => panic!("expected region selection"),
+        };
+
+        for kind in [GradientKind::Linear, GradientKind::Radial] {
+            let mut layer = Layer::new(w, h, "ref");
+            layer.pixels.fill(0);
+            draw_gradient(&mut layer, 3.0, 4.0, 19.0, 12.0, kind, c0, c1, Some(&sel), false);
+            let mut expected = vec![0u8; (w * h * 4) as usize];
+            layer.pixels.read_into(0, &mut expected);
+
+            let mut preview = vec![0u8; (w * h * 4) as usize];
+            fill_gradient_preview_pixels(
+                &mut preview,
+                w,
+                h,
+                (0, 0, w as i32, h as i32),
+                (3.0, 4.0, 19.0, 12.0),
+                kind,
+                c0,
+                c1,
+                Some(mask),
+                None,
+            );
+            assert_eq!(preview, expected, "preview mismatch for {kind:?}");
+        }
+
+        // Alpha lock zeroes preview where layer alpha is 0.
+        let mut alpha_layer = Layer::new(8, 8, "al");
+        alpha_layer.pixels.fill(0);
+        let idx = alpha_layer.idx(4, 4);
+        alpha_layer.pixels[idx..idx + 4].copy_from_slice(&[10, 20, 30, 255]);
+        let mut preview = vec![0u8; 8 * 8 * 4];
+        fill_gradient_preview_pixels(
+            &mut preview,
+            8,
+            8,
+            (0, 0, 8, 8),
+            (0.0, 0.0, 7.0, 0.0),
+            GradientKind::Linear,
+            c0,
+            c1,
+            None,
+            Some(&alpha_layer),
+        );
+        assert_eq!(&preview[0..4], &[0, 0, 0, 0]);
+        let center_off = (4 * 8 + 4) * 4;
+        assert_eq!(preview[center_off + 3], preview[center_off + 3].max(1));
+        assert!(preview[center_off + 3] > 0);
     }
 
 }
