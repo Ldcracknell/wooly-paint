@@ -3,6 +3,7 @@ pub mod filters;
 mod history;
 pub mod layer;
 pub mod pixels;
+pub mod psd;
 
 pub use composite::{
     blend_layer_premul, composite_layers, composite_layers_from_below_into,
@@ -458,6 +459,14 @@ impl Document {
 
     pub fn save_ora(&self, path: &Path) -> Result<()> {
         atomic_write_with(path, |tmp| write_ora_archive(self, tmp, true))
+    }
+
+    pub fn save_psd(&self, path: &Path) -> Result<()> {
+        atomic_write_with(path, |tmp| psd::write_psd_file(self, tmp))
+    }
+
+    pub fn load_psd(path: &Path) -> Result<Self> {
+        psd::load_psd(path)
     }
 
     /// Save an ORA archive without the merged image and thumbnail (recovery autosave).

@@ -59,6 +59,27 @@ impl BlendMode {
             .find(|m| m.ora_composite_op() == s)
             .unwrap_or(Self::Normal)
     }
+
+    pub fn psd_key(self) -> [u8; 4] {
+        match self {
+            BlendMode::Normal => *b"norm",
+            BlendMode::Multiply => *b"mul ",
+            BlendMode::Screen => *b"scrn",
+            BlendMode::Overlay => *b"over",
+            BlendMode::Darken => *b"dark",
+            BlendMode::Lighten => *b"lite",
+            BlendMode::SoftLight => *b"sLit",
+            BlendMode::Difference => *b"diff",
+            BlendMode::Add => *b"lddg",
+        }
+    }
+
+    pub fn from_psd_key(key: [u8; 4]) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.psd_key() == key)
+            .unwrap_or(Self::Normal)
+    }
 }
 
 /// Premultiplied RGBA8, `width * height * 4` bytes stored as shared 64×64 tiles.

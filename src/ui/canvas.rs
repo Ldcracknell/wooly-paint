@@ -2012,7 +2012,7 @@ impl CanvasViewState {
         }
         let doc_w = state.doc.width as i32;
         let doc_h = state.doc.height as i32;
-        if doc_w <= 0 || doc_h <= 0 {
+        if doc_w <= 0 || doc_h <= 0 || (x1 - x0).hypot(y1 - y0) * state.zoom < 1.0 {
             self.gradient_preview_tex = None;
             return;
         }

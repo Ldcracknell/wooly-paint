@@ -59,6 +59,8 @@ enum LiveFilterSpec {
     BrightnessContrast { brightness: f32, contrast: f32 },
     HueSaturation { hue: f32, saturation: f32, lightness: f32 },
     GaussianBlur { radius: f32 },
+    Levels(crate::document::filters::LevelsParams),
+    Curves(([u8; 256], [u8; 256], [u8; 256])),
 }
 
 const LIVE_FILTER_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(16);
@@ -1716,11 +1718,11 @@ impl WoolyApp {
             .state
             .tab_doc(tab_id)
             .is_some_and(|d| d.layers.len() > 1);
-        let is_ora = path
+        let preserves_layers = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ora"));
-        is_multi_layer && !is_ora
+            .is_some_and(|e| e.eq_ignore_ascii_case("ora") || e.eq_ignore_ascii_case("psd"));
+        is_multi_layer && !preserves_layers
     }
 
     fn handle_save_path_picked(
@@ -1999,6 +2001,12 @@ impl WoolyApp {
             self.handle_top_bar_action(ctx, TopBarAction::InvertSelection);
         } else if consume(egui::Key::I, egui::Modifiers::COMMAND) {
             self.handle_top_bar_action(ctx, TopBarAction::FilterInvert);
+        }
+        if consume(egui::Key::L, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::FilterLevels);
+        }
+        if consume(egui::Key::M, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::FilterCurves);
         }
         if consume(egui::Key::A, egui::Modifiers::COMMAND) && !shift {
             self.handle_top_bar_action(ctx, TopBarAction::SelectAll);
@@ -2385,6 +2393,25 @@ impl WoolyApp {
                     last_applied: 0.0,
                 });
             }
+            TopBarAction::FilterLevels => {
+                let hist = self.active_layer_histogram();
+                self.open_live_filter(ModalDialog::Levels {
+                    channel: crate::document::filters::ToneChannel::Rgb,
+                    params: crate::document::filters::LevelsParams::default(),
+                    last_applied: crate::document::filters::LevelsParams::default(),
+                    histogram: hist,
+                });
+            }
+            TopBarAction::FilterCurves => {
+                let hist = self.active_layer_histogram();
+                self.open_live_filter(ModalDialog::Curves {
+                    channel: crate::document::filters::ToneChannel::Rgb,
+                    params: crate::document::filters::CurvesParams::default(),
+                    last_applied: crate::document::filters::CurvesParams::default(),
+                    histogram: hist,
+                    active_point: None,
+                });
+            }
             TopBarAction::TogglePixelGrid => {
                 self.state.show_pixel_grid = !self.state.show_pixel_grid;
                 settings::persist(&self.state);
@@ -2584,6 +2611,22 @@ impl WoolyApp {
         } else {
             self.state.undo_snapshot = None;
         }
+    }
+
+    fn active_layer_histogram(&self) -> std::sync::Arc<crate::document::filters::Histogram> {
+        let hist = self
+            .state
+            .doc
+            .layers
+            .get(self.state.doc.active_layer)
+            .map(|layer| {
+                crate::document::filters::compute_histogram(
+                    &layer.pixels,
+                    self.state.selection.as_ref(),
+                )
+            })
+            .unwrap_or_default();
+        std::sync::Arc::new(hist)
     }
 
     fn open_live_filter(&mut self, modal: ModalDialog) {
@@ -3677,6 +3720,42 @@ impl WoolyApp {
                         crate::document::filters::gaussian_blur_from(
                             src, dst, alpha_lock, radius, clip,
                         )
+                    },
+                );
+            }
+            DialogOutcome::PreviewLevels(params) => {
+                self.preview_live_filter(
+                    ctx,
+                    LiveFilterSpec::Levels(params),
+                    move |src, dst, _alpha_lock, clip| {
+                        crate::document::filters::adjust_levels_from(src, dst, &params, clip)
+                    },
+                );
+            }
+            DialogOutcome::ApplyLevels(params) => {
+                self.commit_live_filter(
+                    LiveFilterSpec::Levels(params),
+                    |src, dst, _alpha_lock, clip| {
+                        crate::document::filters::adjust_levels_from(src, dst, &params, clip)
+                    },
+                );
+            }
+            DialogOutcome::PreviewCurves(params) => {
+                let luts = params.combined_luts();
+                self.preview_live_filter(
+                    ctx,
+                    LiveFilterSpec::Curves(luts),
+                    move |src, dst, _alpha_lock, clip| {
+                        crate::document::filters::adjust_curves_from(src, dst, &params, clip)
+                    },
+                );
+            }
+            DialogOutcome::ApplyCurves(params) => {
+                let luts = params.combined_luts();
+                self.commit_live_filter(
+                    LiveFilterSpec::Curves(luts),
+                    |src, dst, _alpha_lock, clip| {
+                        crate::document::filters::adjust_curves_from(src, dst, &params, clip)
                     },
                 );
             }
@@ -5586,13 +5665,15 @@ mod visual_tests {
         app.undo();
         assert_eq!(app.state.doc.layers.len(), before_layers);
 
-        // Flatten warning triggers on SavePathPicked with non-.ora for multi-layer doc, not .ora.
+        // Flatten warning triggers on SavePathPicked with non-layered format, not .ora or .psd.
         let tab_id = app.state.active_tab_id;
         app.state.doc.layers[1].name = "Top".into();
         let png_path = PathBuf::from("/tmp/wooly_test_flat.png");
         let ora_path = PathBuf::from("/tmp/wooly_test_flat.ora");
+        let psd_path = PathBuf::from("/tmp/wooly_test_flat.psd");
         assert!(app.should_warn_flatten_save(tab_id, &png_path));
         assert!(!app.should_warn_flatten_save(tab_id, &ora_path));
+        assert!(!app.should_warn_flatten_save(tab_id, &psd_path));
         app.handle_save_path_picked(&ctx, tab_id, png_path, false, false);
         assert!(matches!(app.modal, Some(ModalDialog::FlattenSaveWarning { .. })));
         app.handle_dialog_outcome(&ctx, DialogOutcome::Closed);
@@ -9995,7 +10076,7 @@ mod visual_tests {
         let p_end = canvas_doc_to_screen(harness.state(), 280.0, 120.0);
         let sample_px = canvas_doc_to_screen(harness.state(), 200.0, 60.0);
 
-        // Press and hold LMB, drag to p_mid.
+        // Press and hold LMB at p_start without dragging yet: canvas must NOT flash solid FG.
         harness.input_mut().events.push(egui::Event::PointerMoved(p_start));
         harness.input_mut().events.push(egui::Event::PointerButton {
             pos: p_start,
@@ -10004,6 +10085,17 @@ mod visual_tests {
             modifiers: egui::Modifiers::NONE,
         });
         harness.step();
+        let sx = sample_px.x.round() as u32;
+        let sy = sample_px.y.round() as u32;
+        let px_before = before_shot.get_pixel(sx, sy).0;
+        let press_shot = harness.render().expect("render gradient initial press");
+        assert_eq!(
+            press_shot.get_pixel(sx, sy).0,
+            px_before,
+            "initial gradient press before dragging must not flash the canvas solid FG"
+        );
+
+        // Now drag to p_mid while holding LMB.
         harness.hover_at(p_mid);
         harness.run_steps(2);
 
@@ -10016,9 +10108,6 @@ mod visual_tests {
         let mid_shot = harness.render().expect("render linear gradient mid drag");
         assert_frame(&mid_shot);
         save_png(&mid_shot, "wooly_qa_gradient_linear_a.png");
-        let sx = sample_px.x.round() as u32;
-        let sy = sample_px.y.round() as u32;
-        let px_before = before_shot.get_pixel(sx, sy).0;
         let px_mid = mid_shot.get_pixel(sx, sy).0;
         assert_ne!(px_mid, px_before, "live gradient preview must visibly paint canvas");
         assert!(
@@ -10078,6 +10167,110 @@ mod visual_tests {
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         });
+        harness.run_steps(2);
+    }
+
+    #[test]
+    fn qa_levels_curves_and_compact_resize_dialogs() {
+        let _guard = lock_visual_tests();
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+
+        // 1. Levels dialog with histogram + Auto levels + live preview + Apply.
+        let ctx_clone = harness.ctx.clone();
+        harness
+            .state_mut()
+            .handle_top_bar_action(&ctx_clone, TopBarAction::FilterLevels);
+        harness.run_steps(3);
+        let auto_pos = harness.get_by_label("Auto").rect().center();
+        pointer_click(&mut harness, auto_pos);
+        for _ in 0..30 {
+            if harness.state().live_filter_preview_applied {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        let levels_shot = harness.render().expect("render Levels dialog");
+        assert_frame(&levels_shot);
+        save_png(&levels_shot, "wooly_qa_levels.png");
+        let cancel_pos = harness.get_by_label("Cancel").rect().center();
+        pointer_click(&mut harness, cancel_pos);
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_none());
+
+        // 2. Curves dialog with histogram + S-Curve preset + live preview + Apply.
+        let ctx_clone = harness.ctx.clone();
+        harness
+            .state_mut()
+            .handle_top_bar_action(&ctx_clone, TopBarAction::FilterCurves);
+        harness.run_steps(3);
+        let s_curve_pos = harness.get_by_label("S-Curve").rect().center();
+        pointer_click(&mut harness, s_curve_pos);
+        for _ in 0..30 {
+            if harness.state().live_filter_preview_applied {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        assert!(harness.state().live_filter_preview_applied);
+        let curves_shot = harness.render().expect("render Curves dialog");
+        assert_frame(&curves_shot);
+        save_png(&curves_shot, "wooly_qa_curves.png");
+        let apply_pos = harness.get_by_label("Apply").rect().center();
+        pointer_click(&mut harness, apply_pos);
+        harness.run_steps(2);
+        assert!(harness.state().modal.is_none());
+        assert!(harness.state().state.history.can_undo());
+
+        // 3. Compact Resize Canvas dialog + Presets dropdown (1080p preset).
+        let ctx_clone = harness.ctx.clone();
+        harness
+            .state_mut()
+            .handle_top_bar_action(&ctx_clone, TopBarAction::ResizeCanvas);
+        harness.run_steps(3);
+        let resize_shot = harness.render().expect("render compact Resize Canvas");
+        assert_frame(&resize_shot);
+        save_png(&resize_shot, "wooly_qa_resize_compact.png");
+        let presets_pos = harness.get_by_value("Presets").rect().center();
+        pointer_click(&mut harness, presets_pos);
+        harness.run_steps(2);
+        let presets_open_shot = harness.render().expect("render Resize Canvas presets open");
+        assert_frame(&presets_open_shot);
+        save_png(&presets_open_shot, "wooly_qa_resize_presets_open.png");
+        let p1080_pos = harness
+            .get_by_label("1920 × 1080  (1080p)")
+            .rect()
+            .center();
+        pointer_click(&mut harness, p1080_pos);
+        harness.run_steps(2);
+        match harness.state().modal {
+            Some(ModalDialog::ResizeCanvas { width, height, .. }) => {
+                assert_eq!((width, height), (1920, 1080));
+            }
+            _ => panic!("expected ResizeCanvas modal with 1920x1080 preset"),
+        }
+        let cancel_pos = harness.get_by_label("Cancel").rect().center();
+        pointer_click(&mut harness, cancel_pos);
+        harness.run_steps(2);
+
+        // 4. Compact Export Image dialog with PSD option.
+        let ctx_clone = harness.ctx.clone();
+        harness
+            .state_mut()
+            .handle_top_bar_action(&ctx_clone, TopBarAction::Export);
+        harness.run_steps(3);
+        let psd_pos = harness.get_by_label("PSD").rect().center();
+        pointer_click(&mut harness, psd_pos);
+        harness.run_steps(2);
+        let export_shot = harness.render().expect("render Export dialog with PSD");
+        assert_frame(&export_shot);
+        save_png(&export_shot, "wooly_qa_export_psd.png");
+        let cancel_pos = harness.get_by_label("Cancel").rect().center();
+        pointer_click(&mut harness, cancel_pos);
         harness.run_steps(2);
     }
 }

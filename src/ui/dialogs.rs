@@ -3,6 +3,9 @@
 use super::theme::ThemeColors;
 use super::widgets::{self, segmented_control};
 use crate::assets_embed::{IconAtlas, UiIcon};
+use crate::document::filters::{
+    curve_points_to_lut, CurvesParams, Histogram, LevelsParams, ToneChannel,
+};
 use crate::document::{straight_to_premul, Document, ScaleFilter};
 use crate::state::AppState;
 use crate::tools::ToolKind;
@@ -10,6 +13,7 @@ use crate::updater::{self, UpdateInfo};
 use egui::{Align2, Color32, CornerRadius, Frame, Id, Key, Order, Sense, Stroke, Ui, Vec2};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const TOOLS: [ToolKind; 19] = ToolKind::ALL;
 const TOOL_COUNT: usize = TOOLS.len();
@@ -22,15 +26,17 @@ pub enum ExportFormat {
     WebP,
     Bmp,
     Gif,
+    Psd,
 }
 
 impl ExportFormat {
-    pub const ALL: [ExportFormat; 5] = [
+    pub const ALL: [ExportFormat; 6] = [
         Self::Png,
         Self::Jpeg,
         Self::WebP,
         Self::Bmp,
         Self::Gif,
+        Self::Psd,
     ];
 
     pub fn label(self) -> &'static str {
@@ -40,6 +46,7 @@ impl ExportFormat {
             Self::WebP => "WebP",
             Self::Bmp => "BMP",
             Self::Gif => "GIF",
+            Self::Psd => "PSD",
         }
     }
 
@@ -50,11 +57,12 @@ impl ExportFormat {
             Self::WebP => "webp",
             Self::Bmp => "bmp",
             Self::Gif => "gif",
+            Self::Psd => "psd",
         }
     }
 
     pub fn is_lossless(self) -> bool {
-        matches!(self, Self::Png | Self::WebP | Self::Bmp)
+        matches!(self, Self::Png | Self::WebP | Self::Bmp | Self::Psd)
     }
 }
 
@@ -225,6 +233,19 @@ pub enum ModalDialog {
         radius: f32,
         last_applied: f32,
     },
+    Levels {
+        channel: ToneChannel,
+        params: LevelsParams,
+        last_applied: LevelsParams,
+        histogram: Arc<Histogram>,
+    },
+    Curves {
+        channel: ToneChannel,
+        params: CurvesParams,
+        last_applied: CurvesParams,
+        histogram: Arc<Histogram>,
+        active_point: Option<usize>,
+    },
     CrashRecovery {
         entries: Vec<(u64, String, Option<PathBuf>)>,
     },
@@ -341,6 +362,10 @@ pub enum DialogOutcome {
     ApplyGaussianBlur {
         radius: f32,
     },
+    PreviewLevels(LevelsParams),
+    ApplyLevels(LevelsParams),
+    PreviewCurves(CurvesParams),
+    ApplyCurves(CurvesParams),
     CancelLiveFilter,
     RecoverTabs,
     DiscardRecovery,
@@ -356,6 +381,8 @@ pub(crate) fn is_live_filter_modal(modal: &ModalDialog) -> bool {
         ModalDialog::BrightnessContrast { .. }
             | ModalDialog::HueSaturation { .. }
             | ModalDialog::GaussianBlur { .. }
+            | ModalDialog::Levels { .. }
+            | ModalDialog::Curves { .. }
     )
 }
 
@@ -428,6 +455,8 @@ pub fn show_modal_dialog_with_options(
             | ModalDialog::BrightnessContrast { .. }
             | ModalDialog::HueSaturation { .. }
             | ModalDialog::GaussianBlur { .. }
+            | ModalDialog::Levels { .. }
+            | ModalDialog::Curves { .. }
             | ModalDialog::OverwriteConfirm { .. }
     ) {
         let frame = ctx.cumulative_frame_nr();
@@ -444,22 +473,33 @@ pub fn show_modal_dialog_with_options(
 
     let mut outcome = DialogOutcome::KeepOpen;
     let min_width = match modal {
-        ModalDialog::ManagePalettes { .. } => 560.0,
+        ModalDialog::ManagePalettes { .. } => 540.0,
         ModalDialog::Keybinds { .. } => 440.0,
-        ModalDialog::OversizePaste { .. } | ModalDialog::UnsavedChanges { .. } => 400.0,
-        ModalDialog::FlattenSaveWarning { .. } | ModalDialog::OverwriteConfirm { .. } => 440.0,
+        ModalDialog::FlattenSaveWarning { .. } => 430.0,
+        ModalDialog::OverwriteConfirm { .. } => 390.0,
+        ModalDialog::OversizePaste { .. } => 380.0,
+        ModalDialog::UnsavedChanges { .. } => 370.0,
+        ModalDialog::CrashRecovery { .. } => 360.0,
+        ModalDialog::Levels { .. } | ModalDialog::Curves { .. } => 340.0,
         ModalDialog::BrightnessContrast { .. }
         | ModalDialog::HueSaturation { .. }
         | ModalDialog::GaussianBlur { .. } => 332.0,
-        _ => 360.0,
+        ModalDialog::ScaleImage { .. } => 324.0,
+        ModalDialog::ExportImage { .. } => 320.0,
+        ModalDialog::DeleteLayerConfirm { .. }
+        | ModalDialog::Alert { .. }
+        | ModalDialog::Update(_) => 320.0,
+        ModalDialog::ResizeCanvas { .. } => 308.0,
+        ModalDialog::NewDocument { .. } => 300.0,
+        ModalDialog::NewPalette { .. } => 290.0,
     };
 
-    let window_id = Id::unique("wooly_modal_dialog");
+    let window_id = Id::unique(("wooly_modal_dialog", modal_id));
     let mut window = egui::Window::new(modal_id)
         .id(window_id)
         .title_bar(false)
         .collapsible(false)
-        .resizable(false)
+        .auto_sized()
         .order(Order::Foreground)
         .frame(
             Frame::new()
@@ -486,6 +526,7 @@ pub fn show_modal_dialog_with_options(
 
     window.show(ctx, |ui| {
         ui.set_min_width(min_width);
+        ui.set_max_width(min_width);
         outcome = match modal {
             ModalDialog::NewDocument {
                 width,
@@ -607,6 +648,40 @@ pub fn show_modal_dialog_with_options(
                 live_filter_comparing,
                 just_opened,
             ),
+            ModalDialog::Levels {
+                channel,
+                params,
+                last_applied,
+                histogram,
+            } => show_levels(
+                ui,
+                ctx,
+                theme,
+                channel,
+                params,
+                last_applied,
+                histogram,
+                live_filter_comparing,
+                just_opened,
+            ),
+            ModalDialog::Curves {
+                channel,
+                params,
+                last_applied,
+                histogram,
+                active_point,
+            } => show_curves(
+                ui,
+                ctx,
+                theme,
+                channel,
+                params,
+                last_applied,
+                histogram,
+                active_point,
+                live_filter_comparing,
+                just_opened,
+            ),
             ModalDialog::CrashRecovery { entries } => show_crash_recovery(ui, theme, entries),
             ModalDialog::OverwriteConfirm { path, pending } => {
                 show_overwrite_confirm(ui, ctx, theme, path, pending, just_opened)
@@ -702,6 +777,8 @@ fn modal_window_id(modal: &ModalDialog) -> &'static str {
         ModalDialog::BrightnessContrast { .. } => "Brightness / Contrast",
         ModalDialog::HueSaturation { .. } => "Hue / Saturation",
         ModalDialog::GaussianBlur { .. } => "Gaussian Blur",
+        ModalDialog::Levels { .. } => "Levels",
+        ModalDialog::Curves { .. } => "Curves",
         ModalDialog::CrashRecovery { .. } => "Crash recovery",
         ModalDialog::OverwriteConfirm { .. } => "Replace file",
     }
@@ -778,6 +855,12 @@ fn enter_pressed(ctx: &egui::Context, just_opened: bool) -> bool {
     ctx.input(|i| i.key_pressed(Key::Enter))
 }
 
+fn right_aligned_row(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_contents);
+    });
+}
+
 fn confirm_cancel_row(
     ui: &mut Ui,
     ctx: &egui::Context,
@@ -788,7 +871,7 @@ fn confirm_cancel_row(
     make_outcome: impl FnOnce() -> DialogOutcome,
 ) -> DialogOutcome {
     let mut outcome = DialogOutcome::KeepOpen;
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    right_aligned_row(ui, |ui| {
         if darkline_button(ui, theme, confirm_label, kind) || enter_pressed(ctx, just_opened) {
             outcome = make_outcome();
         }
@@ -829,15 +912,63 @@ fn show_fill_mode(ui: &mut Ui, theme: &ThemeColors, fill: &mut CanvasFillMode) {
     *fill = fill_mode_from_index(idx);
 }
 
-fn dim_row(ui: &mut Ui, theme: &ThemeColors, label: &str, value: &mut i32) {
+const CANVAS_SIZE_PRESETS: &[(&str, i32, i32)] = &[
+    ("1920 × 1080  (1080p)", 1920, 1080),
+    ("1280 × 720  (720p)", 1280, 720),
+    ("2560 × 1440  (1440p)", 2560, 1440),
+    ("3840 × 2160  (4K)", 3840, 2160),
+    ("1080 × 1080  (Square)", 1080, 1080),
+    ("1080 × 1920  (Portrait)", 1080, 1920),
+    ("1024 × 1024", 1024, 1024),
+    ("800 × 600", 800, 600),
+    ("512 × 512", 512, 512),
+    ("256 × 256", 256, 256),
+    ("64 × 64  (Pixel Art)", 64, 64),
+];
+
+fn dim_pair_with_presets(
+    ui: &mut Ui,
+    theme: &ThemeColors,
+    width: &mut i32,
+    height: &mut i32,
+) -> bool {
+    let mut preset_picked = false;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).color(theme.text_secondary));
-        ui.add(
-            egui::DragValue::new(value)
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(egui::RichText::new("W").size(12.0).color(theme.text_secondary));
+        ui.add_sized(
+            [62.0, 24.0],
+            egui::DragValue::new(width)
                 .range(CANVAS_DIM_MIN..=CANVAS_DIM_MAX)
                 .speed(1.0),
         );
+        ui.label(egui::RichText::new("×").size(12.0).color(theme.text_muted));
+        ui.label(egui::RichText::new("H").size(12.0).color(theme.text_secondary));
+        ui.add_sized(
+            [62.0, 24.0],
+            egui::DragValue::new(height)
+                .range(CANVAS_DIM_MIN..=CANVAS_DIM_MAX)
+                .speed(1.0),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::ComboBox::from_id_salt("canvas_size_presets")
+                .selected_text("Presets")
+                .width(84.0)
+                .height(270.0)
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(175.0);
+                    for &(label, w, h) in CANVAS_SIZE_PRESETS {
+                        let current = *width == w && *height == h;
+                        if ui.selectable_label(current, label).clicked() {
+                            *width = w;
+                            *height = h;
+                            preset_picked = true;
+                        }
+                    }
+                });
+        });
     });
+    preset_picked
 }
 
 fn show_new_document(
@@ -850,25 +981,8 @@ fn show_new_document(
     just_opened: bool,
 ) -> DialogOutcome {
     heading(ui, theme, "New document");
-    dim_row(ui, theme, "Width", width);
-    dim_row(ui, theme, "Height", height);
-    ui.add_space(6.0);
-    muted_label(ui, theme, "Presets");
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        for (label, w, h) in [
-            ("512×512", 512, 512),
-            ("800×600", 800, 600),
-            ("1024×1024", 1024, 1024),
-            ("1920×1080", 1920, 1080),
-        ] {
-            if darkline_button(ui, theme, label, ButtonKind::Secondary) {
-                *width = w;
-                *height = h;
-            }
-        }
-    });
-    ui.add_space(8.0);
+    dim_pair_with_presets(ui, theme, width, height);
+    ui.add_space(10.0);
     show_fill_mode(ui, theme, fill);
     ui.add_space(12.0);
     confirm_cancel_row(
@@ -898,14 +1012,19 @@ fn show_resize_canvas(
     just_opened: bool,
 ) -> DialogOutcome {
     heading(ui, theme, "Resize canvas");
-    dim_row(ui, theme, "Width", width);
-    dim_row(ui, theme, "Height", height);
-    ui.add_space(8.0);
-    muted_label(ui, theme, "Anchor");
-    ui.add_space(4.0);
-    show_anchor_grid(ui, theme, anchor);
-    ui.add_space(8.0);
-    show_fill_mode(ui, theme, fill);
+    dim_pair_with_presets(ui, theme, width, height);
+    ui.add_space(10.0);
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            muted_label(ui, theme, "Anchor");
+            ui.add_space(4.0);
+            show_anchor_grid(ui, theme, anchor);
+        });
+        ui.add_space(14.0);
+        ui.vertical(|ui| {
+            show_fill_mode(ui, theme, fill);
+        });
+    });
     ui.add_space(12.0);
     confirm_cancel_row(
         ui,
@@ -997,23 +1116,27 @@ fn show_unsaved_changes(
     body_label(ui, theme, message);
     ui.add_space(12.0);
     let mut outcome = DialogOutcome::KeepOpen;
-    ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            outcome = DialogOutcome::Closed;
-        }
-        if darkline_button(ui, theme, "Don't Save", ButtonKind::Danger) {
-            outcome = DialogOutcome::UnsavedDiscard {
-                tab_id,
-                remaining_queue: tab_queue[1..].to_vec(),
-                quit_after,
-            };
-        }
+    right_aligned_row(ui, |ui| {
         if darkline_button(ui, theme, "Save", ButtonKind::Primary) {
             outcome = DialogOutcome::UnsavedSave {
                 tab_id,
                 remaining_queue: tab_queue[1..].to_vec(),
                 quit_after,
             };
+        }
+        if matches!(outcome, DialogOutcome::KeepOpen)
+            && darkline_button(ui, theme, "Don't Save", ButtonKind::Danger)
+        {
+            outcome = DialogOutcome::UnsavedDiscard {
+                tab_id,
+                remaining_queue: tab_queue[1..].to_vec(),
+                quit_after,
+            };
+        }
+        if matches!(outcome, DialogOutcome::KeepOpen)
+            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
+        {
+            outcome = DialogOutcome::Closed;
         }
     });
     outcome
@@ -1042,9 +1165,14 @@ fn show_oversize_paste(
     ui.add_space(12.0);
     let mut outcome = DialogOutcome::KeepOpen;
     let confirm = enter_pressed(ctx, just_opened);
-    ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            outcome = DialogOutcome::Closed;
+    right_aligned_row(ui, |ui| {
+        if darkline_button(ui, theme, "Expand Canvas", ButtonKind::Primary) || confirm {
+            outcome = DialogOutcome::OversizePasteApply {
+                w,
+                h,
+                premul_data: std::mem::take(premul_data),
+                expand_canvas: true,
+            };
         }
         if matches!(outcome, DialogOutcome::KeepOpen)
             && darkline_button(ui, theme, "Keep Canvas Size", ButtonKind::Secondary)
@@ -1057,14 +1185,9 @@ fn show_oversize_paste(
             };
         }
         if matches!(outcome, DialogOutcome::KeepOpen)
-            && (darkline_button(ui, theme, "Expand Canvas", ButtonKind::Primary) || confirm)
+            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
         {
-            outcome = DialogOutcome::OversizePasteApply {
-                w,
-                h,
-                premul_data: std::mem::take(premul_data),
-                expand_canvas: true,
-            };
+            outcome = DialogOutcome::Closed;
         }
     });
     outcome
@@ -1096,19 +1219,19 @@ fn show_new_palette(
     ui.add_space(12.0);
     let mut outcome = DialogOutcome::KeepOpen;
     let confirm = enter_pressed(ctx, just_opened);
-    ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            outcome = DialogOutcome::Closed;
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && (darkline_button(ui, theme, "Create", ButtonKind::Primary) || confirm)
-        {
+    right_aligned_row(ui, |ui| {
+        if darkline_button(ui, theme, "Create", ButtonKind::Primary) || confirm {
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 *error = Some("Enter a palette name.".into());
             } else {
                 outcome = DialogOutcome::CreatePalette(trimmed.to_string());
             }
+        }
+        if matches!(outcome, DialogOutcome::KeepOpen)
+            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
+        {
+            outcome = DialogOutcome::Closed;
         }
     });
     outcome
@@ -1291,7 +1414,7 @@ fn show_manage_palettes(
         error_label(ui, theme, err);
     }
     ui.add_space(12.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    right_aligned_row(ui, |ui| {
         if darkline_button(ui, theme, "Close", ButtonKind::Secondary) {
             outcome = DialogOutcome::Closed;
         }
@@ -1489,10 +1612,12 @@ fn show_builtin_shortcuts_reference(ui: &mut Ui, theme: &ThemeColors) {
             ],
         ),
         (
-            "Layers & Clipboard",
+            "Layers, Adjustments & Clipboard",
             &[
                 ("New / Duplicate layer", "Ctrl+Shift+N / Ctrl+J"),
                 ("Solo / Unsolo layer", "Alt+Click Eye"),
+                ("Levels / Curves", "Ctrl+L / Ctrl+M"),
+                ("Invert colors", "Ctrl+I"),
                 ("Undo / Redo", "Ctrl+Z / Ctrl+Shift+Z"),
                 ("Copy / Copy Merged", "Ctrl+C / Ctrl+Shift+C"),
                 ("Paste / Paste as Layer", "Ctrl+V / Ctrl+Shift+V"),
@@ -1654,15 +1779,17 @@ fn show_delete_layer(
     );
     ui.add_space(12.0);
     let mut outcome = DialogOutcome::KeepOpen;
-    ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            outcome = DialogOutcome::Closed;
-        }
+    right_aligned_row(ui, |ui| {
         if darkline_button(ui, theme, "Delete", ButtonKind::Danger) {
             outcome = DialogOutcome::ConfirmDeleteLayer {
                 owner_tab_id,
                 layer_idx,
             };
+        }
+        if matches!(outcome, DialogOutcome::KeepOpen)
+            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
+        {
+            outcome = DialogOutcome::Closed;
         }
     });
     outcome
@@ -1700,9 +1827,11 @@ fn show_update_dialog(
                 );
             }
             ui.add_space(12.0);
-            if darkline_button(ui, theme, "Close", ButtonKind::Primary) {
-                outcome = DialogOutcome::Closed;
-            }
+            right_aligned_row(ui, |ui| {
+                if darkline_button(ui, theme, "Close", ButtonKind::Primary) {
+                    outcome = DialogOutcome::Closed;
+                }
+            });
         }
         UpdateDialogState::Available(info) => {
             body_label(ui, theme, format!("Version {} is available.", info.version));
@@ -1717,15 +1846,19 @@ fn show_update_dialog(
             );
             muted_label(ui, theme, "Downloads are verified with SHA-256.");
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if darkline_button(ui, theme, "Later", ButtonKind::Secondary) {
-                    outcome = DialogOutcome::Closed;
-                }
-                if darkline_button(ui, theme, "View Release", ButtonKind::Secondary) {
-                    outcome = DialogOutcome::OpenUrl(info.release_page_url.clone());
-                }
+            right_aligned_row(ui, |ui| {
                 if darkline_button(ui, theme, "Download & Install", ButtonKind::Primary) {
                     outcome = DialogOutcome::DownloadUpdate(info.clone());
+                }
+                if matches!(outcome, DialogOutcome::KeepOpen)
+                    && darkline_button(ui, theme, "View Release", ButtonKind::Secondary)
+                {
+                    outcome = DialogOutcome::OpenUrl(info.release_page_url.clone());
+                }
+                if matches!(outcome, DialogOutcome::KeepOpen)
+                    && darkline_button(ui, theme, "Later", ButtonKind::Secondary)
+                {
+                    outcome = DialogOutcome::Closed;
                 }
             });
         }
@@ -1738,9 +1871,11 @@ fn show_update_dialog(
         UpdateDialogState::Error(message) => {
             error_label(ui, theme, message);
             ui.add_space(12.0);
-            if darkline_button(ui, theme, "Close", ButtonKind::Primary) {
-                outcome = DialogOutcome::Closed;
-            }
+            right_aligned_row(ui, |ui| {
+                if darkline_button(ui, theme, "Close", ButtonKind::Primary) {
+                    outcome = DialogOutcome::Closed;
+                }
+            });
         }
     }
     outcome
@@ -1757,11 +1892,14 @@ fn show_alert(
     heading(ui, theme, title);
     body_label(ui, theme, message);
     ui.add_space(12.0);
-    if darkline_button(ui, theme, "OK", ButtonKind::Primary) || enter_pressed(ctx, just_opened) {
-        DialogOutcome::Closed
-    } else {
-        DialogOutcome::KeepOpen
-    }
+    let mut outcome = DialogOutcome::KeepOpen;
+    right_aligned_row(ui, |ui| {
+        if darkline_button(ui, theme, "OK", ButtonKind::Primary) || enter_pressed(ctx, just_opened)
+        {
+            outcome = DialogOutcome::Closed;
+        }
+    });
+    outcome
 }
 
 fn show_overwrite_confirm(
@@ -1783,13 +1921,8 @@ fn show_overwrite_confirm(
     ui.add_space(12.0);
     let mut outcome = DialogOutcome::KeepOpen;
     let confirm = enter_pressed(ctx, just_opened);
-    ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
-            outcome = DialogOutcome::Closed;
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && (darkline_button(ui, theme, "Replace", ButtonKind::Danger) || confirm)
-        {
+    right_aligned_row(ui, |ui| {
+        if darkline_button(ui, theme, "Replace", ButtonKind::Danger) || confirm {
             outcome = DialogOutcome::ConfirmOverwrite {
                 path: std::mem::take(path),
                 pending: std::mem::replace(
@@ -1800,6 +1933,11 @@ fn show_overwrite_confirm(
                     },
                 ),
             };
+        }
+        if matches!(outcome, DialogOutcome::KeepOpen)
+            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
+        {
+            outcome = DialogOutcome::Closed;
         }
     });
     outcome
@@ -1850,13 +1988,12 @@ fn show_scale_image(
     heading(ui, theme, "Scale image");
     let prev_w = *width;
     let prev_h = *height;
-    dim_row(ui, theme, "Width", width);
-    dim_row(ui, theme, "Height", height);
+    let preset_picked = dim_pair_with_presets(ui, theme, width, height);
     *width = (*width).clamp(CANVAS_DIM_MIN, CANVAS_DIM_MAX);
     *height = (*height).clamp(CANVAS_DIM_MIN, CANVAS_DIM_MAX);
     ui.add_space(6.0);
     ui.checkbox(lock_aspect, "Lock aspect ratio");
-    if *lock_aspect {
+    if *lock_aspect && !preset_picked {
         if *width != prev_w {
             *height = scale_dim_with_aspect(*width, aspect, true);
         } else if *height != prev_h {
@@ -1920,6 +2057,8 @@ fn show_export_image(
             );
         });
         *jpeg_quality = quality.clamp(1, 100) as u8;
+    } else if *format == ExportFormat::Psd {
+        muted_label(ui, theme, "Layered Photoshop file (preserves layers)");
     } else if format.is_lossless() {
         muted_label(ui, theme, "Lossless format");
     }
@@ -2001,24 +2140,34 @@ fn live_filter_slider_row(
     add_slider: impl FnOnce(&mut Ui) -> (egui::Response, f64, String),
 ) {
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [LIVE_FILTER_LABEL_WIDTH, LIVE_FILTER_ROW_HEIGHT],
-            egui::Label::new(egui::RichText::new(label).color(theme.text_secondary))
-                .halign(egui::Align::LEFT)
-                .truncate(),
+        ui.allocate_ui_with_layout(
+            Vec2::new(LIVE_FILTER_LABEL_WIDTH, LIVE_FILTER_ROW_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(LIVE_FILTER_LABEL_WIDTH);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(label).color(theme.text_secondary))
+                        .truncate(),
+                );
+            },
         );
         let (slider, slider_value, value_text) = add_slider(ui);
         slider.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), slider_value, label));
-        ui.add_sized(
-            [LIVE_FILTER_VALUE_WIDTH, LIVE_FILTER_ROW_HEIGHT],
-            egui::Label::new(
-                egui::RichText::new(value_text)
-                    .size(12.0)
-                    .color(theme.text_secondary)
-                    .monospace(),
-            )
-            .halign(egui::Align::RIGHT)
-            .truncate(),
+        ui.allocate_ui_with_layout(
+            Vec2::new(LIVE_FILTER_VALUE_WIDTH, LIVE_FILTER_ROW_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(LIVE_FILTER_VALUE_WIDTH);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(value_text)
+                            .size(12.0)
+                            .color(theme.text_secondary)
+                            .monospace(),
+                    )
+                    .truncate(),
+                );
+            },
         );
     });
 }
@@ -2263,6 +2412,532 @@ fn show_gaussian_blur(
     }
 }
 
+fn channel_stroke_color(theme: &ThemeColors, channel: ToneChannel) -> Color32 {
+    match channel {
+        ToneChannel::Rgb => theme.accent,
+        ToneChannel::Red => Color32::from_rgb(235, 87, 87),
+        ToneChannel::Green => Color32::from_rgb(78, 201, 112),
+        ToneChannel::Blue => Color32::from_rgb(75, 156, 229),
+    }
+}
+
+fn channel_hist_fill(theme: &ThemeColors, channel: ToneChannel, alpha: u8) -> Color32 {
+    match channel {
+        ToneChannel::Rgb => {
+            if theme.dark {
+                Color32::from_rgba_unmultiplied(215, 215, 222, alpha)
+            } else {
+                Color32::from_rgba_unmultiplied(55, 58, 66, alpha)
+            }
+        }
+        ToneChannel::Red => Color32::from_rgba_unmultiplied(235, 87, 87, alpha),
+        ToneChannel::Green => Color32::from_rgba_unmultiplied(78, 201, 112, alpha),
+        ToneChannel::Blue => Color32::from_rgba_unmultiplied(75, 156, 229, alpha),
+    }
+}
+
+fn paint_histogram_bars(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    theme: &ThemeColors,
+    histogram: &Histogram,
+    channel: ToneChannel,
+    alpha: u8,
+) {
+    let bins = histogram.bins(channel);
+    // Normalize against interior bins (1..255) first so large pure-white/black backgrounds
+    // don't crush midtone detail into a flat line.
+    let interior_max = bins[1..255].iter().copied().max().unwrap_or(0);
+    let peak = if interior_max > 0 {
+        interior_max
+    } else {
+        bins.iter().copied().max().unwrap_or(0)
+    };
+    if peak == 0 {
+        return;
+    }
+    let scale_max = (peak as f32).sqrt();
+    let fill = channel_hist_fill(theme, channel, alpha);
+    let bar_w = rect.width() / 256.0;
+    let h = rect.height();
+    let bottom = rect.bottom();
+    for (i, &count) in bins.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let norm = ((count as f32).sqrt() / scale_max).clamp(0.0, 1.0);
+        let bh = (norm * h).max(1.0);
+        let x0 = rect.left() + i as f32 * bar_w;
+        let x1 = (x0 + bar_w.max(1.0)).min(rect.right());
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x0, bottom - bh), egui::pos2(x1, bottom)),
+            0.0,
+            fill,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_levels(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    theme: &ThemeColors,
+    channel: &mut ToneChannel,
+    params: &mut LevelsParams,
+    last_applied: &mut LevelsParams,
+    histogram: &Histogram,
+    comparing: &mut bool,
+    just_opened: bool,
+) -> DialogOutcome {
+    heading(ui, theme, "Levels");
+    let mut ch_idx = channel.index();
+    widgets::segmented_control_full_width(
+        ui,
+        theme,
+        &["RGB", "Red", "Green", "Blue"],
+        &mut ch_idx,
+    );
+    *channel = ToneChannel::from_index(ch_idx);
+    ui.add_space(8.0);
+
+    // Live histogram box with input black / midtone / white indicators.
+    let hist_w = ui.available_width().max(200.0);
+    let hist_h = 74.0;
+    let (hist_rect, hist_resp) = ui.allocate_exact_size(Vec2::new(hist_w, hist_h), Sense::click_and_drag());
+    let painter = ui.painter();
+    painter.rect_filled(hist_rect, CornerRadius::same(6), theme.bg_elevated);
+    for q in 1..4 {
+        let x = hist_rect.left() + hist_rect.width() * (q as f32 / 4.0);
+        painter.vline(x, hist_rect.y_range().shrink(2.0), Stroke::new(1.0, theme.border_subtle));
+    }
+    paint_histogram_bars(
+        painter,
+        hist_rect.shrink2(Vec2::new(2.0, 4.0)),
+        theme,
+        histogram,
+        *channel,
+        175,
+    );
+
+    let ch = params.channel_mut(*channel);
+    let inner_x0 = hist_rect.left() + 2.0;
+    let inner_w = (hist_rect.width() - 4.0).max(1.0);
+    let bx = inner_x0 + (ch.in_black as f32 / 255.0) * inner_w;
+    let wx = inner_x0 + (ch.in_white as f32 / 255.0) * inner_w;
+    let mid_t = 0.5_f32.powf(ch.gamma.clamp(0.1, 4.0));
+    let mx = bx + (wx - bx) * mid_t;
+
+    // Allow dragging directly on the histogram to adjust the nearest black/mid/white stop.
+    let drag_id = Id::unique("wooly_levels_hist_drag");
+    let mut drag_handle: Option<u8> = ui.data(|d| d.get_temp(drag_id));
+    if hist_resp.drag_started() || hist_resp.clicked() {
+        if let Some(pos) = hist_resp.interact_pointer_pos() {
+            let d_b = (pos.x - bx).abs();
+            let d_m = (pos.x - mx).abs();
+            let d_w = (pos.x - wx).abs();
+            drag_handle = Some(if d_b <= d_m && d_b <= d_w {
+                0
+            } else if d_w <= d_m {
+                2
+            } else {
+                1
+            });
+        }
+    }
+    if hist_resp.dragged() || hist_resp.clicked() {
+        if let (Some(handle), Some(pos)) = (drag_handle, hist_resp.interact_pointer_pos()) {
+            let t = ((pos.x - inner_x0) / inner_w).clamp(0.0, 1.0);
+            match handle {
+                0 => {
+                    let v = (t * 255.0).round() as u8;
+                    ch.in_black = v.min(ch.in_white.saturating_sub(1));
+                }
+                2 => {
+                    let v = (t * 255.0).round() as u8;
+                    ch.in_white = v.max(ch.in_black.saturating_add(1));
+                }
+                _ => {
+                    let span = (wx - bx).max(4.0);
+                    let mt = ((pos.x - bx) / span).clamp(0.05, 0.95);
+                    ch.gamma = (mt.ln() / 0.5_f32.ln()).clamp(0.1, 4.0);
+                }
+            }
+        }
+    }
+    if !ui.input(|i| i.pointer.primary_down()) {
+        drag_handle = None;
+    }
+    ui.data_mut(|d| {
+        if let Some(h) = drag_handle {
+            d.insert_temp(drag_id, h);
+        } else {
+            d.remove_temp::<u8>(drag_id);
+        }
+    });
+
+    // Recompute marker x positions after potential direct drag.
+    let bx = inner_x0 + (ch.in_black as f32 / 255.0) * inner_w;
+    let wx = inner_x0 + (ch.in_white as f32 / 255.0) * inner_w;
+    let mx = bx + (wx - bx) * 0.5_f32.powf(ch.gamma.clamp(0.1, 4.0));
+    let accent = channel_stroke_color(theme, *channel);
+    painter.vline(bx, hist_rect.y_range().shrink(1.0), Stroke::new(1.0, theme.text_secondary));
+    painter.vline(mx, hist_rect.y_range().shrink(1.0), Stroke::new(1.0, accent));
+    painter.vline(wx, hist_rect.y_range().shrink(1.0), Stroke::new(1.0, theme.text_primary));
+    for (x, fill_c) in [
+        (bx, Color32::from_gray(24)),
+        (mx, Color32::from_gray(140)),
+        (wx, Color32::from_gray(242)),
+    ] {
+        let tip = egui::pos2(x, hist_rect.bottom() - 7.0);
+        let tri = vec![
+            tip,
+            egui::pos2(x - 4.5, hist_rect.bottom() - 1.0),
+            egui::pos2(x + 4.5, hist_rect.bottom() - 1.0),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            tri,
+            fill_c,
+            Stroke::new(1.0, theme.border_strong),
+        ));
+    }
+    painter.rect_stroke(
+        hist_rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, theme.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        muted_label(ui, theme, "Input Levels");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let auto_btn = ui.add(
+                egui::Button::new(
+                    egui::RichText::new("Auto")
+                        .size(11.0)
+                        .color(theme.text_primary),
+                )
+                .fill(theme.bg_elevated)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(44.0, 20.0)),
+            );
+            if auto_btn.clicked() {
+                let (b, w) = histogram.auto_levels(*channel);
+                ch.in_black = b;
+                ch.in_white = w;
+                ch.gamma = 1.0;
+            }
+            auto_btn.on_hover_text("Auto-stretch black and white points from histogram");
+        });
+    });
+    ui.add_space(4.0);
+
+    let mut in_black = ch.in_black as f32;
+    filter_int_slider_row(ui, theme, "Black", &mut in_black, 0, 254, "");
+    ch.in_black = (in_black as u8).min(ch.in_white.saturating_sub(1));
+
+    // Log-centered gamma slider: -100..=100 maps cleanly to 0.25..=4.0 with 0 => 1.00.
+    live_filter_slider_row(ui, theme, "Gamma", |ui| {
+        let mut g_steps = ((ch.gamma.clamp(0.25, 4.0).log2() / 2.0) * 100.0).round() as i32;
+        let resp = widgets::darkline_slider(ui, theme, &mut g_steps, -100, 100, LIVE_FILTER_SLIDER_WIDTH);
+        if resp.changed() {
+            let g = 2.0_f32.powf((g_steps as f32 / 100.0) * 2.0);
+            ch.gamma = (g * 100.0).round() / 100.0;
+        }
+        (resp, ch.gamma as f64, format!("{:.2}", ch.gamma))
+    });
+
+    let mut in_white = ch.in_white as f32;
+    filter_int_slider_row(ui, theme, "White", &mut in_white, 1, 255, "");
+    ch.in_white = (in_white as u8).max(ch.in_black.saturating_add(1));
+
+    ui.add_space(6.0);
+    muted_label(ui, theme, "Output Levels");
+    ui.add_space(4.0);
+    let mut out_black = ch.out_black as f32;
+    filter_int_slider_row(ui, theme, "Out Black", &mut out_black, 0, 255, "");
+    ch.out_black = out_black as u8;
+
+    let mut out_white = ch.out_white as f32;
+    filter_int_slider_row(ui, theme, "Out White", &mut out_white, 0, 255, "");
+    ch.out_white = out_white as u8;
+
+    let action = live_filter_actions(
+        ui,
+        ctx,
+        theme,
+        || {
+            *params = LevelsParams::default();
+        },
+        comparing,
+        just_opened,
+    );
+    if let Some(outcome) =
+        live_filter_action_outcome(action, || DialogOutcome::ApplyLevels(*params))
+    {
+        return outcome;
+    }
+    if *params != *last_applied {
+        *last_applied = *params;
+        DialogOutcome::PreviewLevels(*params)
+    } else {
+        DialogOutcome::KeepOpen
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_curves(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    theme: &ThemeColors,
+    channel: &mut ToneChannel,
+    params: &mut CurvesParams,
+    last_applied: &mut CurvesParams,
+    histogram: &Histogram,
+    active_point: &mut Option<usize>,
+    comparing: &mut bool,
+    just_opened: bool,
+) -> DialogOutcome {
+    heading(ui, theme, "Curves");
+    let prev_ch = *channel;
+    let mut ch_idx = channel.index();
+    widgets::segmented_control_full_width(
+        ui,
+        theme,
+        &["RGB", "Red", "Green", "Blue"],
+        &mut ch_idx,
+    );
+    *channel = ToneChannel::from_index(ch_idx);
+    if *channel != prev_ch {
+        *active_point = None;
+    }
+    ui.add_space(6.0);
+
+    // Quick curve presets for the active channel.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let presets: &[(&str, &[(u8, u8)])] = &[
+            ("Linear", &[(0, 0), (255, 255)]),
+            ("S-Curve", &[(0, 0), (64, 48), (192, 208), (255, 255)]),
+            ("Brighten", &[(0, 0), (112, 148), (255, 255)]),
+            ("Darken", &[(0, 0), (144, 108), (255, 255)]),
+            ("Invert", &[(0, 255), (255, 0)]),
+        ];
+        for &(label, pts) in presets {
+            let btn = ui.add(
+                egui::Button::new(
+                    egui::RichText::new(label)
+                        .size(11.0)
+                        .color(theme.text_primary),
+                )
+                .fill(theme.bg_elevated)
+                .stroke(Stroke::new(1.0, theme.border_subtle))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(0.0, 22.0)),
+            );
+            if btn.clicked() {
+                *params.channel_mut(*channel) = pts.to_vec();
+                *active_point = None;
+            }
+        }
+    });
+    ui.add_space(6.0);
+
+    // Interactive curve graph + histogram underlay.
+    let graph_w = ui.available_width().max(220.0);
+    let graph_h = 200.0;
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(graph_w, graph_h), Sense::click_and_drag());
+    let inner = rect.shrink(6.0);
+    let to_screen = |x: u8, y: u8| -> egui::Pos2 {
+        let nx = x as f32 / 255.0;
+        let ny = 1.0 - (y as f32 / 255.0);
+        egui::pos2(inner.left() + nx * inner.width(), inner.top() + ny * inner.height())
+    };
+    let from_screen = |p: egui::Pos2| -> (u8, u8) {
+        let nx = ((p.x - inner.left()) / inner.width()).clamp(0.0, 1.0);
+        let ny = (1.0 - ((p.y - inner.top()) / inner.height())).clamp(0.0, 1.0);
+        ((nx * 255.0).round() as u8, (ny * 255.0).round() as u8)
+    };
+
+    let pts = params.channel_mut(*channel);
+    if pts.len() < 2 {
+        *pts = vec![(0, 0), (255, 255)];
+    }
+
+    // Right-click on an interior control point removes it.
+    if resp.secondary_clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if pts.len() > 2 {
+                let hit = pts
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .take(pts.len() - 2)
+                    .min_by(|(_, a), (_, b)| {
+                        to_screen(a.0, a.1)
+                            .distance(pos)
+                            .total_cmp(&to_screen(b.0, b.1).distance(pos))
+                    });
+                if let Some((idx, pt)) = hit {
+                    if to_screen(pt.0, pt.1).distance(pos) <= 12.0 {
+                        pts.remove(idx);
+                        *active_point = None;
+                    }
+                }
+            }
+        }
+    }
+
+    // Primary press: pick nearest control point or insert a new one.
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        || resp.clicked_by(egui::PointerButton::Primary)
+    {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let nearest = pts.iter().enumerate().min_by(|(_, a), (_, b)| {
+                to_screen(a.0, a.1)
+                    .distance(pos)
+                    .total_cmp(&to_screen(b.0, b.1).distance(pos))
+            });
+            if let Some((idx, pt)) = nearest {
+                if to_screen(pt.0, pt.1).distance(pos) <= 11.0 {
+                    *active_point = Some(idx);
+                } else if pts.len() < 16 {
+                    let (nx, ny) = from_screen(pos);
+                    // Avoid duplicate X coordinates with existing points.
+                    if let Some(existing) = pts.iter().position(|p| p.0 == nx) {
+                        pts[existing].1 = ny;
+                        *active_point = Some(existing);
+                    } else {
+                        let insert_idx = pts.partition_point(|p| p.0 < nx);
+                        pts.insert(insert_idx, (nx, ny));
+                        *active_point = Some(insert_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    // Drag active point smoothly while keeping strictly ordered X coordinates.
+    if resp.dragged_by(egui::PointerButton::Primary) {
+        if let (Some(idx), Some(pos)) = (*active_point, resp.interact_pointer_pos()) {
+            if idx < pts.len() {
+                let is_interior = idx > 0 && idx + 1 < pts.len();
+                if is_interior && !rect.expand(24.0).contains(pos) {
+                    pts.remove(idx);
+                    *active_point = None;
+                } else {
+                    let (mut nx, ny) = from_screen(pos);
+                    if idx > 0 {
+                        nx = nx.max(pts[idx - 1].0.saturating_add(1));
+                    }
+                    if idx + 1 < pts.len() {
+                        nx = nx.min(pts[idx + 1].0.saturating_sub(1));
+                    }
+                    pts[idx] = (nx, ny);
+                }
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        // Keep selection highlighted after release; clamp index safely.
+        if let Some(idx) = *active_point {
+            if idx >= pts.len() {
+                *active_point = None;
+            }
+        }
+    }
+
+    // Paint curve box, grid, histogram underlay, spline, and control points.
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(6), theme.bg_elevated);
+    paint_histogram_bars(painter, inner, theme, histogram, *channel, 70);
+    for q in 1..4 {
+        let fx = inner.left() + inner.width() * (q as f32 / 4.0);
+        let fy = inner.top() + inner.height() * (q as f32 / 4.0);
+        painter.vline(fx, inner.y_range(), Stroke::new(1.0, theme.border_subtle));
+        painter.hline(inner.x_range(), fy, Stroke::new(1.0, theme.border_subtle));
+    }
+    // Identity diagonal reference line.
+    painter.line_segment(
+        [to_screen(0, 0), to_screen(255, 255)],
+        Stroke::new(1.0, theme.border_strong),
+    );
+
+    let lut = curve_points_to_lut(pts);
+    let mut curve_poly = Vec::with_capacity(65);
+    for i in 0..=64usize {
+        let x = ((i * 255) / 64) as u8;
+        curve_poly.push(to_screen(x, lut[x as usize]));
+    }
+    let stroke_col = channel_stroke_color(theme, *channel);
+    painter.add(egui::Shape::line(curve_poly, Stroke::new(2.0, stroke_col)));
+
+    for (i, &(px, py)) in pts.iter().enumerate() {
+        let center = to_screen(px, py);
+        let selected = *active_point == Some(i);
+        let r = if selected { 5.0 } else { 4.0 };
+        painter.circle_filled(
+            center,
+            r,
+            if selected {
+                stroke_col
+            } else {
+                theme.bg_surface
+            },
+        );
+        painter.circle_stroke(
+            center,
+            r,
+            Stroke::new(1.5, if selected { Color32::WHITE } else { stroke_col }),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, theme.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    ui.add_space(4.0);
+    let readout = if let Some(idx) = active_point.filter(|&i| i < pts.len()) {
+        format!(
+            "In: {}  ·  Out: {}  (right-click point to remove)",
+            pts[idx].0, pts[idx].1
+        )
+    } else if let Some(pos) = resp.hover_pos() {
+        let (hx, _) = from_screen(pos);
+        format!("In: {hx}  ·  Out: {}  (click to add point)", lut[hx as usize])
+    } else {
+        "Click to add · Drag to adjust · Right-click point to remove".to_owned()
+    };
+    muted_label(ui, theme, readout);
+
+    let action = live_filter_actions(
+        ui,
+        ctx,
+        theme,
+        || {
+            *params = CurvesParams::default();
+            *active_point = None;
+        },
+        comparing,
+        just_opened,
+    );
+    if let Some(outcome) =
+        live_filter_action_outcome(action, || DialogOutcome::ApplyCurves(params.clone()))
+    {
+        return outcome;
+    }
+    if *params != *last_applied {
+        *last_applied = params.clone();
+        DialogOutcome::PreviewCurves(params.clone())
+    } else {
+        DialogOutcome::KeepOpen
+    }
+}
+
 fn show_crash_recovery(
     ui: &mut Ui,
     theme: &ThemeColors,
@@ -2300,12 +2975,14 @@ fn show_crash_recovery(
         });
     ui.add_space(12.0);
     let mut outcome = DialogOutcome::KeepOpen;
-    ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Discard All", ButtonKind::Danger) {
-            outcome = DialogOutcome::DiscardRecovery;
-        }
+    right_aligned_row(ui, |ui| {
         if darkline_button(ui, theme, "Recover Tabs", ButtonKind::Primary) {
             outcome = DialogOutcome::RecoverTabs;
+        }
+        if matches!(outcome, DialogOutcome::KeepOpen)
+            && darkline_button(ui, theme, "Discard All", ButtonKind::Danger)
+        {
+            outcome = DialogOutcome::DiscardRecovery;
         }
     });
     outcome
@@ -2506,15 +3183,18 @@ mod tests {
 
     #[test]
     fn export_format_helpers_cover_all_raster_types() {
-        assert_eq!(ExportFormat::ALL.len(), 5);
+        assert_eq!(ExportFormat::ALL.len(), 6);
         assert_eq!(ExportFormat::Png.label(), "PNG");
         assert_eq!(ExportFormat::Jpeg.extension(), "jpg");
         assert_eq!(ExportFormat::WebP.extension(), "webp");
         assert_eq!(ExportFormat::Bmp.extension(), "bmp");
         assert_eq!(ExportFormat::Gif.extension(), "gif");
+        assert_eq!(ExportFormat::Psd.label(), "PSD");
+        assert_eq!(ExportFormat::Psd.extension(), "psd");
         assert!(ExportFormat::Png.is_lossless());
         assert!(ExportFormat::WebP.is_lossless());
         assert!(ExportFormat::Bmp.is_lossless());
+        assert!(ExportFormat::Psd.is_lossless());
         assert!(!ExportFormat::Jpeg.is_lossless());
         assert!(!ExportFormat::Gif.is_lossless());
         assert_eq!(ExportFormat::default(), ExportFormat::Png);
@@ -2587,7 +3267,7 @@ mod tests {
         harness.state_mut().modal = modal;
         harness.state_mut().outcome = DialogOutcome::KeepOpen;
         harness.state_mut().last_action = DialogOutcome::KeepOpen;
-        harness.step();
+        harness.run_steps(2);
     }
 
     fn click_modal(

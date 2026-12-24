@@ -25,7 +25,7 @@ const PALETTE_FILE_SIZE_CAP: u64 = 2 * 1024 * 1024;
 const CLIPBOARD_IMAGE_BYTES_CAP: u64 = 64 * 1024 * 1024;
 const MAX_CONCURRENT_LOADS: usize = 2;
 const MAX_CONCURRENT_EXPORTS: usize = 1;
-const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "jpe", "webp", "bmp", "gif", "ora"];
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "jpe", "webp", "bmp", "gif", "ora", "psd"];
 const PALETTE_EXTENSIONS: &[&str] = &["hex", "gpl", "ase", "pal"];
 
 /// Events produced by background I/O threads and drained on the UI thread.
@@ -482,9 +482,12 @@ impl IoManager {
             } = req;
             std::thread::spawn(move || {
                 commit_floating_snapshot(&mut doc, floating.as_ref());
-                let result = doc
-                    .save_raster_image_with_quality(&path, jpeg_quality)
-                    .map_err(|e| e.to_string());
+                let result = match path_extension_lower(&path).as_deref() {
+                    Some("psd") => doc.save_psd(&path),
+                    Some("ora") => doc.save_ora(&path),
+                    _ => doc.save_raster_image_with_quality(&path, jpeg_quality),
+                }
+                .map_err(|e| e.to_string());
                 send_event(&tx, &ctx, IoEvent::DocumentExported { path, result });
             });
         }
@@ -1628,9 +1631,19 @@ fn default_save_extension(is_multi_layer: bool) -> &'static str {
 }
 
 fn add_save_filters(dialog: rfd::FileDialog, is_multi_layer: bool) -> rfd::FileDialog {
-    let label = if is_multi_layer { "OpenRaster" } else { "PNG" };
-    let ext = default_save_extension(is_multi_layer);
-    dialog.add_filter(label, &case_variants(&[ext]))
+    if is_multi_layer {
+        dialog
+            .add_filter("OpenRaster", &case_variants(&["ora"]))
+            .add_filter("Photoshop", &case_variants(&["psd"]))
+            .add_filter("PNG", &case_variants(&["png"]))
+            .add_filter("All files", &["*"])
+    } else {
+        dialog
+            .add_filter("PNG", &case_variants(&["png"]))
+            .add_filter("Photoshop", &case_variants(&["psd"]))
+            .add_filter("OpenRaster", &case_variants(&["ora"]))
+            .add_filter("All files", &["*"])
+    }
 }
 
 fn add_palette_import_filters(dialog: rfd::FileDialog) -> rfd::FileDialog {
@@ -1654,6 +1667,7 @@ fn export_format_extensions(format: crate::ui::dialogs::ExportFormat) -> &'stati
         ExportFormat::WebP => &["webp"],
         ExportFormat::Bmp => &["bmp"],
         ExportFormat::Gif => &["gif"],
+        ExportFormat::Psd => &["psd"],
     }
 }
 
@@ -1747,18 +1761,18 @@ fn path_extension_lower(path: &Path) -> Option<String> {
 }
 
 fn load_document(path: &Path) -> anyhow::Result<(Document, Option<String>)> {
-    if path_extension_lower(path).as_deref() == Some("ora") {
-        Document::load_ora(path).map(|doc| (doc, None))
-    } else {
-        Document::load_raster_image_with_notice(path)
+    match path_extension_lower(path).as_deref() {
+        Some("ora") => Document::load_ora(path).map(|doc| (doc, None)),
+        Some("psd") => Document::load_psd(path).map(|doc| (doc, None)),
+        _ => Document::load_raster_image_with_notice(path),
     }
 }
 
 fn save_document(doc: &Document, path: &Path) -> anyhow::Result<()> {
-    if path_extension_lower(path).as_deref() == Some("ora") {
-        doc.save_ora(path)
-    } else {
-        doc.save_raster_image(path)
+    match path_extension_lower(path).as_deref() {
+        Some("ora") => doc.save_ora(path),
+        Some("psd") => doc.save_psd(path),
+        _ => doc.save_raster_image(path),
     }
 }
 
@@ -2451,14 +2465,40 @@ mod tests {
             suggested_export_name("art.jpeg", crate::ui::dialogs::ExportFormat::Jpeg),
             "art.jpeg"
         );
+        assert_eq!(
+            suggested_export_name("art.ora", crate::ui::dialogs::ExportFormat::Psd),
+            "art.psd"
+        );
+        assert_eq!(
+            suggested_export_name("art.psd", crate::ui::dialogs::ExportFormat::Png),
+            "art.png"
+        );
         assert_eq!(suggested_save_name("photo.v1", false), "photo.v1.png");
         assert_eq!(suggested_save_name("photo.v1", true), "photo.v1.ora");
+        assert_eq!(suggested_save_name("art.psd", true), "art.psd");
         assert_eq!(suggested_save_name("art.png", true), "art.png");
         assert_eq!(suggested_palette_export_name("My.Palette"), "My.Palette.hex");
         assert_eq!(suggested_palette_export_name("studio.gpl"), "studio.gpl");
 
         let _formats = IoManager::spawn_export_palette_dialog_formats;
         let _export = IoManager::spawn_export_dialog;
+
+        let dir = std::env::temp_dir().join(format!("wooly_io_psd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let psd_path = dir.join("layered.psd");
+        let mut doc = Document::new(8, 8);
+        doc.add_layer();
+        doc.layers[1].name = "Top".into();
+        let idx = doc.layers[1].idx(2, 3);
+        doc.layers[1].pixels[idx..idx + 4].copy_from_slice(&[200, 50, 25, 255]);
+        save_document(&doc, &psd_path).unwrap();
+        let (reloaded, notice) = load_document(&psd_path).unwrap();
+        assert!(notice.is_none());
+        assert_eq!(reloaded.layers.len(), 2);
+        assert_eq!(reloaded.layers[1].name, "Top");
+        assert_eq!(reloaded.layers[1].pixel_premul(2, 3), [200, 50, 25, 255]);
+        let _ = fs::remove_dir_all(&dir);
         let _ = add_export_filters;
         for format in crate::ui::dialogs::ExportFormat::ALL {
             assert!(export_format_extensions(format).contains(&format.extension()));

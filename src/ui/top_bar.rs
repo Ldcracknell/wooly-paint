@@ -82,6 +82,8 @@ pub enum TopBarAction {
     FilterDesaturate,
     FilterBrightnessContrast,
     FilterHueSaturation,
+    FilterLevels,
+    FilterCurves,
     FilterGaussianBlur,
     TogglePixelGrid,
     ZoomIn,
@@ -598,6 +600,20 @@ fn show_app_menu(
                 "Hue / Saturation…",
                 "",
                 TopBarAction::FilterHueSaturation,
+                actions,
+            );
+            menu_item(
+                ui,
+                "Levels…",
+                "Ctrl+L",
+                TopBarAction::FilterLevels,
+                actions,
+            );
+            menu_item(
+                ui,
+                "Curves…",
+                "Ctrl+M",
+                TopBarAction::FilterCurves,
                 actions,
             );
             ui.separator();
