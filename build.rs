@@ -213,29 +213,14 @@ fn main() {
 
     let menu_svg_dir = Path::new("assets/menu/svg");
 
+    // Paint-specific UI icons; the 16 shared suite chrome icons come from `wooly_ui::icons::CoreIcon`.
     let menu_icons: &[(&str, &str)] = &[
-        ("file", "files.svg"),
-        ("close", "x.svg"),
         ("resize", "maximize-2.svg"),
         ("grid", "grid-3x3.svg"),
         ("manage_palettes", "library.svg"),
-        ("menu", "menu.svg"),
-        ("panel_left", "panel-left.svg"),
         ("layers", "layers.svg"),
-        ("plus", "plus.svg"),
-        ("minus", "minus.svg"),
-        ("eye", "eye.svg"),
-        ("eye_off", "eye-off.svg"),
-        ("trash", "trash-2.svg"),
-        ("undo", "undo-2.svg"),
-        ("redo", "redo-2.svg"),
-        ("copy", "copy.svg"),
-        ("arrow_up", "arrow-up.svg"),
-        ("arrow_down", "arrow-down.svg"),
         ("merge", "merge.svg"),
         ("swap", "swap.svg"),
-        ("lock", "lock.svg"),
-        ("unlock", "unlock.svg"),
         ("alpha_lock", "alpha-lock.svg"),
     ];
 

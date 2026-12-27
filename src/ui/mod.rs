@@ -1,4 +1,4 @@
-//! egui application shell: Darkline layout around [`AppState`].
+//! egui application shell: Wooly UI layout around [`AppState`].
 
 pub mod canvas;
 pub mod color_panel;
@@ -18,7 +18,7 @@ use crate::document::{Document, ScaleFilter};
 use crate::palette::parse_palette_bytes;
 use crate::recovery::RecoveryEntry;
 use crate::selection::Selection;
-use crate::settings::{self, ColorTheme};
+use crate::settings;
 use crate::state::{AppState, ClipboardImage, FloatingSelection, LiveFilterBackup};
 use crate::tools::{copy_rect, copy_region_selection, DirtyRect, ToolKind};
 use crate::updater::{self, UpdateApplyResult, UpdateCheckResult};
@@ -32,16 +32,21 @@ use io::{
     initial_dialog_dir, paste_premul_from_clipboard, read_text_from_clipboard, IoEvent, IoManager,
 };
 use layers_panel::{execute_delete_layer, LayersAction, LayersPanelState};
-use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use theme::resolve_theme;
 use top_bar::TopBarAction;
+use wooly_settings::{SIDEBAR_MAX_W, SIDEBAR_MIN_W};
+use wooly_ui::chrome::{
+    paint_busy_overlay, paint_csd_border, paint_drop_files_overlay, show_sidebar_resize_handle,
+    ToastState, OPTIONS_BAR_HEIGHT, STATUS_HUD_HEIGHT, TOP_BAR_HEIGHT, WORKSPACE_TOOLBAR_HEIGHT,
+};
+#[cfg(test)]
+use wooly_updater::allowed_external_url;
+use wooly_updater::open_https_url;
 
-const TOAST_DURATION: Duration = Duration::from_millis(2400);
 #[cfg(not(test))]
 const AUTOSAVE_SECS: u64 = 30;
-const SIDEBAR_MIN_W: f32 = 196.0;
-const SIDEBAR_MAX_W: f32 = 360.0;
 const MAX_CLOSED_TABS: usize = 10;
 const MAX_CLOSED_TAB_BYTES: usize = 128 * 1024 * 1024;
 
@@ -181,13 +186,6 @@ struct RecoveryLoadState {
     dir: PathBuf,
 }
 
-static CSD_BORDER_LAYER_ID: std::sync::LazyLock<egui::LayerId> = std::sync::LazyLock::new(|| {
-    egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("csd_window_border"),
-    )
-});
-
 type ClipboardFallback = Option<ClipboardImage>;
 type PastePayload = Option<(i32, i32, Vec<u8>)>;
 
@@ -246,7 +244,9 @@ pub struct WoolyApp {
     live_filter_debounce: Duration,
     pending_transform: Option<PendingTransform>,
     transform_seq: u64,
-    toast: Option<(Cow<'static, str>, Instant)>,
+    toast: ToastState,
+    #[cfg(test)]
+    last_toast: Option<String>,
     allow_close: bool,
     pending_update: Option<crate::updater::UpdateInfo>,
     closed_tabs: std::collections::VecDeque<ClosedTab>,
@@ -275,7 +275,7 @@ impl WoolyApp {
             app.show_crash_recovery_modal();
         }
         if app.modal.is_none() {
-            if let Some(log) = take_windows_update_failure_log() {
+            if let Some(log) = updater::take_windows_update_failure_log() {
                 app.modal = Some(ModalDialog::Alert {
                     title: "Update failed".into(),
                     message: log,
@@ -342,7 +342,9 @@ impl WoolyApp {
             live_filter_debounce: LIVE_FILTER_PREVIEW_DEBOUNCE,
             pending_transform: None,
             transform_seq: 0,
-            toast: None,
+            toast: ToastState::new(),
+            #[cfg(test)]
+            last_toast: None,
             allow_close: false,
             pending_update: None,
             closed_tabs: std::collections::VecDeque::new(),
@@ -362,19 +364,21 @@ impl WoolyApp {
         }
     }
 
-    fn show_toast(&mut self, message: impl Into<Cow<'static, str>>) {
-        self.toast = Some((message.into(), Instant::now()));
+    fn show_toast(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        #[cfg(test)]
+        {
+            self.last_toast = Some(message.clone());
+        }
+        self.toast.show(message);
     }
 
     #[cfg(test)]
     fn active_toast(&self) -> Option<&str> {
-        self.toast.as_ref().and_then(|(msg, at)| {
-            if at.elapsed() < TOAST_DURATION {
-                Some(msg.as_ref())
-            } else {
-                None
-            }
-        })
+        self.toast
+            .is_active()
+            .then_some(self.last_toast.as_deref())
+            .flatten()
     }
 
     fn replace_modal(&mut self, modal: ModalDialog) {
@@ -514,7 +518,6 @@ impl WoolyApp {
     fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.sync_theme(&ctx);
-        self.expire_toast();
         self.open_pending_paths(&ctx);
         self.handle_dropped_files(&ctx);
         self.handle_window_close(&ctx);
@@ -636,7 +639,7 @@ impl WoolyApp {
         let mut actions = Vec::new();
 
         egui::Panel::top("tab_strip")
-            .exact_size(38.0)
+            .exact_size(TOP_BAR_HEIGHT)
             .frame(widgets::panel_frame(
                 &theme,
                 egui::Margin::symmetric(8, 5),
@@ -644,7 +647,7 @@ impl WoolyApp {
             .show(ui, |ui| {
                 top_bar::show_tab_strip(
                     ui,
-                    &mut self.state,
+                    &self.state,
                     &mut self.atlas,
                     &theme,
                     !self.closed_tabs.is_empty(),
@@ -739,9 +742,9 @@ impl WoolyApp {
                 widgets::workspace_card_frame(&theme).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     let card = ui.max_rect();
-                    let tools_h = 36.0;
-                    let options_h = 30.0;
-                    let hud_h = 24.0;
+                    let tools_h = WORKSPACE_TOOLBAR_HEIGHT;
+                    let options_h = OPTIONS_BAR_HEIGHT;
+                    let hud_h = STATUS_HUD_HEIGHT;
                     let tools_rect = egui::Rect::from_min_max(
                         card.min,
                         egui::pos2(card.right(), card.top() + tools_h),
@@ -862,22 +865,7 @@ impl WoolyApp {
                         },
                     );
 
-                    if let Some((msg, started)) = self.toast.as_ref() {
-                        let elapsed = started.elapsed();
-                        if elapsed < TOAST_DURATION {
-                            let rem = (TOAST_DURATION - elapsed).as_secs_f32();
-                            let alpha = (rem / 0.35).clamp(0.0, 1.0);
-                            paint_floating_toast(ui.ctx(), &theme, canvas_rect, msg.as_ref(), alpha);
-                            if rem <= 0.36 {
-                                ctx.request_repaint();
-                            } else {
-                                ctx.request_repaint_after(
-                                    (TOAST_DURATION - elapsed)
-                                        .saturating_sub(Duration::from_millis(350)),
-                                );
-                            }
-                        }
-                    }
+                    self.toast.show_ui(ui.ctx(), &theme, canvas_rect);
                 });
             });
 
@@ -911,52 +899,23 @@ impl WoolyApp {
             }
         }
         if !busy && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            paint_drop_files_overlay(&ctx, &theme, self.canvas.last_viewport_rect);
+            paint_drop_files_overlay(
+                &ctx,
+                &theme,
+                self.canvas.last_viewport_rect,
+                "Drop image to open",
+            );
         }
         if let Some(pending) = self.pending_transform.as_ref() {
-            let label = pending.kind.label();
-            egui::Area::new(egui::Id::unique("transform_busy_overlay"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .interactable(false)
-                .show(&ctx, |ui| {
-                    egui::Frame::popup(&ctx.global_style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(label);
-                        });
-                    });
-                });
+            paint_busy_overlay(&ctx, "transform_busy_overlay", pending.kind.label());
         }
         if let Some(load) = self.recovery_load.as_ref() {
             let label = format!("Recovering tabs… {}/{}", load.loaded, load.total);
-            egui::Area::new(egui::Id::unique("recovery_busy_overlay"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .interactable(false)
-                .show(&ctx, |ui| {
-                    egui::Frame::popup(&ctx.global_style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(label);
-                        });
-                    });
-                });
+            paint_busy_overlay(&ctx, "recovery_busy_overlay", &label);
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
-        if let Some((_, at)) = self.toast.as_ref() {
-            ctx.request_repaint_after(TOAST_DURATION.saturating_sub(at.elapsed()));
-        }
-        if !maximized {
-            ctx.layer_painter(*CSD_BORDER_LAYER_ID)
-                .rect_stroke(
-                    content_rect,
-                    egui::CornerRadius::ZERO,
-                    egui::Stroke::new(1.0, theme.border_subtle),
-                    egui::StrokeKind::Inside,
-                );
-        }
+        paint_csd_border(&ctx, &theme, content_rect, maximized);
 
     }
 
@@ -969,54 +928,18 @@ impl WoolyApp {
         hover_pos: Option<egui::Pos2>,
         primary_pressed: bool,
     ) {
-        if modal_open
-            || maximized
+        let blocked = modal_open
             || self.state.brush_stroke_in_progress
             || self.state.active_drag_tool.is_some()
-            || canvas::CanvasViewState::has_active_draft(&self.state)
-        {
-            return;
-        }
-        let Some(pos) = hover_pos else {
-            return;
-        };
-        if !rect.is_positive() {
-            return;
-        }
-        const EDGE: f32 = 5.0;
-        const TOP_EDGE: f32 = 3.0;
-        let left = (pos.x - rect.left()).abs() <= EDGE;
-        let right = (rect.right() - pos.x).abs() <= EDGE;
-        let top = (pos.y - rect.top()).abs() <= TOP_EDGE;
-        let bottom = (rect.bottom() - pos.y).abs() <= EDGE;
-
-        let dir = match (left, right, top, bottom) {
-            (true, false, true, false) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
-            (false, true, true, false) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
-            (true, false, false, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
-            (false, true, false, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
-            (true, false, false, false) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
-            (false, true, false, false) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
-            (false, false, true, false) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
-            (false, false, false, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
-            _ => None,
-        };
-        if let Some((resize_dir, cursor)) = dir {
-            if !ctx.egui_is_using_pointer() {
-                ctx.set_cursor_icon(cursor);
-                if primary_pressed {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
-                }
-            }
-        }
-    }
-
-    fn expire_toast(&mut self) {
-        if let Some((_, at)) = &self.toast {
-            if at.elapsed() >= TOAST_DURATION {
-                self.toast = None;
-            }
-        }
+            || canvas::CanvasViewState::has_active_draft(&self.state);
+        wooly_ui::chrome::handle_csd_resize(
+            ctx,
+            blocked,
+            maximized,
+            rect,
+            hover_pos,
+            primary_pressed,
+        );
     }
 
     fn open_pending_paths(&mut self, ctx: &egui::Context) {
@@ -1555,11 +1478,27 @@ impl WoolyApp {
                 }
                 IoEvent::UpdateCheckDone { result, silent } => {
                     if silent {
-                        if let Ok(UpdateCheckResult::UpdateAvailable(info)) = result {
-                            if self.modal.is_none() {
-                                self.replace_modal(ModalDialog::Update(
-                                    UpdateDialogState::Available(info),
-                                ));
+                        if self.modal.is_none() {
+                            match result {
+                                Ok(UpdateCheckResult::UpdateAvailable(info)) => {
+                                    self.replace_modal(ModalDialog::Update(
+                                        UpdateDialogState::Available(info),
+                                    ));
+                                }
+                                Ok(UpdateCheckResult::ManualUpdateAvailable {
+                                    version,
+                                    tag_name,
+                                    release_page_url,
+                                }) => {
+                                    self.replace_modal(ModalDialog::Update(
+                                        UpdateDialogState::ManualAvailable {
+                                            version: version.to_string(),
+                                            tag_name,
+                                            release_page_url,
+                                        },
+                                    ));
+                                }
+                                _ => {}
                             }
                         }
                     } else {
@@ -1572,6 +1511,18 @@ impl WoolyApp {
                             Ok(UpdateCheckResult::UpdateAvailable(info)) => {
                                 UpdateDialogState::Available(info)
                             }
+                            Ok(UpdateCheckResult::ManualUpdateAvailable {
+                                version,
+                                tag_name,
+                                release_page_url,
+                            }) => UpdateDialogState::ManualAvailable {
+                                version: version.to_string(),
+                                tag_name,
+                                release_page_url,
+                            },
+                            Ok(_) => UpdateDialogState::Error(
+                                "Unsupported update status from updater.".into(),
+                            ),
                             Err(err) => UpdateDialogState::Error(err),
                         };
                         self.replace_modal(ModalDialog::Update(next));
@@ -1583,7 +1534,7 @@ impl WoolyApp {
                 IoEvent::UpdateApplyDone(result) => match result {
                     Ok(UpdateApplyResult::ReadyToRelaunch { exe, args }) => {
                         if let Err(err) = updater::spawn_relaunch_helper(&exe, &args) {
-                            self.show_update_error(err.to_string());
+                            self.show_update_error(format!("{err:#}"));
                         } else {
                             self.pending_relaunch = true;
                             self.try_quit(ctx);
@@ -1592,6 +1543,11 @@ impl WoolyApp {
                     Ok(UpdateApplyResult::ExitForWindowsReplace) => {
                         self.pending_relaunch = true;
                         self.try_quit(ctx);
+                    }
+                    Ok(_) => {
+                        self.show_update_error(
+                            "Unsupported update apply outcome from updater.".into(),
+                        );
                     }
                     Err(err) => self.show_update_error(err),
                 },
@@ -3550,7 +3506,7 @@ impl WoolyApp {
                 }
             }
             DialogOutcome::OpenUrl(url) => {
-                open_url(&url);
+                open_https_url(&url);
             }
             DialogOutcome::ScaleImage {
                 width,
@@ -3904,47 +3860,6 @@ impl WoolyApp {
     }
 }
 
-fn show_sidebar_resize_handle(
-    ctx: &egui::Context,
-    id: &'static str,
-    edge_x: f32,
-    y_range: egui::Rangef,
-    theme: &ThemeColors,
-) -> Option<(f32, bool)> {
-    let height = (y_range.max - y_range.min).max(1.0);
-    let mut result = None;
-    egui::Area::new(egui::Id::unique(id))
-        .order(egui::Order::Middle)
-        .fixed_pos(egui::pos2(edge_x - 3.0, y_range.min))
-        .interactable(true)
-        .show(ctx, |ui| {
-            let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(6.0, height), egui::Sense::drag());
-            if resp.hovered() || resp.dragged() {
-                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                let color = if resp.dragged() {
-                    theme.accent
-                } else {
-                    theme.border_strong
-                };
-                ui.painter().vline(
-                    rect.center().x,
-                    rect.y_range(),
-                    egui::Stroke::new(2.0, color),
-                );
-            }
-            if resp.dragged() || resp.drag_stopped() {
-                let dx = if resp.dragged() {
-                    resp.drag_delta().x
-                } else {
-                    0.0
-                };
-                result = Some((dx, resp.drag_stopped()));
-            }
-        });
-    result
-}
-
 fn copy_from_layer_and_selection(
     layer: &crate::document::Layer,
     selection: &Option<Selection>,
@@ -4227,105 +4142,6 @@ fn split_close_candidates<'a>(
     (to_close, dirty)
 }
 
-fn paint_floating_toast(
-    ctx: &egui::Context,
-    theme: &ThemeColors,
-    canvas_rect: egui::Rect,
-    message: &str,
-    alpha: f32,
-) {
-    if !canvas_rect.is_positive() || alpha <= 0.01 {
-        return;
-    }
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("wooly_floating_toast"),
-    ));
-    let scale_alpha = |c: egui::Color32, mul: f32| {
-        let a = ((c.a() as f32) * mul).round().clamp(0.0, 255.0) as u8;
-        egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
-    };
-    let text_color = scale_alpha(theme.text_primary, alpha);
-    let galley = painter.layout_no_wrap(
-        message.to_owned(),
-        egui::FontId::proportional(12.0),
-        text_color,
-    );
-    let pad = egui::vec2(12.0, 6.0);
-    let size = galley.size() + pad * 2.0;
-    let center_x = canvas_rect.center().x;
-    let bottom_y = (canvas_rect.bottom() - 14.0).max(canvas_rect.top() + size.y + 4.0);
-    let rect = egui::Rect::from_min_size(
-        egui::pos2((center_x - size.x * 0.5).round(), (bottom_y - size.y).round()),
-        size,
-    );
-    let bg = scale_alpha(theme.bg_surface, alpha * 0.94);
-    let border = scale_alpha(theme.border_strong, alpha);
-    painter.rect_filled(rect, 8.0, bg);
-    painter.rect_stroke(
-        rect,
-        8.0,
-        egui::Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(rect.min + pad, galley, text_color);
-}
-
-fn paint_drop_files_overlay(
-    ctx: &egui::Context,
-    theme: &ThemeColors,
-    canvas_rect: egui::Rect,
-) {
-    let rect = ctx.content_rect();
-    if !rect.is_positive() {
-        return;
-    }
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Tooltip,
-        egui::Id::unique("wooly_drop_files_overlay"),
-    ));
-    let scrim = if theme.dark {
-        egui::Color32::from_black_alpha(130)
-    } else {
-        egui::Color32::from_rgba_unmultiplied(245, 245, 245, 165)
-    };
-    painter.rect_filled(rect, 0.0, scrim);
-    let target = if canvas_rect.is_positive() {
-        canvas_rect.shrink(12.0)
-    } else {
-        rect.shrink(16.0)
-    };
-    if target.is_positive() {
-        painter.rect_stroke(
-            target,
-            10.0,
-            egui::Stroke::new(2.0, theme.accent),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let galley = painter.layout_no_wrap(
-        "Drop image to open".to_owned(),
-        egui::FontId::proportional(15.0),
-        theme.text_primary,
-    );
-    let pad = egui::vec2(20.0, 12.0);
-    let card_size = galley.size() + pad * 2.0;
-    let card_center = if target.is_positive() {
-        target.center()
-    } else {
-        rect.center()
-    };
-    let card = egui::Rect::from_center_size(card_center, card_size);
-    painter.rect_filled(card, 10.0, theme.bg_surface);
-    painter.rect_stroke(
-        card,
-        10.0,
-        egui::Stroke::new(1.0, theme.border_strong),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(card.min + pad, galley, theme.text_primary);
-}
-
 fn consume_event(ctx: &egui::Context, pred: impl Fn(&egui::Event) -> bool) -> bool {
     ctx.input_mut(|i| {
         if let Some(idx) = i.events.iter().position(&pred) {
@@ -4353,28 +4169,7 @@ fn consume_paste_image_event(ctx: &egui::Context) -> Option<std::sync::Arc<egui:
 /// Because `NativeOptions::clipboard_shortcuts` is disabled so canvas copy/cut/paste
 /// can handle images directly, forward Ctrl/Cmd+X/C/V to focused `egui::TextEdit` widgets.
 fn translate_text_clipboard_shortcuts(ctx: &egui::Context) {
-    let is_cut = consume_key_logical_or_physical(ctx, egui::Modifiers::COMMAND, egui::Key::X)
-        || (cfg!(target_os = "windows")
-            && consume_key_logical_or_physical(ctx, egui::Modifiers::SHIFT, egui::Key::Delete));
-    if is_cut {
-        ctx.input_mut(|i| i.events.push(egui::Event::Cut));
-    }
-
-    let is_copy = consume_key_logical_or_physical(ctx, egui::Modifiers::COMMAND, egui::Key::C)
-        || (cfg!(target_os = "windows")
-            && consume_key_logical_or_physical(ctx, egui::Modifiers::CTRL, egui::Key::Insert));
-    if is_copy {
-        ctx.input_mut(|i| i.events.push(egui::Event::Copy));
-    }
-
-    let is_paste = consume_key_logical_or_physical(ctx, egui::Modifiers::COMMAND, egui::Key::V)
-        || (cfg!(target_os = "windows")
-            && consume_key_logical_or_physical(ctx, egui::Modifiers::SHIFT, egui::Key::Insert));
-    if is_paste {
-        if let Some(text) = read_text_from_clipboard() {
-            ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
-        }
-    }
+    wooly_ui::chrome::translate_text_clipboard_shortcuts(ctx, read_text_from_clipboard);
 }
 
 fn consume_key_logical_or_physical(
@@ -4405,73 +4200,6 @@ fn brush_size_step(size: f64) -> f64 {
     }
 }
 
-fn allowed_external_url(url: &str) -> bool {
-    url.starts_with("https://") && url.len() > "https://".len()
-}
-
-fn reap_child(spawn: std::io::Result<std::process::Child>) {
-    if let Ok(mut child) = spawn {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
-}
-
-fn open_url(url: &str) {
-    if !allowed_external_url(url) {
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        reap_child(std::process::Command::new("xdg-open").arg(url).spawn());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        reap_child(std::process::Command::new("open").arg(url).spawn());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        reap_child(
-            std::process::Command::new("rundll32.exe")
-                .args(["url.dll,FileProtocolHandler", url])
-                .spawn(),
-        );
-    }
-}
-
-fn take_windows_update_failure_log() -> Option<String> {
-    #[cfg(target_os = "windows")]
-    {
-        let path = std::env::temp_dir().join("wooly-paint-update.log");
-        let text = std::fs::read_to_string(&path).ok()?;
-        let _ = std::fs::remove_file(&path);
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        None
-    }
-}
-
-fn resolve_theme(ctx: &egui::Context, pref: ColorTheme) -> ThemeColors {
-    match pref {
-        ColorTheme::Light => ThemeColors::LIGHT,
-        ColorTheme::Dark => ThemeColors::DARK,
-        ColorTheme::System => {
-            if ctx.system_theme() == Some(egui::Theme::Light) {
-                ThemeColors::LIGHT
-            } else {
-                ThemeColors::DARK
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 fn test_recovery_dir() -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4499,6 +4227,7 @@ impl eframe::App for WoolyApp {
         }
         self.io.flush_recovery_maintenance();
         settings::persist(&self.state);
+        settings::flush();
     }
 }
 
@@ -5622,7 +5351,7 @@ mod visual_tests {
         app.handle_top_bar_action(&ctx, TopBarAction::FilterInvert);
         assert_eq!(app.active_toast(), Some("Layer is locked"));
         assert_eq!(app.state.doc.layers[0].pixel_premul(8, 8), applied_px);
-        app.toast = None;
+        app.toast.clear();
         app.handle_layers_action(LayersAction::FlipLayerX(0));
         assert_eq!(app.active_toast(), Some("Layer is locked"));
     }
@@ -5810,7 +5539,7 @@ mod visual_tests {
         // Dirty tab DownloadUpdate retains pending_update and Cancel clears it.
         app.state.modified = true;
         let info = crate::updater::UpdateInfo {
-            version: semver::Version::new(9, 9, 9),
+            version: updater::Version::new(9, 9, 9),
             tag_name: "v9.9.9".into(),
             release_page_url: "https://example.com".into(),
             download_url: "https://example.com/pkg.tar.gz".into(),
@@ -6392,13 +6121,13 @@ mod visual_tests {
         assert!(!allowed_external_url("http://example.com"));
         assert!(!allowed_external_url("file:///tmp/x"));
         assert!(!allowed_external_url("https://"));
-        open_url("file:///tmp/x");
+        open_https_url("file:///tmp/x");
     }
 
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn windows_update_failure_log_is_none_off_windows() {
-        assert!(take_windows_update_failure_log().is_none());
+        assert!(updater::take_windows_update_failure_log().is_none());
     }
 
 
@@ -7904,21 +7633,17 @@ mod visual_tests {
         );
 
         let mut app = WoolyApp::new_for_test(AppState::new());
-        app.show_toast("Saved");
-        assert!(matches!(
-            app.toast.as_ref().map(|(m, _)| m),
-            Some(Cow::Borrowed("Saved"))
-        ));
-        assert_eq!(app.active_toast(), Some("Saved"));
-        app.toast.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(3);
+        assert!(!app.toast.is_active());
         assert_eq!(app.active_toast(), None);
-        app.expire_toast();
-        assert!(app.toast.is_none());
+        app.show_toast("Saved");
+        assert!(app.toast.is_active());
+        assert_eq!(app.active_toast(), Some("Saved"));
+        app.toast.clear();
+        assert!(!app.toast.is_active());
+        assert_eq!(app.active_toast(), None);
         app.show_toast(format!("Exported ({})", "x.png"));
-        assert!(matches!(
-            app.toast.as_ref().map(|(m, _)| m),
-            Some(Cow::Owned(_))
-        ));
+        assert!(app.toast.is_active());
+        assert_eq!(app.active_toast(), Some("Exported (x.png)"));
     }
 
     #[test]
@@ -10272,5 +9997,65 @@ mod visual_tests {
         let cancel_pos = harness.get_by_label("Cancel").rect().center();
         pointer_click(&mut harness, cancel_pos);
         harness.run_steps(2);
+    }
+
+    #[test]
+    fn update_check_done_handles_manual_update_available() {
+        let ctx = egui::Context::default();
+        let make_manual = || UpdateCheckResult::ManualUpdateAvailable {
+            version: updater::Version::new(3, 1, 0),
+            tag_name: "v3.1.0".into(),
+            release_page_url: "https://github.com/Ldcracknell/wooly-paint/releases/tag/v3.1.0"
+                .into(),
+        };
+
+        // Silent launch check opens ManualAvailable when no modal is open.
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.io.push_test_event(IoEvent::UpdateCheckDone {
+            result: Ok(make_manual()),
+            silent: true,
+        });
+        app.poll_io(&ctx);
+        match &app.modal {
+            Some(ModalDialog::Update(UpdateDialogState::ManualAvailable {
+                version,
+                tag_name,
+                release_page_url,
+            })) => {
+                assert_eq!(version, "3.1.0");
+                assert_eq!(tag_name, "v3.1.0");
+                assert_eq!(
+                    release_page_url,
+                    "https://github.com/Ldcracknell/wooly-paint/releases/tag/v3.1.0"
+                );
+            }
+            other => panic!("expected ManualAvailable modal, got {:?}", other.is_some()),
+        }
+
+        // Silent launch check does not clobber an already open modal.
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.modal = Some(ModalDialog::Alert {
+            title: "Existing".into(),
+            message: "Keep me".into(),
+        });
+        app.io.push_test_event(IoEvent::UpdateCheckDone {
+            result: Ok(make_manual()),
+            silent: true,
+        });
+        app.poll_io(&ctx);
+        assert!(matches!(app.modal, Some(ModalDialog::Alert { .. })));
+
+        // Manual check replaces Checking modal with ManualAvailable.
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.modal = Some(ModalDialog::Update(UpdateDialogState::Checking));
+        app.io.push_test_event(IoEvent::UpdateCheckDone {
+            result: Ok(make_manual()),
+            silent: false,
+        });
+        app.poll_io(&ctx);
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::Update(UpdateDialogState::ManualAvailable { .. }))
+        ));
     }
 }

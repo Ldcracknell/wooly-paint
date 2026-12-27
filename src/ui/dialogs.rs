@@ -1,4 +1,4 @@
-//! Darkline-styled modal dialogs for document, palette, keybind, and update flows.
+//! Modal dialogs for document, palette, keybind, and update flows.
 
 use super::theme::ThemeColors;
 use super::widgets::{self, segmented_control};
@@ -10,10 +10,21 @@ use crate::document::{straight_to_premul, Document, ScaleFilter};
 use crate::state::AppState;
 use crate::tools::ToolKind;
 use crate::updater::{self, UpdateInfo};
-use egui::{Align2, Color32, CornerRadius, Frame, Id, Key, Order, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, Id, Key, Sense, Stroke, Ui, Vec2};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use wooly_ui::modal::{
+    body_label, enter_pressed, error_label, heading, muted_label, right_aligned_row,
+    show_alert_body, show_confirm_delete_body, show_crash_recovery_body, show_modal_window,
+    show_overwrite_confirm_body, show_shortcuts_reference_list, show_unsaved_changes_body,
+    show_update_dialog_body, ConfirmAction, CrashRecoveryAction, CrashRecoveryItem, ModalConfig,
+    ModalMode, ModalWindowResult, ShortcutGroup, UnsavedChangesAction, UnsavedChangesPrompt,
+    UpdateDialogAction, UpdateDialogSummary, UpdateDialogView, WIDTH_ALERT, WIDTH_CONFIRM_DELETE,
+    WIDTH_CRASH_RECOVERY, WIDTH_OVERWRITE_CONFIRM, WIDTH_SHORTCUTS, WIDTH_UNSAVED_CHANGES,
+    WIDTH_UPDATE,
+};
+use wooly_ui::widgets::{action_button, ButtonKind};
 
 const TOOLS: [ToolKind; 19] = ToolKind::ALL;
 const TOOL_COUNT: usize = TOOLS.len();
@@ -148,9 +159,18 @@ impl ResizeAnchor {
 #[derive(Debug)]
 pub enum UpdateDialogState {
     Checking,
-    UpToDate { current_version: String },
+    UpToDate {
+        current_version: String,
+    },
     Available(UpdateInfo),
-    Downloading { version: String },
+    ManualAvailable {
+        version: String,
+        tag_name: String,
+        release_page_url: String,
+    },
+    Downloading {
+        version: String,
+    },
     Error(String),
 }
 
@@ -394,7 +414,7 @@ fn modal_blocks_escape(modal: &ModalDialog) -> bool {
     )
 }
 
-/// Draw the dimmed scrim and the active Darkline modal. Returns the user's action.
+/// Draw the dimmed scrim and the active modal. Returns the user's action.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn show_modal_dialog(
     ctx: &egui::Context,
@@ -407,7 +427,7 @@ pub fn show_modal_dialog(
     show_modal_dialog_with_options(ctx, modal, state, atlas, theme, 0.0, &mut comparing)
 }
 
-/// Draw the active Darkline modal with an optional right inset for live-filter windows
+/// Draw the active modal with an optional right inset for live-filter windows
 /// (so they stay inside the canvas left of the Layers panel) and a Hold-to-Compare flag.
 pub fn show_modal_dialog_with_options(
     ctx: &egui::Context,
@@ -419,9 +439,6 @@ pub fn show_modal_dialog_with_options(
     live_filter_comparing: &mut bool,
 ) -> DialogOutcome {
     let live_filter = is_live_filter_modal(modal);
-    if !live_filter {
-        paint_scrim(ctx);
-    }
     let capturing = matches!(
         modal,
         ModalDialog::Keybinds {
@@ -429,267 +446,218 @@ pub fn show_modal_dialog_with_options(
             ..
         }
     );
-    if !capturing
-        && !modal_blocks_escape(modal)
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-    {
-        return if live_filter {
-            DialogOutcome::CancelLiveFilter
-        } else {
-            DialogOutcome::Closed
-        };
-    }
-
-    let open_key = Id::unique("wooly_modal_open_state");
-    let modal_id = modal_window_id(modal);
-    let just_opened = if matches!(
-        modal,
-        ModalDialog::NewDocument { .. }
-            | ModalDialog::ResizeCanvas { .. }
-            | ModalDialog::OversizePaste { .. }
-            | ModalDialog::NewPalette { .. }
-            | ModalDialog::Keybinds { .. }
-            | ModalDialog::Alert { .. }
-            | ModalDialog::ScaleImage { .. }
-            | ModalDialog::ExportImage { .. }
-            | ModalDialog::BrightnessContrast { .. }
-            | ModalDialog::HueSaturation { .. }
-            | ModalDialog::GaussianBlur { .. }
-            | ModalDialog::Levels { .. }
-            | ModalDialog::Curves { .. }
-            | ModalDialog::OverwriteConfirm { .. }
-    ) {
-        let frame = ctx.cumulative_frame_nr();
-        ctx.data_mut(|d| {
-            let state = d
-                .get_temp_mut_or_insert_with::<(&'static str, u64)>(open_key, || ("", 0));
-            let just = state.0 != modal_id || state.1 + 1 < frame;
-            *state = (modal_id, frame);
-            just
-        })
-    } else {
-        false
-    };
-
-    let mut outcome = DialogOutcome::KeepOpen;
     let min_width = match modal {
         ModalDialog::ManagePalettes { .. } => 540.0,
-        ModalDialog::Keybinds { .. } => 440.0,
+        ModalDialog::Keybinds { .. } => WIDTH_SHORTCUTS,
         ModalDialog::FlattenSaveWarning { .. } => 430.0,
-        ModalDialog::OverwriteConfirm { .. } => 390.0,
+        ModalDialog::OverwriteConfirm { .. } => WIDTH_OVERWRITE_CONFIRM,
         ModalDialog::OversizePaste { .. } => 380.0,
-        ModalDialog::UnsavedChanges { .. } => 370.0,
-        ModalDialog::CrashRecovery { .. } => 360.0,
+        ModalDialog::UnsavedChanges { .. } => WIDTH_UNSAVED_CHANGES,
+        ModalDialog::CrashRecovery { .. } => WIDTH_CRASH_RECOVERY,
         ModalDialog::Levels { .. } | ModalDialog::Curves { .. } => 340.0,
         ModalDialog::BrightnessContrast { .. }
         | ModalDialog::HueSaturation { .. }
         | ModalDialog::GaussianBlur { .. } => 332.0,
         ModalDialog::ScaleImage { .. } => 324.0,
         ModalDialog::ExportImage { .. } => 320.0,
-        ModalDialog::DeleteLayerConfirm { .. }
-        | ModalDialog::Alert { .. }
-        | ModalDialog::Update(_) => 320.0,
+        ModalDialog::DeleteLayerConfirm { .. } => WIDTH_CONFIRM_DELETE,
+        ModalDialog::Alert { .. } => WIDTH_ALERT,
+        ModalDialog::Update(_) => WIDTH_UPDATE,
         ModalDialog::ResizeCanvas { .. } => 308.0,
         ModalDialog::NewDocument { .. } => 300.0,
         ModalDialog::NewPalette { .. } => 290.0,
     };
 
-    let window_id = Id::unique(("wooly_modal_dialog", modal_id));
-    let mut window = egui::Window::new(modal_id)
-        .id(window_id)
-        .title_bar(false)
-        .collapsible(false)
-        .auto_sized()
-        .order(Order::Foreground)
-        .frame(
-            Frame::new()
-                .fill(theme.bg_surface)
-                .stroke(Stroke::new(1.0, theme.border_strong))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(16)),
-        );
-    window = if live_filter {
+    let mode = if live_filter {
         let screen = ctx.content_rect();
-        window.movable(true).default_pos(egui::pos2(
-            (screen.right() - live_filter_right_inset - min_width - 20.0).max(screen.left() + 12.0),
-            screen.top() + 124.0,
-        ))
+        ModalMode::Floating {
+            default_pos: egui::pos2(
+                (screen.right() - live_filter_right_inset - min_width - 20.0)
+                    .max(screen.left() + 12.0),
+                screen.top() + 124.0,
+            ),
+        }
     } else {
         *live_filter_comparing = false;
-        ctx.memory_mut(|m| {
-            m.set_modal_layer(egui::LayerId::new(Order::Foreground, window_id));
-        });
-        window
-            .movable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        ModalMode::Blocking
     };
 
-    window.show(ctx, |ui| {
-        ui.set_min_width(min_width);
-        ui.set_max_width(min_width);
-        outcome = match modal {
-            ModalDialog::NewDocument {
-                width,
-                height,
-                fill,
-            } => show_new_document(ui, ctx, theme, width, height, fill, just_opened),
-            ModalDialog::ResizeCanvas {
-                width,
-                height,
-                anchor,
-                fill,
-            } => show_resize_canvas(ui, ctx, theme, width, height, anchor, fill, just_opened),
-            ModalDialog::UnsavedChanges {
-                tab_queue,
-                quit_after,
-            } => show_unsaved_changes(ui, theme, state, tab_queue, *quit_after),
-            ModalDialog::OversizePaste { w, h, premul_data } => {
-                show_oversize_paste(ui, ctx, theme, state, *w, *h, premul_data, just_opened)
-            }
-            ModalDialog::NewPalette {
-                name,
-                error,
-                focus_requested,
-            } => show_new_palette(ui, ctx, theme, name, error, focus_requested, just_opened),
-            ModalDialog::ManagePalettes {
-                selected,
-                rename_buf,
-                new_name_buf,
-                error,
-            } => show_manage_palettes(
-                ui,
-                theme,
-                state,
-                selected,
-                rename_buf,
-                new_name_buf,
-                error,
-            ),
-            ModalDialog::Keybinds {
-                draft,
-                capturing,
-                error,
-            } => show_keybinds(ui, ctx, theme, atlas, draft, capturing, error, just_opened),
-            ModalDialog::DeleteLayerConfirm {
-                owner_tab_id,
-                layer_idx,
-                layer_name,
-            } => show_delete_layer(ui, theme, *owner_tab_id, *layer_idx, layer_name),
-            ModalDialog::Update(update) => show_update_dialog(ui, theme, update),
-            ModalDialog::Alert { title, message } => {
-                show_alert(ui, ctx, theme, title, message, just_opened)
-            }
-            ModalDialog::ScaleImage {
-                width,
-                height,
-                lock_aspect,
-                aspect,
-                filter,
-            } => show_scale_image(
-                ui,
-                ctx,
-                theme,
-                width,
-                height,
-                lock_aspect,
-                *aspect,
-                filter,
-                just_opened,
-            ),
-            ModalDialog::ExportImage {
-                format,
-                jpeg_quality,
-            } => show_export_image(ui, ctx, theme, format, jpeg_quality, just_opened),
-            ModalDialog::FlattenSaveWarning {
-                tab_id,
-                path,
-                close_after,
-                quit_after,
-            } => show_flatten_save_warning(ui, theme, *tab_id, path, *close_after, *quit_after),
-            ModalDialog::BrightnessContrast {
-                brightness,
-                contrast,
-                last_applied,
-            } => show_brightness_contrast(
-                ui,
-                ctx,
-                theme,
-                brightness,
-                contrast,
-                last_applied,
-                live_filter_comparing,
-                just_opened,
-            ),
-            ModalDialog::HueSaturation {
-                hue,
-                saturation,
-                lightness,
-                last_applied,
-            } => show_hue_saturation(
-                ui,
-                ctx,
-                theme,
-                hue,
-                saturation,
-                lightness,
-                last_applied,
-                live_filter_comparing,
-                just_opened,
-            ),
-            ModalDialog::GaussianBlur {
-                radius,
-                last_applied,
-            } => show_gaussian_blur(
-                ui,
-                ctx,
-                theme,
-                radius,
-                last_applied,
-                live_filter_comparing,
-                just_opened,
-            ),
-            ModalDialog::Levels {
-                channel,
-                params,
-                last_applied,
-                histogram,
-            } => show_levels(
-                ui,
-                ctx,
-                theme,
-                channel,
-                params,
-                last_applied,
-                histogram,
-                live_filter_comparing,
-                just_opened,
-            ),
-            ModalDialog::Curves {
-                channel,
-                params,
-                last_applied,
-                histogram,
-                active_point,
-            } => show_curves(
-                ui,
-                ctx,
-                theme,
-                channel,
-                params,
-                last_applied,
-                histogram,
-                active_point,
-                live_filter_comparing,
-                just_opened,
-            ),
-            ModalDialog::CrashRecovery { entries } => show_crash_recovery(ui, theme, entries),
-            ModalDialog::OverwriteConfirm { path, pending } => {
-                show_overwrite_confirm(ui, ctx, theme, path, pending, just_opened)
-            }
-        };
-    });
+    let config = ModalConfig {
+        id: modal_window_id(modal),
+        width: min_width,
+        mode,
+        blocks_escape: capturing || modal_blocks_escape(modal),
+        track_just_opened: true,
+    };
 
-    outcome
+    match show_modal_window(ctx, theme, config, |ui, just_opened| match modal {
+        ModalDialog::NewDocument {
+            width,
+            height,
+            fill,
+        } => show_new_document(ui, theme, width, height, fill, just_opened),
+        ModalDialog::ResizeCanvas {
+            width,
+            height,
+            anchor,
+            fill,
+        } => show_resize_canvas(ui, theme, width, height, anchor, fill, just_opened),
+        ModalDialog::UnsavedChanges {
+            tab_queue,
+            quit_after,
+        } => show_unsaved_changes(ui, theme, state, tab_queue, *quit_after),
+        ModalDialog::OversizePaste { w, h, premul_data } => {
+            show_oversize_paste(ui, ctx, theme, state, *w, *h, premul_data, just_opened)
+        }
+        ModalDialog::NewPalette {
+            name,
+            error,
+            focus_requested,
+        } => show_new_palette(ui, ctx, theme, name, error, focus_requested, just_opened),
+        ModalDialog::ManagePalettes {
+            selected,
+            rename_buf,
+            new_name_buf,
+            error,
+        } => show_manage_palettes(
+            ui,
+            theme,
+            state,
+            selected,
+            rename_buf,
+            new_name_buf,
+            error,
+        ),
+        ModalDialog::Keybinds {
+            draft,
+            capturing,
+            error,
+        } => show_keybinds(ui, ctx, theme, atlas, draft, capturing, error, just_opened),
+        ModalDialog::DeleteLayerConfirm {
+            owner_tab_id,
+            layer_idx,
+            layer_name,
+        } => show_delete_layer(ui, theme, *owner_tab_id, *layer_idx, layer_name),
+        ModalDialog::Update(update) => show_update_dialog(ui, theme, update, just_opened),
+        ModalDialog::Alert { title, message } => {
+            show_alert(ui, theme, title, message, just_opened)
+        }
+        ModalDialog::ScaleImage {
+            width,
+            height,
+            lock_aspect,
+            aspect,
+            filter,
+        } => show_scale_image(
+            ui,
+            theme,
+            width,
+            height,
+            lock_aspect,
+            *aspect,
+            filter,
+            just_opened,
+        ),
+        ModalDialog::ExportImage {
+            format,
+            jpeg_quality,
+        } => show_export_image(ui, theme, format, jpeg_quality, just_opened),
+        ModalDialog::FlattenSaveWarning {
+            tab_id,
+            path,
+            close_after,
+            quit_after,
+        } => show_flatten_save_warning(ui, theme, *tab_id, path, *close_after, *quit_after),
+        ModalDialog::BrightnessContrast {
+            brightness,
+            contrast,
+            last_applied,
+        } => show_brightness_contrast(
+            ui,
+            ctx,
+            theme,
+            brightness,
+            contrast,
+            last_applied,
+            live_filter_comparing,
+            just_opened,
+        ),
+        ModalDialog::HueSaturation {
+            hue,
+            saturation,
+            lightness,
+            last_applied,
+        } => show_hue_saturation(
+            ui,
+            ctx,
+            theme,
+            hue,
+            saturation,
+            lightness,
+            last_applied,
+            live_filter_comparing,
+            just_opened,
+        ),
+        ModalDialog::GaussianBlur {
+            radius,
+            last_applied,
+        } => show_gaussian_blur(
+            ui,
+            ctx,
+            theme,
+            radius,
+            last_applied,
+            live_filter_comparing,
+            just_opened,
+        ),
+        ModalDialog::Levels {
+            channel,
+            params,
+            last_applied,
+            histogram,
+        } => show_levels(
+            ui,
+            ctx,
+            theme,
+            channel,
+            params,
+            last_applied,
+            histogram,
+            live_filter_comparing,
+            just_opened,
+        ),
+        ModalDialog::Curves {
+            channel,
+            params,
+            last_applied,
+            histogram,
+            active_point,
+        } => show_curves(
+            ui,
+            ctx,
+            theme,
+            channel,
+            params,
+            last_applied,
+            histogram,
+            active_point,
+            live_filter_comparing,
+            just_opened,
+        ),
+        ModalDialog::CrashRecovery { entries } => show_crash_recovery(ui, theme, entries),
+        ModalDialog::OverwriteConfirm { path, pending } => {
+            show_overwrite_confirm(ui, theme, path, pending)
+        }
+    }) {
+        ModalWindowResult::Escaped => {
+            if live_filter {
+                DialogOutcome::CancelLiveFilter
+            } else {
+                DialogOutcome::Closed
+            }
+        }
+        ModalWindowResult::Body(outcome) => outcome,
+    }
 }
 
 /// Resize every layer, keeping content pinned to `anchor` and filling new pixels.
@@ -746,19 +714,6 @@ pub fn try_assign_keybind(
     }
 }
 
-fn paint_scrim(ctx: &egui::Context) {
-    let rect = ctx.viewport_rect();
-    egui::Area::new(Id::unique("wooly_modal_scrim"))
-        .order(Order::Middle)
-        .fixed_pos(rect.min)
-        .interactable(true)
-        .show(ctx, |ui| {
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
-            ui.allocate_rect(rect, Sense::CLICK);
-        });
-}
-
 fn modal_window_id(modal: &ModalDialog) -> &'static str {
     match modal {
         ModalDialog::NewDocument { .. } => "New document",
@@ -784,104 +739,26 @@ fn modal_window_id(modal: &ModalDialog) -> &'static str {
     }
 }
 
-fn heading(ui: &mut Ui, theme: &ThemeColors, text: &str) {
-    ui.label(
-        egui::RichText::new(text)
-            .size(16.0)
-            .color(theme.text_primary)
-            .strong(),
-    );
-    ui.add_space(8.0);
-}
-
-fn body_label(ui: &mut Ui, theme: &ThemeColors, text: impl Into<String>) {
-    ui.label(egui::RichText::new(text.into()).color(theme.text_secondary));
-}
-
-fn muted_label(ui: &mut Ui, theme: &ThemeColors, text: impl Into<String>) {
-    ui.label(
-        egui::RichText::new(text.into())
-            .size(12.0)
-            .color(theme.text_muted),
-    );
-}
-
-fn error_label(ui: &mut Ui, theme: &ThemeColors, text: &str) {
-    ui.label(egui::RichText::new(text).color(theme.danger).size(12.0));
-}
-
-fn darkline_button(
-    ui: &mut Ui,
-    theme: &ThemeColors,
-    label: impl Into<String>,
-    kind: ButtonKind,
-) -> bool {
-    let fill = match kind {
-        ButtonKind::Primary => theme.accent,
-        ButtonKind::Secondary => theme.bg_elevated,
-        ButtonKind::Danger => theme.danger,
-    };
-    let text = match kind {
-        ButtonKind::Primary if theme.dark => theme.bg_base,
-        ButtonKind::Primary => Color32::WHITE,
-        ButtonKind::Danger => Color32::WHITE,
-        ButtonKind::Secondary => theme.text_primary,
-    };
-    let stroke = match kind {
-        ButtonKind::Secondary => Stroke::new(1.0, theme.border_strong),
-        _ => Stroke::NONE,
-    };
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).color(text).size(13.0))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(72.0, 28.0)),
-    )
-    .clicked()
-}
-
-#[derive(Clone, Copy)]
-enum ButtonKind {
-    Primary,
-    Secondary,
-    Danger,
-}
-
-fn enter_pressed(ctx: &egui::Context, just_opened: bool) -> bool {
-    if just_opened || ctx.memory(|m| m.focused()).is_some() {
-        return false;
-    }
-    ctx.input(|i| i.key_pressed(Key::Enter))
-}
-
-fn right_aligned_row(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_contents);
-    });
-}
-
 fn confirm_cancel_row(
     ui: &mut Ui,
-    ctx: &egui::Context,
     theme: &ThemeColors,
     just_opened: bool,
     confirm_label: &str,
     kind: ButtonKind,
     make_outcome: impl FnOnce() -> DialogOutcome,
 ) -> DialogOutcome {
-    let mut outcome = DialogOutcome::KeepOpen;
-    right_aligned_row(ui, |ui| {
-        if darkline_button(ui, theme, confirm_label, kind) || enter_pressed(ctx, just_opened) {
-            outcome = make_outcome();
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
-        {
-            outcome = DialogOutcome::Closed;
-        }
-    });
-    outcome
+    match wooly_ui::modal::confirm_cancel_row(
+        ui,
+        theme,
+        just_opened,
+        confirm_label,
+        kind,
+        true,
+    ) {
+        Some(ConfirmAction::Confirm) => make_outcome(),
+        Some(ConfirmAction::Cancel) => DialogOutcome::Closed,
+        None => DialogOutcome::KeepOpen,
+    }
 }
 
 fn clamp_dim(value: i32) -> u32 {
@@ -973,7 +850,6 @@ fn dim_pair_with_presets(
 
 fn show_new_document(
     ui: &mut Ui,
-    ctx: &egui::Context,
     theme: &ThemeColors,
     width: &mut i32,
     height: &mut i32,
@@ -987,7 +863,6 @@ fn show_new_document(
     ui.add_space(12.0);
     confirm_cancel_row(
         ui,
-        ctx,
         theme,
         just_opened,
         "Create",
@@ -1003,7 +878,6 @@ fn show_new_document(
 #[allow(clippy::too_many_arguments)]
 fn show_resize_canvas(
     ui: &mut Ui,
-    ctx: &egui::Context,
     theme: &ThemeColors,
     width: &mut i32,
     height: &mut i32,
@@ -1028,7 +902,6 @@ fn show_resize_canvas(
     ui.add_space(12.0);
     confirm_cancel_row(
         ui,
-        ctx,
         theme,
         just_opened,
         "Resize",
@@ -1098,48 +971,30 @@ fn show_unsaved_changes(
     tab_queue: &[u64],
     quit_after: bool,
 ) -> DialogOutcome {
-    heading(ui, theme, "Unsaved changes");
     let Some(&tab_id) = tab_queue.first() else {
+        heading(ui, theme, "Unsaved changes");
         return DialogOutcome::KeepOpen;
     };
     let name = state.tab_display_base_name(tab_id);
-    let message = if tab_queue.len() > 1 {
-        format!(
-            "Save changes to \"{name}\" before closing? ({} documents remaining)",
-            tab_queue.len()
-        )
-    } else if quit_after {
-        format!("Save changes to \"{name}\" before quitting?")
-    } else {
-        format!("Save changes to \"{name}\" before closing?")
+    let prompt = UnsavedChangesPrompt {
+        doc_name: &name,
+        remaining_count: tab_queue.len(),
+        quit_after,
     };
-    body_label(ui, theme, message);
-    ui.add_space(12.0);
-    let mut outcome = DialogOutcome::KeepOpen;
-    right_aligned_row(ui, |ui| {
-        if darkline_button(ui, theme, "Save", ButtonKind::Primary) {
-            outcome = DialogOutcome::UnsavedSave {
-                tab_id,
-                remaining_queue: tab_queue[1..].to_vec(),
-                quit_after,
-            };
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && darkline_button(ui, theme, "Don't Save", ButtonKind::Danger)
-        {
-            outcome = DialogOutcome::UnsavedDiscard {
-                tab_id,
-                remaining_queue: tab_queue[1..].to_vec(),
-                quit_after,
-            };
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
-        {
-            outcome = DialogOutcome::Closed;
-        }
-    });
-    outcome
+    match show_unsaved_changes_body(ui, theme, &prompt) {
+        Some(UnsavedChangesAction::Save) => DialogOutcome::UnsavedSave {
+            tab_id,
+            remaining_queue: tab_queue[1..].to_vec(),
+            quit_after,
+        },
+        Some(UnsavedChangesAction::DontSave) => DialogOutcome::UnsavedDiscard {
+            tab_id,
+            remaining_queue: tab_queue[1..].to_vec(),
+            quit_after,
+        },
+        Some(UnsavedChangesAction::Cancel) => DialogOutcome::Closed,
+        None => DialogOutcome::KeepOpen,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1166,7 +1021,7 @@ fn show_oversize_paste(
     let mut outcome = DialogOutcome::KeepOpen;
     let confirm = enter_pressed(ctx, just_opened);
     right_aligned_row(ui, |ui| {
-        if darkline_button(ui, theme, "Expand Canvas", ButtonKind::Primary) || confirm {
+        if action_button(ui, theme, "Expand Canvas", ButtonKind::Primary) || confirm {
             outcome = DialogOutcome::OversizePasteApply {
                 w,
                 h,
@@ -1175,7 +1030,7 @@ fn show_oversize_paste(
             };
         }
         if matches!(outcome, DialogOutcome::KeepOpen)
-            && darkline_button(ui, theme, "Keep Canvas Size", ButtonKind::Secondary)
+            && action_button(ui, theme, "Keep Canvas Size", ButtonKind::Secondary)
         {
             outcome = DialogOutcome::OversizePasteApply {
                 w,
@@ -1185,7 +1040,7 @@ fn show_oversize_paste(
             };
         }
         if matches!(outcome, DialogOutcome::KeepOpen)
-            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
+            && action_button(ui, theme, "Cancel", ButtonKind::Secondary)
         {
             outcome = DialogOutcome::Closed;
         }
@@ -1220,7 +1075,7 @@ fn show_new_palette(
     let mut outcome = DialogOutcome::KeepOpen;
     let confirm = enter_pressed(ctx, just_opened);
     right_aligned_row(ui, |ui| {
-        if darkline_button(ui, theme, "Create", ButtonKind::Primary) || confirm {
+        if action_button(ui, theme, "Create", ButtonKind::Primary) || confirm {
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 *error = Some("Enter a palette name.".into());
@@ -1229,7 +1084,7 @@ fn show_new_palette(
             }
         }
         if matches!(outcome, DialogOutcome::KeepOpen)
-            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
+            && action_button(ui, theme, "Cancel", ButtonKind::Secondary)
         {
             outcome = DialogOutcome::Closed;
         }
@@ -1280,7 +1135,7 @@ fn show_manage_palettes(
                     .desired_width(f32::INFINITY)
                     .hint_text("New palette name"),
             );
-            if darkline_button(ui, theme, "Create", ButtonKind::Secondary) {
+            if action_button(ui, theme, "Create", ButtonKind::Secondary) {
                 let trimmed = new_name_buf.trim();
                 if trimmed.is_empty() {
                     *error = Some("Enter a palette name.".into());
@@ -1295,10 +1150,10 @@ fn show_manage_palettes(
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if darkline_button(ui, theme, "Import", ButtonKind::Secondary) {
+                if action_button(ui, theme, "Import", ButtonKind::Secondary) {
                     outcome = DialogOutcome::ImportPalette;
                 }
-                if darkline_button(ui, theme, "Export", ButtonKind::Secondary) {
+                if action_button(ui, theme, "Export", ButtonKind::Secondary) {
                     outcome = DialogOutcome::ExportPalette(*selected);
                 }
             });
@@ -1313,7 +1168,7 @@ fn show_manage_palettes(
                     .hint_text("Palette name"),
             );
             ui.horizontal(|ui| {
-                if darkline_button(ui, theme, "Apply", ButtonKind::Primary) {
+                if action_button(ui, theme, "Apply", ButtonKind::Primary) {
                     let keep = *selected;
                     if state.palette_book.rename(keep, rename_buf) {
                         *rename_buf = state.palette_book.entries[keep].name.clone();
@@ -1326,7 +1181,7 @@ fn show_manage_palettes(
                 }
                 let can_delete = *selected != 0 && state.palette_book.entries.len() > 1;
                 ui.add_enabled_ui(can_delete, |ui| {
-                    if darkline_button(ui, theme, "Delete", ButtonKind::Danger)
+                    if action_button(ui, theme, "Delete", ButtonKind::Danger)
                         && state.palette_book.remove_at(*selected)
                     {
                         *selected = (*selected).min(state.palette_book.entries.len() - 1);
@@ -1415,7 +1270,7 @@ fn show_manage_palettes(
     }
     ui.add_space(12.0);
     right_aligned_row(ui, |ui| {
-        if darkline_button(ui, theme, "Close", ButtonKind::Secondary) {
+        if action_button(ui, theme, "Close", ButtonKind::Secondary) {
             outcome = DialogOutcome::Closed;
         }
     });
@@ -1504,7 +1359,7 @@ fn show_keybinds(
                             egui::RichText::new(tool.display_name()).color(theme.text_primary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if darkline_button(ui, theme, "Clear", ButtonKind::Secondary) {
+                            if action_button(ui, theme, "Clear", ButtonKind::Secondary) {
                                 if let Some((_, bound)) = draft.iter_mut().find(|(t, _)| *t == tool)
                                 {
                                     *bound = None;
@@ -1524,7 +1379,7 @@ fn show_keybinds(
                                     None => Cow::Borrowed("Unassigned"),
                                 }
                             };
-                            if darkline_button(
+                            if action_button(
                                 ui,
                                 theme,
                                 pill,
@@ -1554,7 +1409,7 @@ fn show_keybinds(
     let mut outcome = DialogOutcome::KeepOpen;
     let mut reset_clicked = false;
     ui.horizontal(|ui| {
-        if active_tab == 0 && darkline_button(ui, theme, "Reset Defaults", ButtonKind::Secondary) {
+        if active_tab == 0 && action_button(ui, theme, "Reset Defaults", ButtonKind::Secondary) {
             *draft = AppState::default_tool_keybinds();
             *capturing = None;
             *error = None;
@@ -1562,13 +1417,13 @@ fn show_keybinds(
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !reset_clicked
-                && (darkline_button(ui, theme, "Save", ButtonKind::Primary)
+                && (action_button(ui, theme, "Save", ButtonKind::Primary)
                     || (capturing.is_none() && enter_pressed(ctx, just_opened)))
             {
                 outcome = DialogOutcome::SaveKeybinds(draft.clone());
             }
             if matches!(outcome, DialogOutcome::KeepOpen)
-                && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
+                && action_button(ui, theme, "Cancel", ButtonKind::Secondary)
             {
                 outcome = DialogOutcome::Closed;
             }
@@ -1578,10 +1433,10 @@ fn show_keybinds(
 }
 
 fn show_builtin_shortcuts_reference(ui: &mut Ui, theme: &ThemeColors) {
-    const GROUPS: &[(&str, &[(&str, &str)])] = &[
-        (
-            "Canvas & Navigation",
-            &[
+    const GROUPS: &[ShortcutGroup<'static>] = &[
+        ShortcutGroup {
+            title: "Canvas & Navigation",
+            items: &[
                 ("Pan canvas", "Space + Drag / Middle-Drag"),
                 ("Zoom in / out", "Scroll / Pinch / Ctrl+±"),
                 ("Fit / 100%", "Ctrl+0 / Ctrl+1"),
@@ -1589,20 +1444,20 @@ fn show_builtin_shortcuts_reference(ui: &mut Ui, theme: &ThemeColors) {
                 ("Toggle sidebars (Zen)", "Tab"),
                 ("Switch tabs", "Ctrl+Tab / Ctrl+Shift+Tab"),
             ],
-        ),
-        (
-            "Painting & Colors",
-            &[
+        },
+        ShortcutGroup {
+            title: "Painting & Colors",
+            items: &[
                 ("Resize brush", "[ / ] or Ctrl+Alt+Drag"),
                 ("Temporary eyedropper", "Hold Alt"),
                 ("Swap FG / BG", "X"),
                 ("Default Black / White", "D"),
                 ("Secondary color stroke", "Right-click drag"),
             ],
-        ),
-        (
-            "Selection & Transform",
-            &[
+        },
+        ShortcutGroup {
+            title: "Selection & Transform",
+            items: &[
                 ("Select All / Deselect", "Ctrl+A / Ctrl+D"),
                 ("Invert selection", "Ctrl+Shift+I"),
                 ("Add / Subtract / Intersect", "Shift / Alt / Shift+Alt"),
@@ -1610,10 +1465,10 @@ fn show_builtin_shortcuts_reference(ui: &mut Ui, theme: &ThemeColors) {
                 ("Nudge floating selection", "Arrows / Shift+Arrows"),
                 ("Commit / Cancel draft", "Enter / Esc"),
             ],
-        ),
-        (
-            "Layers, Adjustments & Clipboard",
-            &[
+        },
+        ShortcutGroup {
+            title: "Layers, Adjustments & Clipboard",
+            items: &[
                 ("New / Duplicate layer", "Ctrl+Shift+N / Ctrl+J"),
                 ("Solo / Unsolo layer", "Alt+Click Eye"),
                 ("Levels / Curves", "Ctrl+L / Ctrl+M"),
@@ -1622,33 +1477,9 @@ fn show_builtin_shortcuts_reference(ui: &mut Ui, theme: &ThemeColors) {
                 ("Copy / Copy Merged", "Ctrl+C / Ctrl+Shift+C"),
                 ("Paste / Paste as Layer", "Ctrl+V / Ctrl+Shift+V"),
             ],
-        ),
+        },
     ];
-
-    for (gi, (title, rows)) in GROUPS.iter().enumerate() {
-        if gi > 0 {
-            ui.add_space(8.0);
-        }
-        muted_label(ui, theme, *title);
-        ui.add_space(3.0);
-        for (action, keys) in *rows {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(*action)
-                        .size(12.0)
-                        .color(theme.text_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(*keys)
-                            .monospace()
-                            .size(11.0)
-                            .color(theme.text_secondary),
-                    );
-                });
-            });
-        }
-    }
+    show_shortcuts_reference_list(ui, theme, GROUPS);
 }
 
 fn swallow_capture_navigation_keys(ctx: &egui::Context) {
@@ -1771,176 +1602,112 @@ fn show_delete_layer(
     layer_idx: usize,
     layer_name: &str,
 ) -> DialogOutcome {
-    heading(ui, theme, "Delete layer");
-    body_label(
-        ui,
-        theme,
-        format!("Delete layer \"{layer_name}\"? This cannot be undone from this dialog."),
-    );
-    ui.add_space(12.0);
-    let mut outcome = DialogOutcome::KeepOpen;
-    right_aligned_row(ui, |ui| {
-        if darkline_button(ui, theme, "Delete", ButtonKind::Danger) {
-            outcome = DialogOutcome::ConfirmDeleteLayer {
-                owner_tab_id,
-                layer_idx,
-            };
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
-        {
-            outcome = DialogOutcome::Closed;
-        }
-    });
-    outcome
+    let message =
+        format!("Delete layer \"{layer_name}\"? This cannot be undone from this dialog.");
+    match show_confirm_delete_body(ui, theme, "Delete layer", message, "Delete") {
+        Some(ConfirmAction::Confirm) => DialogOutcome::ConfirmDeleteLayer {
+            owner_tab_id,
+            layer_idx,
+        },
+        Some(ConfirmAction::Cancel) => DialogOutcome::Closed,
+        None => DialogOutcome::KeepOpen,
+    }
 }
 
 fn show_update_dialog(
     ui: &mut Ui,
     theme: &ThemeColors,
     update: &UpdateDialogState,
+    just_opened: bool,
 ) -> DialogOutcome {
-    heading(ui, theme, "Updates");
-    let mut outcome = DialogOutcome::KeepOpen;
-    match update {
-        UpdateDialogState::Checking => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                body_label(ui, theme, "Checking for updates…");
-            });
-        }
+    let packaged;
+    let version_str;
+    let view = match update {
+        UpdateDialogState::Checking => UpdateDialogView::Checking,
         UpdateDialogState::UpToDate { current_version } => {
-            if current_version.is_empty() {
-                body_label(
-                    ui,
-                    theme,
-                    format!(
-                        "You are on the latest version (v{})",
-                        updater::packaged_version()
-                    ),
-                );
+            let ver = if current_version.is_empty() {
+                packaged = updater::packaged_version().to_string();
+                packaged.as_str()
             } else {
-                body_label(
-                    ui,
-                    theme,
-                    format!("You are on the latest version (v{current_version})"),
-                );
+                current_version.as_str()
+            };
+            UpdateDialogView::UpToDate {
+                current_version: ver,
             }
-            ui.add_space(12.0);
-            right_aligned_row(ui, |ui| {
-                if darkline_button(ui, theme, "Close", ButtonKind::Primary) {
-                    outcome = DialogOutcome::Closed;
-                }
-            });
         }
         UpdateDialogState::Available(info) => {
-            body_label(ui, theme, format!("Version {} is available.", info.version));
-            ui.add_space(4.0);
-            muted_label(
-                ui,
-                theme,
-                format!(
-                    "Release {} — download and install to update.",
-                    info.tag_name
-                ),
-            );
-            muted_label(ui, theme, "Downloads are verified with SHA-256.");
-            ui.add_space(12.0);
-            right_aligned_row(ui, |ui| {
-                if darkline_button(ui, theme, "Download & Install", ButtonKind::Primary) {
-                    outcome = DialogOutcome::DownloadUpdate(info.clone());
-                }
-                if matches!(outcome, DialogOutcome::KeepOpen)
-                    && darkline_button(ui, theme, "View Release", ButtonKind::Secondary)
-                {
-                    outcome = DialogOutcome::OpenUrl(info.release_page_url.clone());
-                }
-                if matches!(outcome, DialogOutcome::KeepOpen)
-                    && darkline_button(ui, theme, "Later", ButtonKind::Secondary)
-                {
-                    outcome = DialogOutcome::Closed;
-                }
-            });
+            version_str = info.version.to_string();
+            UpdateDialogView::Available(UpdateDialogSummary {
+                version: &version_str,
+                tag_name: &info.tag_name,
+                release_page_url: &info.release_page_url,
+            })
         }
-        UpdateDialogState::Downloading { version } => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                body_label(ui, theme, format!("Downloading version {version}…"));
-            });
-        }
-        UpdateDialogState::Error(message) => {
-            error_label(ui, theme, message);
-            ui.add_space(12.0);
-            right_aligned_row(ui, |ui| {
-                if darkline_button(ui, theme, "Close", ButtonKind::Primary) {
-                    outcome = DialogOutcome::Closed;
-                }
-            });
-        }
+        UpdateDialogState::ManualAvailable {
+            version,
+            tag_name,
+            release_page_url,
+        } => UpdateDialogView::ManualAvailable(UpdateDialogSummary {
+            version,
+            tag_name,
+            release_page_url,
+        }),
+        UpdateDialogState::Downloading { version } => UpdateDialogView::Downloading { version },
+        UpdateDialogState::Error(message) => UpdateDialogView::Error(message),
+    };
+    match show_update_dialog_body(ui, theme, view, just_opened) {
+        Some(UpdateDialogAction::DownloadAndInstall) => match update {
+            UpdateDialogState::Available(info) => DialogOutcome::DownloadUpdate(info.clone()),
+            _ => DialogOutcome::KeepOpen,
+        },
+        Some(UpdateDialogAction::ViewRelease) => match update {
+            UpdateDialogState::Available(info) => {
+                DialogOutcome::OpenUrl(info.release_page_url.clone())
+            }
+            UpdateDialogState::ManualAvailable {
+                release_page_url, ..
+            } => DialogOutcome::OpenUrl(release_page_url.clone()),
+            _ => DialogOutcome::KeepOpen,
+        },
+        Some(UpdateDialogAction::Close) => DialogOutcome::Closed,
+        None => DialogOutcome::KeepOpen,
     }
-    outcome
 }
 
 fn show_alert(
     ui: &mut Ui,
-    ctx: &egui::Context,
     theme: &ThemeColors,
     title: &str,
     message: &str,
     just_opened: bool,
 ) -> DialogOutcome {
-    heading(ui, theme, title);
-    body_label(ui, theme, message);
-    ui.add_space(12.0);
-    let mut outcome = DialogOutcome::KeepOpen;
-    right_aligned_row(ui, |ui| {
-        if darkline_button(ui, theme, "OK", ButtonKind::Primary) || enter_pressed(ctx, just_opened)
-        {
-            outcome = DialogOutcome::Closed;
-        }
-    });
-    outcome
+    if show_alert_body(ui, theme, title, message, just_opened) {
+        DialogOutcome::Closed
+    } else {
+        DialogOutcome::KeepOpen
+    }
 }
 
 fn show_overwrite_confirm(
     ui: &mut Ui,
-    ctx: &egui::Context,
     theme: &ThemeColors,
     path: &mut PathBuf,
     pending: &mut PendingOverwrite,
-    just_opened: bool,
 ) -> DialogOutcome {
-    heading(ui, theme, "Replace existing file?");
-    body_label(
-        ui,
-        theme,
-        "A file with that name already exists. Replacing it will overwrite its contents.",
-    );
-    ui.add_space(4.0);
-    muted_label(ui, theme, path.display().to_string());
-    ui.add_space(12.0);
-    let mut outcome = DialogOutcome::KeepOpen;
-    let confirm = enter_pressed(ctx, just_opened);
-    right_aligned_row(ui, |ui| {
-        if darkline_button(ui, theme, "Replace", ButtonKind::Danger) || confirm {
-            outcome = DialogOutcome::ConfirmOverwrite {
-                path: std::mem::take(path),
-                pending: std::mem::replace(
-                    pending,
-                    PendingOverwrite::Export {
-                        tab_id: 0,
-                        jpeg_quality: 0,
-                    },
-                ),
-            };
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary)
-        {
-            outcome = DialogOutcome::Closed;
-        }
-    });
-    outcome
+    match show_overwrite_confirm_body(ui, theme, path) {
+        Some(ConfirmAction::Confirm) => DialogOutcome::ConfirmOverwrite {
+            path: std::mem::take(path),
+            pending: std::mem::replace(
+                pending,
+                PendingOverwrite::Export {
+                    tab_id: 0,
+                    jpeg_quality: 0,
+                },
+            ),
+        },
+        Some(ConfirmAction::Cancel) => DialogOutcome::Closed,
+        None => DialogOutcome::KeepOpen,
+    }
 }
 
 /// Recompute the locked dimension after `changed` is edited. `changed_is_width` selects the axis.
@@ -1976,7 +1743,6 @@ fn export_format_index(format: ExportFormat) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn show_scale_image(
     ui: &mut Ui,
-    ctx: &egui::Context,
     theme: &ThemeColors,
     width: &mut i32,
     height: &mut i32,
@@ -2014,7 +1780,6 @@ fn show_scale_image(
     ui.add_space(12.0);
     confirm_cancel_row(
         ui,
-        ctx,
         theme,
         just_opened,
         "Scale",
@@ -2029,7 +1794,6 @@ fn show_scale_image(
 
 fn show_export_image(
     ui: &mut Ui,
-    ctx: &egui::Context,
     theme: &ThemeColors,
     format: &mut ExportFormat,
     jpeg_quality: &mut u8,
@@ -2048,7 +1812,7 @@ fn show_export_image(
         ui.add_space(4.0);
         let mut quality = (*jpeg_quality).clamp(1, 100) as i32;
         ui.horizontal(|ui| {
-            widgets::darkline_slider(ui, theme, &mut quality, 1, 100, 180.0);
+            widgets::slider(ui, theme, &mut quality, 1, 100, 180.0);
             ui.label(
                 egui::RichText::new(format!("{quality}%"))
                     .size(12.0)
@@ -2068,7 +1832,6 @@ fn show_export_image(
     ui.add_space(12.0);
     confirm_cancel_row(
         ui,
-        ctx,
         theme,
         just_opened,
         "Choose File…",
@@ -2099,7 +1862,7 @@ fn show_flatten_save_warning(
     ui.add_space(12.0);
     let mut outcome = DialogOutcome::KeepOpen;
     ui.horizontal_wrapped(|ui| {
-        if darkline_button(ui, theme, "Save as .ora", ButtonKind::Primary) {
+        if action_button(ui, theme, "Save as .ora", ButtonKind::Primary) {
             outcome = DialogOutcome::FlattenWarningSaveOra {
                 tab_id,
                 path: path.to_path_buf(),
@@ -2107,13 +1870,13 @@ fn show_flatten_save_warning(
                 quit_after,
             };
         }
-        if darkline_button(ui, theme, "Export Copy", ButtonKind::Secondary) {
+        if action_button(ui, theme, "Export Copy", ButtonKind::Secondary) {
             outcome = DialogOutcome::FlattenWarningExportCopy {
                 tab_id,
                 path: path.to_path_buf(),
             };
         }
-        if darkline_button(ui, theme, "Flatten & Save", ButtonKind::Danger) {
+        if action_button(ui, theme, "Flatten & Save", ButtonKind::Danger) {
             outcome = DialogOutcome::FlattenWarningFlattenAndSave {
                 tab_id,
                 path: path.to_path_buf(),
@@ -2121,7 +1884,7 @@ fn show_flatten_save_warning(
                 quit_after,
             };
         }
-        if darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
+        if action_button(ui, theme, "Cancel", ButtonKind::Secondary) {
             outcome = DialogOutcome::Closed;
         }
     });
@@ -2183,7 +1946,7 @@ fn scaled_slider_row(
 ) {
     live_filter_slider_row(ui, theme, label, |ui| {
         let mut steps = (*value / scale).round() as i32;
-        let response = widgets::darkline_slider(
+        let response = widgets::slider(
             ui,
             theme,
             &mut steps,
@@ -2222,7 +1985,7 @@ fn live_filter_actions(
     let mut action = None;
     let mut reset_clicked = false;
     ui.horizontal(|ui| {
-        if darkline_button(ui, theme, "Reset", ButtonKind::Secondary) {
+        if action_button(ui, theme, "Reset", ButtonKind::Secondary) {
             reset();
             reset_clicked = true;
         }
@@ -2254,12 +2017,12 @@ fn live_filter_actions(
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !reset_clicked
-                && (darkline_button(ui, theme, "Apply", ButtonKind::Primary)
+                && (action_button(ui, theme, "Apply", ButtonKind::Primary)
                     || enter_pressed(ctx, just_opened))
             {
                 action = Some(LiveFilterAction::Apply);
             }
-            if action.is_none() && darkline_button(ui, theme, "Cancel", ButtonKind::Secondary) {
+            if action.is_none() && action_button(ui, theme, "Cancel", ButtonKind::Secondary) {
                 action = Some(LiveFilterAction::Cancel);
             }
         });
@@ -2640,7 +2403,7 @@ fn show_levels(
     // Log-centered gamma slider: -100..=100 maps cleanly to 0.25..=4.0 with 0 => 1.00.
     live_filter_slider_row(ui, theme, "Gamma", |ui| {
         let mut g_steps = ((ch.gamma.clamp(0.25, 4.0).log2() / 2.0) * 100.0).round() as i32;
-        let resp = widgets::darkline_slider(ui, theme, &mut g_steps, -100, 100, LIVE_FILTER_SLIDER_WIDTH);
+        let resp = widgets::slider(ui, theme, &mut g_steps, -100, 100, LIVE_FILTER_SLIDER_WIDTH);
         if resp.changed() {
             let g = 2.0_f32.powf((g_steps as f32 / 100.0) * 2.0);
             ch.gamma = (g * 100.0).round() / 100.0;
@@ -2943,49 +2706,18 @@ fn show_crash_recovery(
     theme: &ThemeColors,
     entries: &[(u64, String, Option<PathBuf>)],
 ) -> DialogOutcome {
-    heading(ui, theme, "Crash recovery");
-    body_label(
-        ui,
-        theme,
-        "Wooly Paint found unsaved work from a previous session.",
-    );
-    ui.add_space(8.0);
-    Frame::new()
-        .fill(theme.bg_elevated)
-        .stroke(Stroke::new(1.0, theme.border_subtle))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("crash_recovery_list")
-                .max_height(220.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    if entries.is_empty() {
-                        muted_label(ui, theme, "No recoverable tabs.");
-                    }
-                    for (_tab_id, title, path) in entries {
-                        ui.label(egui::RichText::new(title).color(theme.text_primary));
-                        if let Some(path) = path {
-                            muted_label(ui, theme, path.display().to_string());
-                        }
-                        ui.add_space(6.0);
-                    }
-                });
-        });
-    ui.add_space(12.0);
-    let mut outcome = DialogOutcome::KeepOpen;
-    right_aligned_row(ui, |ui| {
-        if darkline_button(ui, theme, "Recover Tabs", ButtonKind::Primary) {
-            outcome = DialogOutcome::RecoverTabs;
-        }
-        if matches!(outcome, DialogOutcome::KeepOpen)
-            && darkline_button(ui, theme, "Discard All", ButtonKind::Danger)
-        {
-            outcome = DialogOutcome::DiscardRecovery;
-        }
-    });
-    outcome
+    let items: Vec<CrashRecoveryItem<'_>> = entries
+        .iter()
+        .map(|(_tab_id, title, path)| CrashRecoveryItem {
+            title: title.as_str(),
+            path: path.as_deref(),
+        })
+        .collect();
+    match show_crash_recovery_body(ui, theme, "Wooly Paint", &items) {
+        Some(CrashRecoveryAction::RecoverTabs) => DialogOutcome::RecoverTabs,
+        Some(CrashRecoveryAction::DiscardAll) => DialogOutcome::DiscardRecovery,
+        None => DialogOutcome::KeepOpen,
+    }
 }
 
 fn anchor_offset(old: u32, new: u32, align: i32) -> i32 {
@@ -3801,7 +3533,7 @@ mod tests {
 
     #[test]
     fn enter_requires_no_focus_and_not_just_opened() {
-        // Opening frame ignores Enter even with no focused widget.
+        // Destructive OverwriteConfirm must NOT auto-confirm on Enter even after opening frame.
         let ctx = egui::Context::default();
         let mut modal = ModalDialog::OverwriteConfirm {
             path: PathBuf::from("/tmp/existing.png"),
@@ -3828,10 +3560,31 @@ mod tests {
             outcome = show_modal_dialog(&ctx, &mut modal, &mut state, &mut atlas, &theme);
         });
         out.textures_delta.clear();
-        assert!(matches!(
-            outcome,
-            DialogOutcome::ConfirmOverwrite { .. }
-        ));
+        assert!(
+            matches!(outcome, DialogOutcome::KeepOpen),
+            "destructive OverwriteConfirm must not auto-confirm on Enter"
+        );
+
+        // Non-destructive NewDocument ignores Enter on opening frame, then confirms on the next.
+        let ctx = egui::Context::default();
+        let mut new_doc = ModalDialog::NewDocument {
+            width: 800,
+            height: 600,
+            fill: CanvasFillMode::White,
+        };
+        let mut out = ctx.run_ui(enter_input(), |_ui| {
+            outcome = show_modal_dialog(&ctx, &mut new_doc, &mut state, &mut atlas, &theme);
+        });
+        out.textures_delta.clear();
+        assert!(
+            matches!(outcome, DialogOutcome::KeepOpen),
+            "Enter on opening frame must not confirm NewDocument"
+        );
+        let mut out = ctx.run_ui(enter_input(), |_ui| {
+            outcome = show_modal_dialog(&ctx, &mut new_doc, &mut state, &mut atlas, &theme);
+        });
+        out.textures_delta.clear();
+        assert!(matches!(outcome, DialogOutcome::CreateNewDocument { .. }));
 
         // Enter on focused Cancel activates Cancel instead of the primary action.
         let mut harness = dialog_harness(ModalDialog::OverwriteConfirm {
@@ -3985,7 +3738,7 @@ mod tests {
         switch_dialog(
             &mut harness,
             ModalDialog::Update(UpdateDialogState::Available(UpdateInfo {
-                version: semver::Version::new(2, 0, 0),
+                version: updater::Version::new(2, 0, 0),
                 tag_name: "v2.0.0".into(),
                 release_page_url: "https://example.com/release".into(),
                 download_url: "https://example.com/pkg.tar.gz".into(),
@@ -4241,6 +3994,43 @@ mod tests {
             updater::packaged_version()
         );
         harness.get_by_label(&expected);
+        harness.key_press(Key::Enter);
+        harness.step();
+        assert!(matches!(harness.state().last_action, DialogOutcome::Closed));
+
+        switch_dialog(
+            &mut harness,
+            ModalDialog::Update(UpdateDialogState::Error("network error".into())),
+        );
+        harness.key_press(Key::Enter);
+        harness.step();
+        assert!(matches!(harness.state().last_action, DialogOutcome::Closed));
+    }
+
+    #[test]
+    fn update_manual_available_opens_release_url_or_closes() {
+        let mut harness = dialog_harness(ModalDialog::Update(UpdateDialogState::ManualAvailable {
+            version: "3.0.0".into(),
+            tag_name: "v3.0.0".into(),
+            release_page_url: "https://github.com/Ldcracknell/wooly-paint/releases/tag/v3.0.0"
+                .into(),
+        }));
+        harness.step();
+        harness.get_by_label("Version 3.0.0 is available.");
+        click_modal(&mut harness, "View Release");
+        match &harness.state().last_action {
+            DialogOutcome::OpenUrl(url) => {
+                assert_eq!(
+                    url,
+                    "https://github.com/Ldcracknell/wooly-paint/releases/tag/v3.0.0"
+                );
+            }
+            other => panic!("expected OpenUrl, got {other:?}"),
+        }
+
+        harness.state_mut().last_action = DialogOutcome::KeepOpen;
+        click_modal(&mut harness, "Later");
+        assert!(matches!(harness.state().last_action, DialogOutcome::Closed));
     }
 
     #[test]

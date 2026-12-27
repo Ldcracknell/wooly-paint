@@ -1,4 +1,4 @@
-//! Darkline left color & palette sidebar.
+//! Left color & palette sidebar.
 
 use super::theme::ThemeColors;
 use super::widgets;

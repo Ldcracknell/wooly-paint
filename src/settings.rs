@@ -5,44 +5,19 @@ use crate::state::AppState;
 use crate::tools::ToolKind;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::JoinHandle;
+use std::sync::OnceLock;
+#[cfg(not(test))]
+use wooly_settings::GlobalSettingsWriter;
+#[cfg(test)]
+use wooly_settings::{SettingsErrorLogger, SettingsWriteFn, SettingsWriter};
+use wooly_settings::{
+    clamp_sidebar_width, record_recent_path, sanitize_recent_paths, settings_path,
+    DEFAULT_LEFT_SIDEBAR_WIDTH, DEFAULT_RIGHT_SIDEBAR_WIDTH,
+};
+pub use wooly_settings::{ColorTheme, MAX_RECENT_FILES};
 
-/// Max paths kept in File → Recent Files and in settings.json.
-pub const MAX_RECENT_FILES: usize = 5;
-
-const CONFIG_DIR: &str = "wooly-paint";
-const SETTINGS_FILE: &str = "settings.json";
+const APP_SLUG: &str = "wooly-paint";
 const PALETTE_SCHEMA_VERSION: u32 = 2;
-static SETTINGS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Appearance preference stored as `"default"`, `"light"`, or `"dark"`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum ColorTheme {
-    #[default]
-    System,
-    Light,
-    Dark,
-}
-
-impl ColorTheme {
-    pub fn from_storage(s: &str) -> Self {
-        match s.trim() {
-            "light" => Self::Light,
-            "dark" => Self::Dark,
-            _ => Self::System,
-        }
-    }
-
-    pub fn to_storage(self) -> &'static str {
-        match self {
-            Self::Light => "light",
-            Self::Dark => "dark",
-            Self::System => "default",
-        }
-    }
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -78,8 +53,8 @@ impl Default for FileSettings {
             gpu_compositing: false,
             deleted_builtin_palettes: Vec::new(),
             palette_schema: 0,
-            left_sidebar_width: 236.0,
-            right_sidebar_width: 228.0,
+            left_sidebar_width: DEFAULT_LEFT_SIDEBAR_WIDTH,
+            right_sidebar_width: DEFAULT_RIGHT_SIDEBAR_WIDTH,
             pressure_size: true,
             pressure_opacity: false,
             check_updates_on_launch: true,
@@ -127,37 +102,7 @@ struct StoredBind {
 
 fn config_path() -> &'static Path {
     static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
-    CONFIG_PATH.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            let base = std::env::var_os("APPDATA")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    let mut h = std::env::var_os("USERPROFILE")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("."));
-                    h.push("AppData");
-                    h.push("Roaming");
-                    h
-                });
-            return base.join(CONFIG_DIR).join(SETTINGS_FILE);
-        }
-        #[cfg(not(windows))]
-        {
-            let base = std::env::var_os("XDG_CONFIG_HOME")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    let mut h = std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("."));
-                    h.push(".config");
-                    h
-                });
-            base.join(CONFIG_DIR).join(SETTINGS_FILE)
-        }
-    })
+    CONFIG_PATH.get_or_init(|| settings_path(APP_SLUG))
 }
 
 fn tool_to_name(t: ToolKind) -> &'static str {
@@ -266,16 +211,10 @@ fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (ColorTheme, bool) {
     }
     state.show_pixel_grid = parsed.show_pixel_grid;
     state.gpu_compositing = parsed.gpu_compositing;
-    state.left_sidebar_width = if parsed.left_sidebar_width.is_finite() {
-        parsed.left_sidebar_width.clamp(196.0, 360.0)
-    } else {
-        236.0
-    };
-    state.right_sidebar_width = if parsed.right_sidebar_width.is_finite() {
-        parsed.right_sidebar_width.clamp(196.0, 360.0)
-    } else {
-        228.0
-    };
+    state.left_sidebar_width =
+        clamp_sidebar_width(parsed.left_sidebar_width, DEFAULT_LEFT_SIDEBAR_WIDTH);
+    state.right_sidebar_width =
+        clamp_sidebar_width(parsed.right_sidebar_width, DEFAULT_RIGHT_SIDEBAR_WIDTH);
     state.pressure_size = parsed.pressure_size;
     state.pressure_opacity = parsed.pressure_opacity;
     state.check_updates_on_launch = parsed.check_updates_on_launch;
@@ -286,13 +225,11 @@ fn load_from_bytes(state: &mut AppState, bytes: &[u8]) -> (ColorTheme, bool) {
         .last_new_doc_height
         .clamp(1, crate::document::MAX_CANVAS_DIMENSION);
     state.last_new_doc_fill = parsed.last_new_doc_fill.min(2);
-    state.recent_files = parsed
-        .recent_files
-        .into_iter()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .take(MAX_RECENT_FILES)
-        .collect();
+    state.recent_files = sanitize_recent_paths(
+        parsed.recent_files.into_iter().map(PathBuf::from),
+        MAX_RECENT_FILES,
+        true,
+    );
     let theme = ColorTheme::from_storage(parsed.color_scheme.trim());
     state.color_theme = theme;
     (theme, merged_presets)
@@ -310,42 +247,9 @@ pub fn load_into(state: &mut AppState) -> ColorTheme {
     theme
 }
 
+#[cfg(test)]
 fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(SETTINGS_FILE);
-    let n = SETTINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".{file_name}.wooly-tmp-{}-{n}",
-        std::process::id()
-    ));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        if path.exists() && !path.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "destination is not a regular file",
-            ));
-        }
-        std::fs::rename(&tmp, path)?;
-        #[cfg(not(windows))]
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    wooly_settings::atomic_write(path, contents.as_bytes())
 }
 
 fn file_settings_ref(state: &AppState) -> FileSettingsRef<'_> {
@@ -366,8 +270,14 @@ fn file_settings_ref(state: &AppState) -> FileSettingsRef<'_> {
         gpu_compositing: state.gpu_compositing,
         deleted_builtin_palettes: &state.palette_book.deleted_builtin_palettes,
         palette_schema: PALETTE_SCHEMA_VERSION,
-        left_sidebar_width: state.left_sidebar_width.clamp(196.0, 360.0),
-        right_sidebar_width: state.right_sidebar_width.clamp(196.0, 360.0),
+        left_sidebar_width: clamp_sidebar_width(
+            state.left_sidebar_width,
+            DEFAULT_LEFT_SIDEBAR_WIDTH,
+        ),
+        right_sidebar_width: clamp_sidebar_width(
+            state.right_sidebar_width,
+            DEFAULT_RIGHT_SIDEBAR_WIDTH,
+        ),
         pressure_size: state.pressure_size,
         pressure_opacity: state.pressure_opacity,
         check_updates_on_launch: state.check_updates_on_launch,
@@ -406,8 +316,14 @@ fn file_settings(state: &AppState) -> FileSettings {
         gpu_compositing: state.gpu_compositing,
         deleted_builtin_palettes: state.palette_book.deleted_builtin_palettes.clone(),
         palette_schema: PALETTE_SCHEMA_VERSION,
-        left_sidebar_width: state.left_sidebar_width.clamp(196.0, 360.0),
-        right_sidebar_width: state.right_sidebar_width.clamp(196.0, 360.0),
+        left_sidebar_width: clamp_sidebar_width(
+            state.left_sidebar_width,
+            DEFAULT_LEFT_SIDEBAR_WIDTH,
+        ),
+        right_sidebar_width: clamp_sidebar_width(
+            state.right_sidebar_width,
+            DEFAULT_RIGHT_SIDEBAR_WIDTH,
+        ),
         pressure_size: state.pressure_size,
         pressure_opacity: state.pressure_opacity,
         check_updates_on_launch: state.check_updates_on_launch,
@@ -421,52 +337,16 @@ fn file_settings(state: &AppState) -> FileSettings {
     }
 }
 
-#[cfg(not(test))]
-fn log_error(message: &str) {
-    #[cfg(debug_assertions)]
-    eprintln!("{message}");
-    let path = config_path().with_file_name("wooly-paint.log");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write;
-        let _ = writeln!(file, "{message}");
-    }
-}
-
 fn serialize_settings(state: &AppState) -> Result<String, String> {
     serde_json::to_string_pretty(&file_settings_ref(state))
-        .map_err(|err| format!("wooly-paint: failed to serialize settings: {err}"))
+        .map_err(|err| format!("{APP_SLUG}: failed to serialize settings: {err}"))
 }
 
 /// Write serialized settings to `path` atomically unless the file already holds those bytes.
 /// Returns `Ok(true)` when the file was written, `Ok(false)` when the write was skipped.
+#[cfg(test)]
 fn write_settings_bytes(path: &Path, json: &str) -> Result<bool, String> {
-    if std::fs::read(path).ok().as_deref() == Some(json.as_bytes()) {
-        return Ok(false);
-    }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if !parent.is_dir() {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "wooly-paint: failed to create settings dir {}: {err}",
-                    parent.display()
-                )
-            })?;
-        }
-    }
-    atomic_write(path, json).map_err(|err| {
-        format!(
-            "wooly-paint: failed to persist settings to {}: {err}",
-            path.display()
-        )
-    })?;
-    Ok(true)
+    wooly_settings::write_settings_bytes(APP_SLUG, path, json)
 }
 
 /// Serialize `state` and write it to `path` atomically unless the file already holds those bytes.
@@ -477,171 +357,8 @@ fn persist_to_path(state: &AppState, path: &Path) -> Result<bool, String> {
     write_settings_bytes(path, &json)
 }
 
-type SettingsWriteFn = Box<dyn Fn(&Path, &str) -> Result<bool, String> + Send + Sync>;
-type SettingsErrorLogger = Box<dyn Fn(&str) + Send + Sync>;
-
-struct WriterState {
-    pending: Option<(u64, String)>,
-    submitted: u64,
-    completed: u64,
-    worker_alive: bool,
-    shutdown: bool,
-}
-
-struct WriterShared {
-    path: PathBuf,
-    state: Mutex<WriterState>,
-    condvar: Condvar,
-    write: SettingsWriteFn,
-    log_error: SettingsErrorLogger,
-}
-
-fn lock_writer_state(mutex: &Mutex<WriterState>) -> std::sync::MutexGuard<'_, WriterState> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn wait_writer_state<'a>(
-    condvar: &Condvar,
-    guard: std::sync::MutexGuard<'a, WriterState>,
-) -> std::sync::MutexGuard<'a, WriterState> {
-    condvar
-        .wait(guard)
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn settings_writer_loop(shared: Arc<WriterShared>) {
-    struct ExitGuard(Arc<WriterShared>);
-    impl Drop for ExitGuard {
-        fn drop(&mut self) {
-            let mut state = lock_writer_state(&self.0.state);
-            state.worker_alive = false;
-            self.0.condvar.notify_all();
-        }
-    }
-    let _exit_guard = ExitGuard(Arc::clone(&shared));
-    loop {
-        let (generation, json) = {
-            let mut state = lock_writer_state(&shared.state);
-            loop {
-                if let Some(job) = state.pending.take() {
-                    break job;
-                }
-                if state.shutdown {
-                    return;
-                }
-                state = wait_writer_state(&shared.condvar, state);
-            }
-        };
-        if let Err(message) = (shared.write)(&shared.path, &json) {
-            (shared.log_error)(&message);
-        }
-        let mut state = lock_writer_state(&shared.state);
-        state.completed = state.completed.max(generation);
-        shared.condvar.notify_all();
-    }
-}
-
-/// Background settings writer that coalesces rapid updates to the latest pending write.
-struct SettingsWriter {
-    shared: Arc<WriterShared>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl SettingsWriter {
-    fn start(path: PathBuf, log_error: SettingsErrorLogger) -> Self {
-        Self::start_with(path, log_error, Box::new(write_settings_bytes))
-    }
-
-    fn start_with(path: PathBuf, log_error: SettingsErrorLogger, write: SettingsWriteFn) -> Self {
-        let shared = Arc::new(WriterShared {
-            path,
-            state: Mutex::new(WriterState {
-                pending: None,
-                submitted: 0,
-                completed: 0,
-                worker_alive: true,
-                shutdown: false,
-            }),
-            condvar: Condvar::new(),
-            write,
-            log_error,
-        });
-        let worker = std::thread::Builder::new()
-            .name("settings-writer".to_string())
-            .spawn({
-                let shared = Arc::clone(&shared);
-                move || settings_writer_loop(shared)
-            })
-            .ok();
-        if worker.is_none() {
-            lock_writer_state(&shared.state).worker_alive = false;
-        }
-        Self { shared, worker }
-    }
-
-    /// Queue `json` for writing, replacing any pending write that has not started yet.
-    fn submit(&self, json: String) {
-        let mut state = lock_writer_state(&self.shared.state);
-        if !state.worker_alive {
-            drop(state);
-            if let Err(message) = (self.shared.write)(&self.shared.path, &json) {
-                (self.shared.log_error)(&message);
-            }
-            return;
-        }
-        state.submitted += 1;
-        let generation = state.submitted;
-        state.pending = Some((generation, json));
-        self.shared.condvar.notify_all();
-    }
-
-    /// Block until every write submitted before this call has completed (or failed).
-    fn flush(&self) {
-        let mut state = lock_writer_state(&self.shared.state);
-        let target = state.submitted;
-        while state.completed < target && state.worker_alive {
-            state = wait_writer_state(&self.shared.condvar, state);
-        }
-    }
-}
-
-impl Drop for SettingsWriter {
-    fn drop(&mut self) {
-        {
-            let mut state = lock_writer_state(&self.shared.state);
-            state.shutdown = true;
-            self.shared.condvar.notify_all();
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
 #[cfg(not(test))]
-static SETTINGS_WRITER: OnceLock<SettingsWriter> = OnceLock::new();
-
-#[cfg(not(test))]
-extern "C" {
-    fn atexit(callback: extern "C" fn()) -> i32;
-}
-
-#[cfg(not(test))]
-extern "C" fn flush_settings_at_exit() {
-    flush();
-}
-
-#[cfg(not(test))]
-fn global_writer() -> &'static SettingsWriter {
-    SETTINGS_WRITER.get_or_init(|| {
-        // SAFETY: `flush_settings_at_exit` only locks the settings writer mutex and waits for
-        // its worker thread to finish any pending write; both remain valid during process exit.
-        let _ = unsafe { atexit(flush_settings_at_exit) };
-        SettingsWriter::start(config_path().to_path_buf(), Box::new(log_error))
-    })
-}
+static SETTINGS_WRITER: GlobalSettingsWriter = GlobalSettingsWriter::new(APP_SLUG);
 
 /// Write current preferences to disk (best-effort; logs I/O errors to a log file).
 ///
@@ -655,8 +372,8 @@ pub fn persist(state: &AppState) {
     #[cfg(not(test))]
     {
         match serialize_settings(state) {
-            Ok(json) => global_writer().submit(json),
-            Err(message) => log_error(&message),
+            Ok(json) => SETTINGS_WRITER.submit(json),
+            Err(message) => SETTINGS_WRITER.log_error(&message),
         }
     }
 }
@@ -673,12 +390,8 @@ pub fn persist_sync(state: &AppState) {
     #[cfg(not(test))]
     {
         match serialize_settings(state) {
-            Ok(json) => {
-                let writer = global_writer();
-                writer.submit(json);
-                writer.flush();
-            }
-            Err(message) => log_error(&message),
+            Ok(json) => SETTINGS_WRITER.submit_sync(json),
+            Err(message) => SETTINGS_WRITER.log_error(&message),
         }
     }
 }
@@ -689,24 +402,20 @@ pub fn persist_sync(state: &AppState) {
 /// exit/quit paths and tests may also call it explicitly.
 pub fn flush() {
     #[cfg(not(test))]
-    if let Some(writer) = SETTINGS_WRITER.get() {
-        writer.flush();
-    }
+    SETTINGS_WRITER.flush();
 }
 
 /// Move `path` to the front of the recent list (deduped) and cap at [`MAX_RECENT_FILES`], without writing disk.
 pub fn record_recent_open_no_persist(state: &mut AppState, path: PathBuf) {
-    state.recent_files.retain(|p| p != &path);
-    state.recent_files.insert(0, path);
-    state.recent_files.truncate(MAX_RECENT_FILES);
+    record_recent_path(&mut state.recent_files, path, MAX_RECENT_FILES);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
     use std::time::{Duration, Instant};
 
     fn temp_settings_path(name: &str) -> (PathBuf, PathBuf) {
@@ -746,7 +455,8 @@ mod tests {
         assert_eq!(ColorTheme::from_storage("dark"), ColorTheme::Dark);
         assert_eq!(ColorTheme::from_storage("default"), ColorTheme::System);
         assert_eq!(ColorTheme::from_storage(""), ColorTheme::System);
-        assert_eq!(ColorTheme::from_storage("LIGHT"), ColorTheme::System);
+        assert_eq!(ColorTheme::from_storage("LIGHT"), ColorTheme::Light);
+        assert_eq!(ColorTheme::from_storage("DARK"), ColorTheme::Dark);
         assert_eq!(ColorTheme::from_storage("UNKNOWN"), ColorTheme::System);
         assert_eq!(ColorTheme::Light.to_storage(), "light");
         assert_eq!(ColorTheme::Dark.to_storage(), "dark");
@@ -1290,7 +1000,7 @@ mod tests {
     #[test]
     fn dropping_writer_finishes_pending_write() {
         let (dir, path) = temp_settings_path("writer_drop");
-        let writer = SettingsWriter::start(path.clone(), Box::new(|_: &str| {}));
+        let writer = SettingsWriter::start(APP_SLUG, path.clone(), Box::new(|_: &str| {}));
         writer.submit("pending".to_string());
         drop(writer);
         assert_eq!(fs::read_to_string(&path).unwrap(), "pending");
@@ -1410,7 +1120,7 @@ mod tests {
             let errors = Arc::clone(&errors);
             Box::new(move |message: &str| errors.lock().unwrap().push(message.to_string()))
         };
-        let writer = SettingsWriter::start(path.clone(), logger);
+        let writer = SettingsWriter::start(APP_SLUG, path.clone(), logger);
         writer.submit("first".to_string());
         writer.flush();
         {
@@ -1471,7 +1181,7 @@ mod tests {
             write_times.push(start.elapsed());
         }
 
-        let writer = SettingsWriter::start(path_async.clone(), Box::new(|_: &str| {}));
+        let writer = SettingsWriter::start(APP_SLUG, path_async.clone(), Box::new(|_: &str| {}));
         let mut serialize_times = Vec::with_capacity(iterations);
         let mut submit_times = Vec::with_capacity(iterations);
         let mut combined_times = Vec::with_capacity(iterations);

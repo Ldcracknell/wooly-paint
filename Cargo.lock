@@ -4417,14 +4417,49 @@ dependencies = [
  "rayon",
  "resvg",
  "rfd",
+ "serde",
+ "serde_json",
+ "winresource",
+ "wl-clipboard-rs",
+ "wooly-settings",
+ "wooly-ui",
+ "wooly-updater",
+ "zip",
+]
+
+[[package]]
+name = "wooly-settings"
+version = "0.3.0"
+source = "git+https://github.com/Ldcracknell/wooly-suite?tag=v0.3.0#0f8bf1d511a8d3bcb62b33b6989a83e347191c39"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "wooly-ui"
+version = "0.3.0"
+source = "git+https://github.com/Ldcracknell/wooly-suite?tag=v0.3.0#0f8bf1d511a8d3bcb62b33b6989a83e347191c39"
+dependencies = [
+ "egui",
+ "image",
+ "resvg",
+ "wooly-settings",
+]
+
+[[package]]
+name = "wooly-updater"
+version = "0.3.0"
+source = "git+https://github.com/Ldcracknell/wooly-suite?tag=v0.3.0#0f8bf1d511a8d3bcb62b33b6989a83e347191c39"
+dependencies = [
+ "anyhow",
+ "flate2",
  "ring",
  "semver",
  "serde",
  "serde_json",
  "tar",
  "ureq",
- "winresource",
- "wl-clipboard-rs",
  "zip",
 ]
 

@@ -74,15 +74,11 @@ fn main() -> eframe::Result {
         }
     };
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(APP_TITLE)
-        .with_decorations(false)
-        .with_inner_size([1280.0, 800.0])
-        .with_min_inner_size([860.0, 560.0])
-        .with_app_id("dev.woolymelon.WoolyPaint");
-    if let Some(icon) = assets_embed::load_app_icon() {
-        viewport = viewport.with_icon(icon);
-    }
+    let viewport = wooly_ui::chrome::default_viewport_builder(
+        APP_TITLE,
+        "dev.woolymelon.WoolyPaint",
+        assets_embed::load_app_icon(),
+    );
 
     let native_options = eframe::NativeOptions {
         viewport,

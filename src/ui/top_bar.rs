@@ -1,4 +1,4 @@
-//! Darkline top tab strip, inset workspace toolbar, and status HUD.
+//! Top tab strip, inset workspace toolbar, and status HUD.
 
 use super::theme::ThemeColors;
 use super::widgets;
@@ -8,6 +8,12 @@ use crate::state::AppState;
 use crate::tools::ToolKind;
 use crate::ui::io::IoManager;
 use std::path::PathBuf;
+use wooly_ui::chrome::{
+    appearance_menu, cached_galley, cached_keyed_galley, check_menu_item,
+    horizontal_toolbar_scroll, menu_item as chrome_menu_item, recent_files_menu,
+    show_tab_strip as chrome_show_tab_strip, RecentFilesAction, TabStripAction, TabStripEntry,
+    TabStripIcons,
+};
 
 const TOOL_GROUPS: [&[ToolKind]; 5] = [
     &[ToolKind::Brush, ToolKind::Pixel, ToolKind::Eraser],
@@ -122,210 +128,66 @@ pub fn show_tab_strip(
     has_closed_tabs: bool,
     actions: &mut Vec<TopBarAction>,
 ) {
-    let is_maximized = ui
-        .ctx()
-        .input(|i| i.viewport().maximized.unwrap_or(false));
-    let controls_w =
-        3.0 * widgets::WINDOW_CONTROL_W + 2.0 * widgets::WINDOW_CONTROL_SPACING;
+    let tab_data: Vec<(u64, String, bool, bool)> = state
+        .tabs
+        .iter()
+        .map(|slot| {
+            let id = slot.id;
+            let title = state.tab_display_base_name(id);
+            let active = id == state.active_tab_id;
+            let modified = match slot.inactive.as_ref() {
+                Some(d) => d.modified || d.floating.is_some(),
+                None => state.modified || state.floating.is_some(),
+            };
+            (id, title, active, modified)
+        })
+        .collect();
+    let entries: Vec<TabStripEntry<'_, u64>> = tab_data
+        .iter()
+        .map(|(id, title, active, modified)| TabStripEntry {
+            id: *id,
+            title: title.as_str(),
+            active: *active,
+            modified: *modified,
+        })
+        .collect();
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let menu_btn = widgets::icon_button(ui, atlas, theme, UiIcon::Menu, false, "Menu");
-        egui::Popup::menu(&menu_btn).show(|ui| {
-            ui.set_min_width(220.0);
-            show_app_menu(ui, state, has_closed_tabs, actions);
-        });
+    let icons = TabStripIcons {
+        menu: UiIcon::Menu,
+        file: UiIcon::File,
+        close: UiIcon::Close,
+        plus: UiIcon::Plus,
+    };
 
-        let tab_count = state.tabs.len();
-        // Leave room for the + button and right-aligned CSD window controls.
-        let tabs_width = (ui.available_width() - 36.0 - controls_w - 16.0).max(80.0);
-        let drag_tab_state_id = egui::Id::unique("wooly_dragging_tab");
-        let mut dragging_tab: Option<u64> = ui.data(|d| d.get_temp(drag_tab_state_id));
-        let mut tab_rects: Vec<(u64, egui::Rect)> = Vec::with_capacity(tab_count);
-        let scroll_out = egui::ScrollArea::horizontal()
-            .id_salt("tab_strip_scroll")
-            .max_width(tabs_width)
-            .auto_shrink([true, true])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (tab_pos, slot) in state.tabs.iter().enumerate() {
-                        let id = slot.id;
-                        let has_right = tab_pos + 1 < tab_count;
-                        let title = state.tab_display_base_name(id);
-                        let active = id == state.active_tab_id;
-                        let modified = match slot.inactive.as_ref() {
-                            Some(d) => d.modified || d.floating.is_some(),
-                            None => state.modified || state.floating.is_some(),
-                        };
-                        let (resp, close_clicked) = widgets::tab_pill_with_tooltip(
-                            ui,
-                            atlas,
-                            theme,
-                            title,
-                            || state.tab_tooltip(id),
-                            active,
-                            modified,
-                        );
-                        tab_rects.push((id, resp.rect));
-                        if dragging_tab == Some(id) {
-                            ui.painter().rect_stroke(
-                                resp.rect,
-                                egui::CornerRadius::same(6),
-                                egui::Stroke::new(1.0, theme.accent),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        if close_clicked || resp.middle_clicked() {
-                            actions.push(TopBarAction::CloseTab(id));
-                        } else if tab_count > 1
-                            && dragging_tab.is_none()
-                            && resp.dragged_by(egui::PointerButton::Primary)
-                            && ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
-                                (Some(origin), Some(cur)) => {
-                                    // Don't start a tab drag if the press originated on the close button.
-                                    let close_zone_x = resp.rect.right() - 22.0;
-                                    origin.x < close_zone_x && origin.distance(cur) >= 4.0
-                                }
-                                _ => false,
-                            })
-                        {
-                            dragging_tab = Some(id);
-                        } else if resp.clicked() {
-                            actions.push(TopBarAction::SelectTab(id));
-                        }
-                        resp.context_menu(|ui| {
-                            if ui.button("Close").clicked() {
-                                actions.push(TopBarAction::CloseTab(id));
-                                ui.close();
-                            }
-                            if ui.button("Close Others").clicked() {
-                                actions.push(TopBarAction::CloseOthers(id));
-                                ui.close();
-                            }
-                            ui.add_enabled_ui(has_right, |ui| {
-                                if ui.button("Close Tabs to the Right").clicked() {
-                                    actions.push(TopBarAction::CloseTabsToRight(id));
-                                    ui.close();
-                                }
-                            });
-                            if ui.button("Duplicate Tab").clicked() {
-                                actions.push(TopBarAction::DuplicateTab(id));
-                                ui.close();
-                            }
-                        });
-                    }
-                });
-            });
-        paint_horizontal_overflow_hints(ui, theme, &scroll_out, theme.bg_base);
-        if let Some(from_id) = dragging_tab {
-            if !state.tabs.iter().any(|t| t.id == from_id) {
-                dragging_tab = None;
-            } else {
-                let ptr = ui.ctx().pointer_interact_pos();
-                let target = ptr.and_then(|p| {
-                    tab_rects
-                        .iter()
-                        .min_by(|(_, a), (_, b)| {
-                            (p.x - a.center().x)
-                                .abs()
-                                .total_cmp(&(p.x - b.center().x).abs())
-                        })
-                        .copied()
-                });
-                if let Some((to_id, rect)) = target {
-                    if to_id != from_id {
-                        let from_pos = state.tabs.iter().position(|t| t.id == from_id);
-                        let to_pos = state.tabs.iter().position(|t| t.id == to_id);
-                        let indicator_x = if from_pos < to_pos {
-                            rect.right() + 2.0
-                        } else {
-                            rect.left() - 2.0
-                        };
-                        ui.painter().vline(
-                            indicator_x,
-                            rect.y_range(),
-                            egui::Stroke::new(2.0, theme.accent),
-                        );
-                    }
-                }
-                if !ui.input(|i| i.pointer.primary_down()) {
-                    if let Some((to_id, _)) = target {
-                        if to_id != from_id {
-                            actions.push(TopBarAction::ReorderTab {
-                                from: from_id,
-                                to: to_id,
-                            });
-                        }
-                    }
-                    dragging_tab = None;
-                }
+    let mut strip_actions = Vec::new();
+    chrome_show_tab_strip(
+        ui,
+        atlas,
+        icons,
+        theme,
+        &entries,
+        |id| state.tab_tooltip(id),
+        |ui| show_app_menu(ui, state, has_closed_tabs, actions),
+        &mut strip_actions,
+    );
+
+    for action in strip_actions {
+        match action {
+            TabStripAction::Select(id) => actions.push(TopBarAction::SelectTab(id)),
+            TabStripAction::Close(id) => actions.push(TopBarAction::CloseTab(id)),
+            TabStripAction::CloseOthers(id) => actions.push(TopBarAction::CloseOthers(id)),
+            TabStripAction::CloseTabsToRight(id) => {
+                actions.push(TopBarAction::CloseTabsToRight(id))
             }
+            TabStripAction::Duplicate(id) => actions.push(TopBarAction::DuplicateTab(id)),
+            TabStripAction::Reorder { from, to } => {
+                actions.push(TopBarAction::ReorderTab { from, to })
+            }
+            TabStripAction::NewTab => actions.push(TopBarAction::QuickNewTab),
+            TabStripAction::Quit => actions.push(TopBarAction::Quit),
+            _ => {}
         }
-        ui.data_mut(|d| {
-            if let Some(id) = dragging_tab {
-                d.insert_temp(drag_tab_state_id, id);
-            } else {
-                d.remove_temp::<u64>(drag_tab_state_id);
-            }
-        });
-        if widgets::icon_button(ui, atlas, theme, UiIcon::Plus, false, "New tab").clicked() {
-            actions.push(TopBarAction::QuickNewTab);
-        }
-
-        // Empty titlebar drag region (click+drag moves window, double-click toggles maximize).
-        let drag_w = (ui.available_width() - controls_w - 4.0).max(0.0);
-        if drag_w > 0.0 {
-            let (_drag_rect, drag_resp) = ui.allocate_exact_size(
-                egui::vec2(drag_w, widgets::WINDOW_CONTROL_H),
-                egui::Sense::click_and_drag(),
-            );
-            if drag_resp.double_clicked() {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-            } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = widgets::WINDOW_CONTROL_SPACING;
-            if widgets::window_control_button(
-                ui,
-                theme,
-                widgets::WindowControlKind::Close,
-                is_maximized,
-            )
-            .clicked()
-            {
-                actions.push(TopBarAction::Quit);
-            }
-            if widgets::window_control_button(
-                ui,
-                theme,
-                widgets::WindowControlKind::Maximize,
-                is_maximized,
-            )
-            .clicked()
-            {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-            }
-            if widgets::window_control_button(
-                ui,
-                theme,
-                widgets::WindowControlKind::Minimize,
-                is_maximized,
-            )
-            .clicked()
-            {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
-        });
-    });
+    }
 }
 
 /// Enablement for Delete, Merge Down, Merge Visible, and Flatten Image.
@@ -359,13 +221,13 @@ fn layer_menu_flags(state: &AppState) -> (bool, bool, bool, bool) {
 
 fn check_button(
     ui: &mut egui::Ui,
-    text: &str,
+    checked: bool,
+    label: &str,
     action: TopBarAction,
     actions: &mut Vec<TopBarAction>,
 ) {
-    if ui.button(text).clicked() {
+    if check_menu_item(ui, checked, label, "") {
         actions.push(action);
-        ui.close();
     }
 }
 
@@ -378,28 +240,12 @@ fn show_app_menu(
     ui.menu_button("File", |ui| {
         menu_item(ui, "New", "Ctrl+N", TopBarAction::NewTab, actions);
         menu_item(ui, "Open…", "Ctrl+O", TopBarAction::Open, actions);
-        ui.menu_button("Recent Files", |ui| {
-            if state.recent_files.is_empty() {
-                ui.add_enabled(false, egui::Button::new("No recent files"));
-            } else {
-                for path in &state.recent_files {
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                    if ui.button(name).clicked() {
-                        actions.push(TopBarAction::OpenRecent(path.clone()));
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                if ui.button("Clear Recent").clicked() {
-                    actions.push(TopBarAction::ClearRecent);
-                    ui.close();
-                }
+        if let Some(recent_action) = recent_files_menu(ui, &state.recent_files) {
+            match recent_action {
+                RecentFilesAction::Open(path) => actions.push(TopBarAction::OpenRecent(path)),
+                RecentFilesAction::ClearRecent => actions.push(TopBarAction::ClearRecent),
             }
-        });
+        }
         ui.separator();
         menu_item(ui, "Save", "Ctrl+S", TopBarAction::Save, actions);
         menu_item(ui, "Save As…", "Ctrl+Shift+S", TopBarAction::SaveAs, actions);
@@ -475,12 +321,13 @@ fn show_app_menu(
         menu_item(ui, "Rotate 90° CCW", "", TopBarAction::RotateCcw, actions);
         menu_item(ui, "Rotate 180°", "", TopBarAction::Rotate180, actions);
         ui.separator();
-        let grid_label = if state.show_pixel_grid {
-            "✓  Pixel Grid"
-        } else {
-            "    Pixel Grid"
-        };
-        check_button(ui, grid_label, TopBarAction::TogglePixelGrid, actions);
+        check_button(
+            ui,
+            state.show_pixel_grid,
+            "Pixel Grid",
+            TopBarAction::TogglePixelGrid,
+            actions,
+        );
     });
     ui.menu_button("Layer", |ui| {
         let locked = state.active_layer_locked();
@@ -504,18 +351,20 @@ fn show_app_menu(
             menu_item(ui, "Clear Layer", "", TopBarAction::LayerClear, actions);
         });
         ui.separator();
-        let alpha_label = if alpha_locked {
-            "✓  Alpha Lock"
-        } else {
-            "    Alpha Lock"
-        };
-        check_button(ui, alpha_label, TopBarAction::LayerToggleAlphaLock, actions);
-        let lock_label = if locked {
-            "✓  Lock Layer"
-        } else {
-            "    Lock Layer"
-        };
-        check_button(ui, lock_label, TopBarAction::LayerToggleLock, actions);
+        check_button(
+            ui,
+            alpha_locked,
+            "Alpha Lock",
+            TopBarAction::LayerToggleAlphaLock,
+            actions,
+        );
+        check_button(
+            ui,
+            locked,
+            "Lock Layer",
+            TopBarAction::LayerToggleLock,
+            actions,
+        );
         ui.separator();
         ui.add_enabled_ui(can_merge_down, |ui| {
             menu_item(ui, "Merge Down", "", TopBarAction::LayerMergeDown, actions);
@@ -632,12 +481,13 @@ fn show_app_menu(
         menu_item(ui, "Zoom 100%", "Ctrl+1", TopBarAction::Zoom100, actions);
         menu_item(ui, "Fit to Screen", "Ctrl+0", TopBarAction::ZoomFit, actions);
         ui.separator();
-        let grid_label = if state.show_pixel_grid {
-            "✓  Pixel Grid"
-        } else {
-            "    Pixel Grid"
-        };
-        check_button(ui, grid_label, TopBarAction::TogglePixelGrid, actions);
+        check_button(
+            ui,
+            state.show_pixel_grid,
+            "Pixel Grid",
+            TopBarAction::TogglePixelGrid,
+            actions,
+        );
         ui.separator();
         menu_item(
             ui,
@@ -667,11 +517,9 @@ fn show_app_menu(
         menu_item(ui, "Export Palette…", "", TopBarAction::ExportPalette, actions);
     });
     ui.menu_button("Settings", |ui| {
-        ui.menu_button("Appearance", |ui| {
-            appearance_item(ui, "System", ColorTheme::System, state.color_theme, actions);
-            appearance_item(ui, "Dark", ColorTheme::Dark, state.color_theme, actions);
-            appearance_item(ui, "Light", ColorTheme::Light, state.color_theme, actions);
-        });
+        if let Some(theme) = appearance_menu(ui, state.color_theme) {
+            actions.push(TopBarAction::SetTheme(theme));
+        }
         let mut enabled = state.gpu_compositing_enabled();
         if ui
             .checkbox(&mut enabled, "GPU Compositing")
@@ -706,21 +554,6 @@ fn show_app_menu(
     });
 }
 
-fn appearance_item(
-    ui: &mut egui::Ui,
-    label: &str,
-    theme: ColorTheme,
-    current: ColorTheme,
-    actions: &mut Vec<TopBarAction>,
-) {
-    let text = if current == theme {
-        format!("✓  {label}")
-    } else {
-        format!("    {label}")
-    };
-    check_button(ui, &text, TopBarAction::SetTheme(theme), actions);
-}
-
 fn menu_item(
     ui: &mut egui::Ui,
     label: &str,
@@ -728,76 +561,8 @@ fn menu_item(
     action: TopBarAction,
     actions: &mut Vec<TopBarAction>,
 ) {
-    let button = if shortcut.is_empty() {
-        egui::Button::new(label)
-    } else {
-        egui::Button::new(label).shortcut_text(shortcut)
-    };
-    if ui.add(button).clicked() {
+    if chrome_menu_item(ui, label, shortcut) {
         actions.push(action);
-        ui.close();
-    }
-}
-
-fn horizontal_toolbar_scroll(
-    ui: &mut egui::Ui,
-    theme: &ThemeColors,
-    id_salt: &str,
-    add_contents: impl FnOnce(&mut egui::Ui),
-) {
-    let out = egui::ScrollArea::horizontal()
-        .id_salt(id_salt)
-        .auto_shrink([false, true])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(ui, add_contents);
-    paint_horizontal_overflow_hints(ui, theme, &out, theme.bg_surface);
-}
-
-fn paint_horizontal_overflow_hints<R>(
-    ui: &egui::Ui,
-    theme: &ThemeColors,
-    out: &egui::scroll_area::ScrollAreaOutput<R>,
-    bg: egui::Color32,
-) {
-    let rect = out.inner_rect;
-    let max_offset = (out.content_size.x - rect.width()).max(0.0);
-    if max_offset <= 2.0 {
-        return;
-    }
-    let painter = ui.painter().with_clip_rect(rect);
-    let fade_w = 14.0_f32.min(rect.width() * 0.25);
-    let offset_x = out.state.clamped_offset().x;
-    if offset_x > 1.0 {
-        for (i, alpha) in [(0, 210u8), (1, 130), (2, 50)] {
-            let x0 = rect.left() + i as f32 * (fade_w / 3.0);
-            let x1 = x0 + fade_w / 3.0;
-            painter.rect_filled(
-                egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom())),
-                0.0,
-                egui::Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha),
-            );
-        }
-        painter.vline(
-            rect.left() + 1.0,
-            rect.y_range().shrink(4.0),
-            egui::Stroke::new(1.5, theme.text_muted),
-        );
-    }
-    if offset_x < max_offset - 1.0 {
-        for (i, alpha) in [(0, 50u8), (1, 130), (2, 210)] {
-            let x0 = rect.right() - fade_w + i as f32 * (fade_w / 3.0);
-            let x1 = x0 + fade_w / 3.0;
-            painter.rect_filled(
-                egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1, rect.bottom())),
-                0.0,
-                egui::Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha),
-            );
-        }
-        painter.vline(
-            rect.right() - 1.0,
-            rect.y_range().shrink(4.0),
-            egui::Stroke::new(1.5, theme.text_muted),
-        );
     }
 }
 
@@ -1165,16 +930,16 @@ fn show_tool_options(
         }
         ToolKind::Move => {
             if state.floating.is_some() {
-                if compact_action_button(ui, theme, "Flip H", false) {
+                if widgets::toolbar_action_button(ui, theme, "Flip H", false) {
                     actions.push(TopBarAction::FloatFlipH);
                 }
-                if compact_action_button(ui, theme, "Flip V", false) {
+                if widgets::toolbar_action_button(ui, theme, "Flip V", false) {
                     actions.push(TopBarAction::FloatFlipV);
                 }
-                if compact_action_button(ui, theme, "90° CW", false) {
+                if widgets::toolbar_action_button(ui, theme, "90° CW", false) {
                     actions.push(TopBarAction::FloatRotateCw);
                 }
-                if compact_action_button(ui, theme, "90° CCW", false) {
+                if widgets::toolbar_action_button(ui, theme, "90° CCW", false) {
                     actions.push(TopBarAction::FloatRotateCcw);
                 }
                 widgets::subtle_divider(ui, theme);
@@ -1233,52 +998,12 @@ fn draft_action_buttons(
     commit_label: &str,
     show_commit: bool,
 ) {
-    if show_commit && compact_action_button(ui, theme, commit_label, true) {
+    if show_commit && widgets::toolbar_action_button(ui, theme, commit_label, true) {
         actions.push(TopBarAction::CommitActiveDraft);
     }
-    if compact_action_button(ui, theme, "Cancel", false) {
+    if widgets::toolbar_action_button(ui, theme, "Cancel", false) {
         actions.push(TopBarAction::CancelActiveDraft);
     }
-}
-
-fn compact_action_button(
-    ui: &mut egui::Ui,
-    theme: &ThemeColors,
-    label: &str,
-    primary: bool,
-) -> bool {
-    let text_color = if primary {
-        if theme.dark {
-            egui::Color32::from_rgb(0x09, 0x09, 0x0b)
-        } else {
-            egui::Color32::WHITE
-        }
-    } else {
-        theme.text_primary
-    };
-    let fill = if primary {
-        theme.accent
-    } else {
-        theme.bg_elevated
-    };
-    let id = egui::Id::unique(("compact_action_button", label, primary, theme.dark));
-    let text = cached_galley(ui, id, || {
-        (
-            label.to_owned(),
-            egui::FontId::proportional(11.5),
-            text_color,
-        )
-    });
-    let btn = egui::Button::new(text)
-        .fill(fill)
-        .stroke(if primary {
-            egui::Stroke::NONE
-        } else {
-            egui::Stroke::new(1.0, theme.border_subtle)
-        })
-        .corner_radius(egui::CornerRadius::same(5))
-        .min_size(egui::vec2(0.0, 22.0));
-    ui.add(btn).clicked()
 }
 
 const WHEEL_POINTS_PER_STEP: f64 = 15.0;
@@ -1363,13 +1088,13 @@ fn show_active_selection_actions(
 ) {
     if state.selection.is_some() {
         widgets::subtle_divider(ui, theme);
-        if compact_action_button(ui, theme, "Invert", false) {
+        if widgets::toolbar_action_button(ui, theme, "Invert", false) {
             actions.push(TopBarAction::InvertSelection);
         }
-        if compact_action_button(ui, theme, "Crop", false) {
+        if widgets::toolbar_action_button(ui, theme, "Crop", false) {
             actions.push(TopBarAction::CropToSelection);
         }
-        if compact_action_button(ui, theme, "Deselect", false) {
+        if widgets::toolbar_action_button(ui, theme, "Deselect", false) {
             actions.push(TopBarAction::Deselect);
         }
     }
@@ -1400,7 +1125,7 @@ fn compact_size_slider_field(
     let span = (max - min).max(1.0);
     let t = ((clamped - min) / span).clamp(0.0, 1.0).sqrt();
     let mut slider_pos = (t * 1000.0).round() as i32;
-    if widgets::darkline_slider(ui, theme, &mut slider_pos, 0, 1000, 68.0).changed() {
+    if widgets::slider(ui, theme, &mut slider_pos, 0, 1000, 68.0).changed() {
         let nt = (slider_pos as f64 / 1000.0).clamp(0.0, 1.0);
         *value = (min + nt * nt * span).round().clamp(min, max);
     }
@@ -1449,7 +1174,7 @@ fn compact_pct_slider(
     min: i32,
     max: i32,
 ) -> bool {
-    let slider = widgets::darkline_slider(ui, theme, value, min, max, 56.0);
+    let slider = widgets::slider(ui, theme, value, min, max, 56.0);
     let id = egui::Id::unique(("compact_pct_slider", *value, theme.dark));
     let text = cached_galley(ui, id, || {
         (
@@ -1469,7 +1194,7 @@ fn compact_int_slider(
     min: i32,
     max: i32,
 ) -> bool {
-    let slider = widgets::darkline_slider(ui, theme, value, min, max, 58.0);
+    let slider = widgets::slider(ui, theme, value, min, max, 58.0);
     let drag = ui.add_sized(
         egui::vec2(32.0, 20.0),
         egui::DragValue::new(value)
@@ -1490,45 +1215,6 @@ fn compact_label(ui: &mut egui::Ui, theme: &ThemeColors, text: &str) {
         )
     });
     ui.label(galley);
-}
-
-fn cached_galley(
-    ui: &egui::Ui,
-    id: egui::Id,
-    build: impl FnOnce() -> (String, egui::FontId, egui::Color32),
-) -> std::sync::Arc<egui::Galley> {
-    let atlas_epoch = super::theme::font_atlas_epoch(ui.ctx());
-    if let Some((cached_epoch, galley)) =
-        ui.data(|d| d.get_temp::<(u64, std::sync::Arc<egui::Galley>)>(id))
-    {
-        if cached_epoch == atlas_epoch {
-            return galley;
-        }
-    }
-    let (text, font_id, color) = build();
-    let galley = ui.painter().layout_no_wrap(text, font_id, color);
-    ui.data_mut(|d| d.insert_temp(id, (atlas_epoch, galley.clone())));
-    galley
-}
-
-fn cached_keyed_galley<K: PartialEq + Clone + Send + Sync + 'static>(
-    ui: &egui::Ui,
-    id: egui::Id,
-    key: K,
-    build: impl FnOnce() -> (String, egui::FontId, egui::Color32),
-) -> std::sync::Arc<egui::Galley> {
-    let atlas_epoch = super::theme::font_atlas_epoch(ui.ctx());
-    if let Some((cached_epoch, cached_key, galley)) =
-        ui.data(|d| d.get_temp::<(u64, K, std::sync::Arc<egui::Galley>)>(id))
-    {
-        if cached_epoch == atlas_epoch && cached_key == key {
-            return galley;
-        }
-    }
-    let (text, font_id, color) = build();
-    let galley = ui.painter().layout_no_wrap(text, font_id, color);
-    ui.data_mut(|d| d.insert_temp(id, (atlas_epoch, key, galley.clone())));
-    galley
 }
 
 fn tool_tooltip(state: &AppState, tool: ToolKind) -> String {
@@ -2057,7 +1743,8 @@ mod tests {
         let mut out = ctx.run_ui(raw_input(screen, 0.0, Vec::new()), |ui| {
             check_button(
                 ui,
-                "✓  Pixel Grid",
+                true,
+                "Pixel Grid",
                 TopBarAction::TogglePixelGrid,
                 &mut actions,
             );
@@ -2084,7 +1771,8 @@ mod tests {
         let mut out = ctx.run_ui(raw_input(screen, 1.0, events), |ui| {
             check_button(
                 ui,
-                "✓  Pixel Grid",
+                true,
+                "Pixel Grid",
                 TopBarAction::TogglePixelGrid,
                 &mut actions,
             );

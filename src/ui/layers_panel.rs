@@ -1,4 +1,4 @@
-//! Darkline right collapsible Layers drawer.
+//! Right collapsible Layers drawer.
 
 use super::theme::ThemeColors;
 use super::widgets;
@@ -418,7 +418,7 @@ impl LayersPanelState {
                 let pct_w = 34.0;
                 let slider_w = (ui.available_width() - pct_w - 6.0).max(40.0);
                 let slider =
-                    widgets::darkline_slider(ui, theme, &mut opacity_pct, 0, 100, slider_w);
+                    widgets::slider(ui, theme, &mut opacity_pct, 0, 100, slider_w);
                 let color = theme.text_secondary;
                 let ppp = ui.ctx().pixels_per_point().to_bits();
                 let atlas_epoch = super::theme::font_atlas_epoch(ui.ctx());

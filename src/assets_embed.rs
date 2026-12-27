@@ -2,52 +2,25 @@
 
 use crate::tools::ToolKind;
 use egui::{Color32, ColorImage, Context, IconData, TextureHandle, TextureOptions};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use wooly_ui::fonts::decode_png_rgba;
+use wooly_ui::icons::{CoreIcon, IconAsset, IconProvider};
 
 mod cursor_hotspots {
     include!(concat!(env!("OUT_DIR"), "/cursor_hotspots.rs"));
 }
 use cursor_hotspots::*;
 
-pub(crate) const FONT_SANS: &[u8] = include_bytes!("../assets/fonts/AdwaitaSans-Regular.ttf");
-pub(crate) const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/AdwaitaMono-Regular.ttf");
+pub(crate) const FONT_SANS: &[u8] = wooly_ui::fonts::FONT_ADWAITA_SANS;
+pub(crate) const FONT_MONO: &[u8] = wooly_ui::fonts::FONT_ADWAITA_MONO;
 const APP_ICON_PNG: &[u8] = include_bytes!("assets/icon.png");
 
 /// Install Adwaita Sans / Mono as the primary proportional and monospace faces.
-pub fn install_fonts(ctx: &Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "adwaita_sans".to_owned(),
-        egui::FontData::from_static(FONT_SANS).into(),
-    );
-    fonts.font_data.insert(
-        "adwaita_mono".to_owned(),
-        egui::FontData::from_static(FONT_MONO).into(),
-    );
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "adwaita_sans".to_owned());
-    fonts
-        .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default()
-        .insert(0, "adwaita_mono".to_owned());
-    ctx.set_fonts(fonts);
-}
+pub use wooly_ui::fonts::install_fonts;
 
 /// Decode `src/assets/icon.png` into window icon data.
 pub fn load_app_icon() -> Option<IconData> {
-    let img = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
-    let (width, height) = img.dimensions();
-    Some(IconData {
-        rgba: img.into_raw(),
-        width,
-        height,
-    })
+    wooly_ui::fonts::load_app_icon_png(APP_ICON_PNG)
 }
 
 /// Monochrome UI icons rasterized as white 48×48 PNGs and tinted at draw time.
@@ -79,40 +52,40 @@ pub enum UiIcon {
     Tool(ToolKind),
 }
 
-impl UiIcon {
+impl IconAsset for UiIcon {
     fn png_bytes(self) -> &'static [u8] {
         match self {
-            Self::File => include_bytes!(concat!(env!("OUT_DIR"), "/ui/file.png")),
-            Self::Close => include_bytes!(concat!(env!("OUT_DIR"), "/ui/close.png")),
+            Self::File => CoreIcon::File.png_bytes(),
+            Self::Close => CoreIcon::Close.png_bytes(),
+            Self::Menu => CoreIcon::Menu.png_bytes(),
+            Self::PanelLeft => CoreIcon::PanelLeft.png_bytes(),
+            Self::Plus => CoreIcon::Plus.png_bytes(),
+            Self::Minus => CoreIcon::Minus.png_bytes(),
+            Self::Eye => CoreIcon::Eye.png_bytes(),
+            Self::EyeOff => CoreIcon::EyeOff.png_bytes(),
+            Self::Trash => CoreIcon::Trash.png_bytes(),
+            Self::Undo => CoreIcon::Undo.png_bytes(),
+            Self::Redo => CoreIcon::Redo.png_bytes(),
+            Self::Copy => CoreIcon::Copy.png_bytes(),
+            Self::ArrowUp => CoreIcon::ArrowUp.png_bytes(),
+            Self::ArrowDown => CoreIcon::ArrowDown.png_bytes(),
+            Self::Lock => CoreIcon::Lock.png_bytes(),
+            Self::Unlock => CoreIcon::Unlock.png_bytes(),
             Self::Resize => include_bytes!(concat!(env!("OUT_DIR"), "/ui/resize.png")),
             Self::Grid => include_bytes!(concat!(env!("OUT_DIR"), "/ui/grid.png")),
             Self::ManagePalettes => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/ui/manage_palettes.png"))
             }
-            Self::Menu => include_bytes!(concat!(env!("OUT_DIR"), "/ui/menu.png")),
-            Self::PanelLeft => include_bytes!(concat!(env!("OUT_DIR"), "/ui/panel_left.png")),
             Self::Layers => include_bytes!(concat!(env!("OUT_DIR"), "/ui/layers.png")),
-            Self::Plus => include_bytes!(concat!(env!("OUT_DIR"), "/ui/plus.png")),
-            Self::Minus => include_bytes!(concat!(env!("OUT_DIR"), "/ui/minus.png")),
-            Self::Eye => include_bytes!(concat!(env!("OUT_DIR"), "/ui/eye.png")),
-            Self::EyeOff => include_bytes!(concat!(env!("OUT_DIR"), "/ui/eye_off.png")),
-            Self::Trash => include_bytes!(concat!(env!("OUT_DIR"), "/ui/trash.png")),
-            Self::Undo => include_bytes!(concat!(env!("OUT_DIR"), "/ui/undo.png")),
-            Self::Redo => include_bytes!(concat!(env!("OUT_DIR"), "/ui/redo.png")),
-            Self::Copy => include_bytes!(concat!(env!("OUT_DIR"), "/ui/copy.png")),
-            Self::ArrowUp => include_bytes!(concat!(env!("OUT_DIR"), "/ui/arrow_up.png")),
-            Self::ArrowDown => include_bytes!(concat!(env!("OUT_DIR"), "/ui/arrow_down.png")),
             Self::Merge => include_bytes!(concat!(env!("OUT_DIR"), "/ui/merge.png")),
             Self::Swap => include_bytes!(concat!(env!("OUT_DIR"), "/ui/swap.png")),
-            Self::Lock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/lock.png")),
-            Self::Unlock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/unlock.png")),
             Self::AlphaLock => include_bytes!(concat!(env!("OUT_DIR"), "/ui/alpha_lock.png")),
             Self::Tool(tool) => tool_assets(tool).icon,
         }
     }
 
-    fn texture_name(self) -> String {
-        format!("ui-icon-{self:?}")
+    fn texture_name(self) -> Cow<'static, str> {
+        Cow::Owned(format!("ui-icon-{self:?}"))
     }
 }
 
@@ -125,43 +98,20 @@ impl std::hash::Hash for UiIcon {
     }
 }
 
-fn decode_png_rgba(bytes: &[u8]) -> Option<ColorImage> {
-    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
-    let (w, h) = img.dimensions();
-    Some(ColorImage::from_rgba_unmultiplied(
-        [w as usize, h as usize],
-        img.as_raw(),
-    ))
-}
-
 pub const CURSOR_LOGICAL_PX: f32 = 24.0;
 
-/// Lazily uploads white PNG icons as egui textures.
+/// Lazily uploads white PNG icons and tool cursors as egui textures.
 pub struct IconAtlas {
-    textures: HashMap<UiIcon, TextureHandle>,
+    icons: wooly_ui::icons::IconAtlas<UiIcon>,
     cursor_textures: [Option<TextureHandle>; TOOL_ASSETS.len()],
 }
 
 impl IconAtlas {
     pub fn new() -> Self {
         Self {
-            textures: HashMap::new(),
+            icons: wooly_ui::icons::IconAtlas::new(),
             cursor_textures: std::array::from_fn(|_| None),
         }
-    }
-
-    fn texture_ref(&mut self, ctx: &Context, icon: UiIcon) -> &TextureHandle {
-        self.textures.entry(icon).or_insert_with(|| {
-            let image = decode_png_rgba(icon.png_bytes())
-                .unwrap_or_else(|| ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]));
-            ctx.load_texture(icon.texture_name(), image, TextureOptions::LINEAR)
-        })
-    }
-
-    pub(crate) fn texture(&mut self, ctx: &Context, icon: UiIcon) -> TextureHandle {
-        self.texture_ref(ctx, icon).clone()
     }
 
     pub fn cursor_texture(&mut self, ctx: &Context, tool: ToolKind) -> (TextureHandle, (f32, f32)) {
@@ -184,10 +134,13 @@ impl IconAtlas {
         size: f32,
         tint: Color32,
     ) -> egui::Image<'static> {
-        let handle = self.texture_ref(ctx, icon);
-        egui::Image::from_texture(handle)
-            .fit_to_exact_size(egui::vec2(size, size))
-            .tint(tint)
+        self.icons.image(ctx, icon, size, tint)
+    }
+}
+
+impl IconProvider<UiIcon> for IconAtlas {
+    fn texture(&mut self, ctx: &Context, icon: UiIcon) -> TextureHandle {
+        self.icons.texture(ctx, icon)
     }
 }
 

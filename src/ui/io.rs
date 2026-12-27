@@ -1101,7 +1101,7 @@ impl IoManager {
                 Ok(None) => {
                     Err("No compatible update package is available for this platform.".to_string())
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format!("{err:#}")),
             };
             send_event(&tx, &ctx, IoEvent::UpdateCheckDone { result, silent });
         });
@@ -1111,7 +1111,7 @@ impl IoManager {
         self.update_in_flight = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let result = updater::download_and_apply(&info).map_err(|e| e.to_string());
+            let result = updater::download_and_apply(&info).map_err(|e| format!("{e:#}"));
             send_event(&tx, &ctx, IoEvent::UpdateApplyDone(result));
         });
     }

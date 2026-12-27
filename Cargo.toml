@@ -23,15 +23,14 @@ zip = { version = "2", default-features = false, features = ["deflate-flate2", "
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rayon = "1.10"
-ureq = { version = "~3.1.4", default-features = false, features = ["rustls"] }
-ring = "0.17"
-semver = "1"
 flate2 = "1"
 ab_glyph = "0.2"
 fontdb = "0.24"
+wooly-settings = { git = "https://github.com/Ldcracknell/wooly-suite", tag = "v0.3.0" }
+wooly-ui = { git = "https://github.com/Ldcracknell/wooly-suite", tag = "v0.3.0" }
+wooly-updater = { git = "https://github.com/Ldcracknell/wooly-suite", tag = "v0.3.0" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-tar = { version = "0.4", default-features = false }
 wl-clipboard-rs = "0.9"
 
 [dev-dependencies]
@@ -40,7 +39,6 @@ egui_kittest = { version = "0.38.1", features = ["wgpu"] }
 # bare egui::Context::default() without install_fonts; keep egui's bundled fonts in
 # test builds while release builds omit them (eframe's default_fonts feature is off).
 egui = { version = "0.38.1", features = ["default_fonts"] }
-tar = { version = "0.4", default-features = false }
 
 [profile.release]
 strip = "symbols"
