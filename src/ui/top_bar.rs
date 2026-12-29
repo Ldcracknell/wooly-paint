@@ -3,16 +3,14 @@
 use super::theme::ThemeColors;
 use super::widgets;
 use crate::assets_embed::{IconAtlas, UiIcon};
-use crate::settings::ColorTheme;
 use crate::state::AppState;
 use crate::tools::ToolKind;
 use crate::ui::io::IoManager;
 use std::path::PathBuf;
 use wooly_ui::chrome::{
-    appearance_menu, cached_galley, cached_keyed_galley, check_menu_item,
-    horizontal_toolbar_scroll, menu_item as chrome_menu_item, recent_files_menu,
-    show_tab_strip as chrome_show_tab_strip, RecentFilesAction, TabStripAction, TabStripEntry,
-    TabStripIcons,
+    cached_galley, cached_keyed_galley, check_menu_item, horizontal_toolbar_scroll,
+    menu_item as chrome_menu_item, recent_files_menu, show_tab_strip as chrome_show_tab_strip,
+    RecentFilesAction, TabStripAction, TabStripEntry, TabStripIcons,
 };
 
 const TOOL_GROUPS: [&[ToolKind]; 5] = [
@@ -102,13 +100,8 @@ pub enum TopBarAction {
     ManagePalettes,
     ImportPalette,
     ExportPalette,
-    SetTheme(ColorTheme),
-    SetGpuCompositing(bool),
-    SetPressureSize(bool),
-    SetPressureOpacity(bool),
-    SetCheckUpdatesOnLaunch(bool),
+    Settings,
     Keybinds,
-    CheckUpdates,
     About,
     SelectTab(u64),
     ReorderTab { from: u64, to: u64 },
@@ -258,6 +251,7 @@ fn show_app_menu(
         menu_item(ui, "Save", "Ctrl+S", TopBarAction::Save, actions);
         menu_item(ui, "Save As…", "Ctrl+Shift+S", TopBarAction::SaveAs, actions);
         menu_item(ui, "Export…", "Ctrl+E", TopBarAction::Export, actions);
+        ui.separator();
         menu_item(
             ui,
             "Close Tab",
@@ -329,11 +323,20 @@ fn show_app_menu(
             );
         });
         ui.separator();
-        menu_item(ui, "Flip Horizontal", "", TopBarAction::FlipHorizontal, actions);
-        menu_item(ui, "Flip Vertical", "", TopBarAction::FlipVertical, actions);
-        menu_item(ui, "Rotate 90° CW", "", TopBarAction::RotateCw, actions);
-        menu_item(ui, "Rotate 90° CCW", "", TopBarAction::RotateCcw, actions);
-        menu_item(ui, "Rotate 180°", "", TopBarAction::Rotate180, actions);
+        ui.menu_button("Transform", |ui| {
+            menu_item(
+                ui,
+                "Flip Horizontal",
+                "",
+                TopBarAction::FlipHorizontal,
+                actions,
+            );
+            menu_item(ui, "Flip Vertical", "", TopBarAction::FlipVertical, actions);
+            ui.separator();
+            menu_item(ui, "Rotate 90° CW", "", TopBarAction::RotateCw, actions);
+            menu_item(ui, "Rotate 90° CCW", "", TopBarAction::RotateCcw, actions);
+            menu_item(ui, "Rotate 180°", "", TopBarAction::Rotate180, actions);
+        });
     });
     ui.menu_button("Layer", |ui| {
         let locked = state.active_layer_locked();
@@ -350,11 +353,11 @@ fn show_app_menu(
             TopBarAction::LayerDuplicate,
             actions,
         );
-        ui.add_enabled_ui(can_delete, |ui| {
-            menu_item(ui, "Delete Layer", "", TopBarAction::LayerDelete, actions);
-        });
         ui.add_enabled_ui(!locked, |ui| {
             menu_item(ui, "Clear Layer", "", TopBarAction::LayerClear, actions);
+        });
+        ui.add_enabled_ui(can_delete, |ui| {
+            menu_item(ui, "Delete Layer", "", TopBarAction::LayerDelete, actions);
         });
         ui.separator();
         check_button(
@@ -372,58 +375,40 @@ fn show_app_menu(
             actions,
         );
         ui.separator();
-        ui.add_enabled_ui(can_merge_down, |ui| {
-            menu_item(ui, "Merge Down", "", TopBarAction::LayerMergeDown, actions);
+        ui.add_enabled_ui(can_merge_down || can_merge_visible || can_flatten, |ui| {
+            ui.menu_button("Merge", |ui| {
+                ui.add_enabled_ui(can_merge_down, |ui| {
+                    menu_item(ui, "Merge Down", "", TopBarAction::LayerMergeDown, actions);
+                });
+                ui.add_enabled_ui(can_merge_visible, |ui| {
+                    menu_item(
+                        ui,
+                        "Merge Visible",
+                        "",
+                        TopBarAction::LayerMergeVisible,
+                        actions,
+                    );
+                });
+                ui.add_enabled_ui(can_flatten, |ui| {
+                    menu_item(ui, "Flatten Image", "", TopBarAction::LayerFlatten, actions);
+                });
+            });
         });
-        ui.add_enabled_ui(can_merge_visible, |ui| {
-            menu_item(
-                ui,
-                "Merge Visible",
-                "",
-                TopBarAction::LayerMergeVisible,
-                actions,
-            );
-        });
-        ui.add_enabled_ui(can_flatten, |ui| {
-            menu_item(ui, "Flatten Image", "", TopBarAction::LayerFlatten, actions);
-        });
-        ui.separator();
         ui.add_enabled_ui(!locked, |ui| {
-            menu_item(
-                ui,
-                "Flip Layer Horizontal",
-                "",
-                TopBarAction::LayerFlipX,
-                actions,
-            );
-            menu_item(
-                ui,
-                "Flip Layer Vertical",
-                "",
-                TopBarAction::LayerFlipY,
-                actions,
-            );
-            menu_item(
-                ui,
-                "Rotate Layer 90° CW",
-                "",
-                TopBarAction::LayerRotateCw,
-                actions,
-            );
-            menu_item(
-                ui,
-                "Rotate Layer 90° CCW",
-                "",
-                TopBarAction::LayerRotateCcw,
-                actions,
-            );
-            menu_item(
-                ui,
-                "Rotate Layer 180°",
-                "",
-                TopBarAction::LayerRotate180,
-                actions,
-            );
+            ui.menu_button("Transform", |ui| {
+                menu_item(ui, "Flip Horizontal", "", TopBarAction::LayerFlipX, actions);
+                menu_item(ui, "Flip Vertical", "", TopBarAction::LayerFlipY, actions);
+                ui.separator();
+                menu_item(ui, "Rotate 90° CW", "", TopBarAction::LayerRotateCw, actions);
+                menu_item(
+                    ui,
+                    "Rotate 90° CCW",
+                    "",
+                    TopBarAction::LayerRotateCcw,
+                    actions,
+                );
+                menu_item(ui, "Rotate 180°", "", TopBarAction::LayerRotate180, actions);
+            });
         });
     });
     ui.menu_button("Adjustments", |ui| {
@@ -481,6 +466,19 @@ fn show_app_menu(
             );
         });
     });
+    ui.menu_button("Palettes", |ui| {
+        menu_item(
+            ui,
+            "Manage Palettes…",
+            "",
+            TopBarAction::ManagePalettes,
+            actions,
+        );
+        menu_item(ui, "New Palette…", "", TopBarAction::NewPalette, actions);
+        ui.separator();
+        menu_item(ui, "Import Palette…", "", TopBarAction::ImportPalette, actions);
+        menu_item(ui, "Export Palette…", "", TopBarAction::ExportPalette, actions);
+    });
     ui.menu_button("View", |ui| {
         menu_item(ui, "Zoom In", "Ctrl+=", TopBarAction::ZoomIn, actions);
         menu_item(ui, "Zoom Out", "Ctrl+-", TopBarAction::ZoomOut, actions);
@@ -506,58 +504,10 @@ fn show_app_menu(
             actions,
         );
     });
-    ui.menu_button("Palettes", |ui| {
-        menu_item(ui, "New Palette…", "", TopBarAction::NewPalette, actions);
-        menu_item(
-            ui,
-            "Manage Palettes…",
-            "",
-            TopBarAction::ManagePalettes,
-            actions,
-        );
-        menu_item(ui, "Import Palette…", "", TopBarAction::ImportPalette, actions);
-        menu_item(ui, "Export Palette…", "", TopBarAction::ExportPalette, actions);
-    });
-    ui.menu_button("Settings", |ui| {
-        if let Some(theme) = appearance_menu(ui, state.color_theme) {
-            actions.push(TopBarAction::SetTheme(theme));
-        }
-        let gpu_enabled = state.gpu_compositing_enabled();
-        check_button(
-            ui,
-            gpu_enabled,
-            "GPU Compositing",
-            TopBarAction::SetGpuCompositing(!gpu_enabled),
-            actions,
-        );
-        ui.menu_button("Stylus Pressure", |ui| {
-            check_button(
-                ui,
-                state.pressure_size,
-                "Size",
-                TopBarAction::SetPressureSize(!state.pressure_size),
-                actions,
-            );
-            check_button(
-                ui,
-                state.pressure_opacity,
-                "Opacity",
-                TopBarAction::SetPressureOpacity(!state.pressure_opacity),
-                actions,
-            );
-        });
-        menu_item(ui, "Keybinds…", "", TopBarAction::Keybinds, actions);
-        check_button(
-            ui,
-            state.check_updates_on_launch,
-            "Check for Updates on Launch",
-            TopBarAction::SetCheckUpdatesOnLaunch(!state.check_updates_on_launch),
-            actions,
-        );
-        menu_item(ui, "Check for Updates…", "", TopBarAction::CheckUpdates, actions);
-        ui.separator();
-        menu_item(ui, "About Wooly Paint…", "", TopBarAction::About, actions);
-    });
+    ui.separator();
+    menu_item(ui, "Settings…", "Ctrl+,", TopBarAction::Settings, actions);
+    menu_item(ui, "Keybinds…", "", TopBarAction::Keybinds, actions);
+    menu_item(ui, "About Wooly Paint…", "", TopBarAction::About, actions);
 }
 
 fn menu_item(
@@ -1841,6 +1791,8 @@ mod tests {
         use egui_kittest::kittest::{NodeT, Queryable};
         let mut state = AppState::new();
         state.doc = crate::document::Document::new(8, 8);
+        state.doc.add_layer();
+        state.doc.active_layer = 1;
         let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::vec2(900.0, 600.0))
             .with_accessibility_check(false)
@@ -1864,6 +1816,15 @@ mod tests {
             );
         harness.step();
 
+        // Domain menu Palettes precedes View, and there is no nested Settings submenu.
+        let palettes_y = harness.get_by_label("Palettes").rect().top();
+        let view_y = harness.get_by_label("View").rect().top();
+        assert!(
+            palettes_y < view_y,
+            "Palettes ({palettes_y}) should precede View ({view_y})"
+        );
+        assert!(harness.query_by_label("Settings").is_none());
+
         // File -> New… has ellipsis.
         harness.get_by_label("File").click();
         harness.run_steps(2);
@@ -1885,17 +1846,82 @@ mod tests {
         harness.key_press(egui::Key::Escape);
         harness.run_steps(2);
 
-        // Canvas menu must not contain duplicate Pixel Grid.
+        // Canvas -> no duplicate Pixel Grid; Transform submenu emits canvas transforms.
         harness.get_by_label("Canvas").click();
         harness.run_steps(2);
         assert!(harness.query_by_label("Pixel Grid").is_none());
-        harness.key_press(egui::Key::Escape);
+        harness.get_by_label("Transform").click();
         harness.run_steps(2);
+        harness.get_by_label("Flip Horizontal");
+        harness.get_by_label("Flip Vertical");
+        harness.get_by_label("Rotate 90° CW").click();
+        harness.run_steps(2);
+        let actions_out = std::mem::take(&mut harness.state_mut().1);
+        assert!(actions_out
+            .iter()
+            .any(|a| matches!(a, TopBarAction::RotateCw)));
 
-        // View menu exposes checkable Color Sidebar & Layers Panel.
+        // Layer -> compact width (< 260px), checkable Alpha Lock & Lock Layer,
+        // and nested Merge / Transform submenus.
+        harness.get_by_label("Layer").click();
+        harness.run_steps(2);
+        let new_layer_rect = harness.get_by_label("New Layer Ctrl+Shift+N").rect();
+        let alpha_lock = harness.get_by_label("Alpha Lock");
+        assert_eq!(alpha_lock.accesskit_node().role(), Role::MenuItemCheckBox);
+        let lock_layer = harness.get_by_label("Lock Layer");
+        assert_eq!(lock_layer.accesskit_node().role(), Role::MenuItemCheckBox);
+        let layer_menu_w = new_layer_rect
+            .width()
+            .max(alpha_lock.rect().width())
+            .max(lock_layer.rect().width());
+        assert!(
+            layer_menu_w < 260.0,
+            "Layer submenu width must stay compact (< 260px), got {layer_menu_w}"
+        );
+        harness.get_by_label("Merge").click();
+        harness.run_steps(2);
+        harness.get_by_label("Merge Visible");
+        harness.get_by_label("Flatten Image");
+        harness.get_by_label("Merge Down").click();
+        harness.run_steps(2);
+        let actions_out = std::mem::take(&mut harness.state_mut().1);
+        assert!(actions_out
+            .iter()
+            .any(|a| matches!(a, TopBarAction::LayerMergeDown)));
+
+        harness.get_by_label("Layer").click();
+        harness.run_steps(2);
+        harness.get_by_label("Transform").click();
+        harness.run_steps(2);
+        harness.get_by_label("Flip Horizontal");
+        harness.get_by_label("Flip Vertical");
+        harness.get_by_label("Rotate 90° CCW");
+        harness.get_by_label("Rotate 180°");
+        harness.get_by_label("Rotate 90° CW").click();
+        harness.run_steps(2);
+        let actions_out = std::mem::take(&mut harness.state_mut().1);
+        assert!(actions_out
+            .iter()
+            .any(|a| matches!(a, TopBarAction::LayerRotateCw)));
+
+        // Palettes menu contains Manage, New, Import, Export.
+        harness.get_by_label("Palettes").click();
+        harness.run_steps(2);
+        harness.get_by_label("New Palette…");
+        harness.get_by_label("Import Palette…");
+        harness.get_by_label("Export Palette…");
+        harness.get_by_label("Manage Palettes…").click();
+        harness.run_steps(2);
+        let actions_out = std::mem::take(&mut harness.state_mut().1);
+        assert!(actions_out
+            .iter()
+            .any(|a| matches!(a, TopBarAction::ManagePalettes)));
+
+        // View menu keeps compact width (< 260px) and exposes checkable items.
         harness.get_by_label("View").click();
         harness.run_steps(2);
-        harness.get_by_label("Pixel Grid");
+        let zoom_rect = harness.get_by_label("Fit to Screen Ctrl+0").rect();
+        let pixel_grid = harness.get_by_label("Pixel Grid");
         let color_sb = harness.get_by_label("Color Sidebar");
         assert_eq!(color_sb.accesskit_node().role(), Role::MenuItemCheckBox);
         assert_eq!(
@@ -1908,16 +1934,33 @@ mod tests {
             layers_p.accesskit_node().toggled(),
             Some(egui::accesskit::Toggled::False)
         );
+        let view_menu_w = zoom_rect
+            .width()
+            .max(pixel_grid.rect().width())
+            .max(color_sb.rect().width())
+            .max(layers_p.rect().width());
+        assert!(
+            view_menu_w < 260.0,
+            "View submenu width must stay compact (< 260px), got {view_menu_w}"
+        );
         harness.key_press(egui::Key::Escape);
         harness.run_steps(2);
 
-        // Settings menu uses MenuItemCheckBox items and has About Wooly Paint…
-        harness.get_by_label("Settings").click();
+        // Bottom app section: direct Settings…, Keybinds…, About Wooly Paint… items.
+        harness.get_by_label("Settings… Ctrl+,").click();
         harness.run_steps(2);
-        let gpu_item = harness.get_by_label("GPU Compositing");
-        assert_eq!(gpu_item.accesskit_node().role(), Role::MenuItemCheckBox);
-        let upd_item = harness.get_by_label("Check for Updates on Launch");
-        assert_eq!(upd_item.accesskit_node().role(), Role::MenuItemCheckBox);
+        let actions_out = std::mem::take(&mut harness.state_mut().1);
+        assert!(actions_out
+            .iter()
+            .any(|a| matches!(a, TopBarAction::Settings)));
+
+        harness.get_by_label("Keybinds…").click();
+        harness.run_steps(2);
+        let actions_out = std::mem::take(&mut harness.state_mut().1);
+        assert!(actions_out
+            .iter()
+            .any(|a| matches!(a, TopBarAction::Keybinds)));
+
         harness.get_by_label("About Wooly Paint…").click();
         harness.run_steps(2);
         let actions_out = std::mem::take(&mut harness.state_mut().1);

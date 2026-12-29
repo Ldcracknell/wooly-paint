@@ -399,6 +399,16 @@ impl WoolyApp {
         }
     }
 
+    fn set_color_theme(&mut self, ctx: &egui::Context, theme: crate::settings::ColorTheme) {
+        if self.state.color_theme != theme {
+            self.state.color_theme = theme;
+            self.theme_applied = false;
+            self.sync_theme(ctx);
+            settings::persist(&self.state);
+            ctx.request_repaint();
+        }
+    }
+
     fn show_toast(&mut self, message: impl Into<String>) {
         let message = message.into();
         #[cfg(test)]
@@ -632,9 +642,10 @@ impl WoolyApp {
                 || self.state.floating_drag.is_some()
                 || !self.state.lasso_points.is_empty()
                 || self.state.shape_drag_preview.is_some();
+            let popup_open = ctx.any_popup_open() || egui::Popup::is_any_open(&ctx);
             let zen_tab_allowed = !canvas_drag_active
                 && !ctx.text_edit_focused()
-                && !ctx.any_popup_open()
+                && !popup_open
                 && self.state.text_draft.is_none()
                 && !self.layers_panel.is_renaming();
             if zen_tab_allowed {
@@ -676,8 +687,9 @@ impl WoolyApp {
             translate_text_clipboard_shortcuts(&ctx);
         }
 
+        let popup_open = ctx.any_popup_open() || egui::Popup::is_any_open(&ctx);
         let shortcuts_blocked =
-            self.modal.is_some() || busy || ctx.egui_wants_keyboard_input();
+            self.modal.is_some() || busy || popup_open || ctx.egui_wants_keyboard_input();
         if !shortcuts_blocked {
             self.handle_shortcuts(&ctx);
         }
@@ -2004,6 +2016,9 @@ impl WoolyApp {
         if consume(egui::Key::Q, egui::Modifiers::COMMAND) && !shift {
             self.handle_top_bar_action(ctx, TopBarAction::Quit);
         }
+        if consume(egui::Key::Comma, egui::Modifiers::COMMAND) && !shift {
+            self.handle_top_bar_action(ctx, TopBarAction::Settings);
+        }
         if consume(egui::Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)
             || consume(egui::Key::Y, egui::Modifiers::COMMAND)
         {
@@ -2508,32 +2523,8 @@ impl WoolyApp {
             TopBarAction::ExportPalette => {
                 self.export_palette(ctx, self.state.palette_book.active);
             }
-            TopBarAction::SetTheme(theme) => {
-                if self.state.color_theme != theme {
-                    self.state.color_theme = theme;
-                    self.theme_applied = false;
-                    self.sync_theme(ctx);
-                    settings::persist(&self.state);
-                    ctx.request_repaint();
-                }
-            }
-            TopBarAction::SetGpuCompositing(enabled) => {
-                self.state.gpu_compositing_override = None;
-                self.state.gpu_compositing = enabled;
-                settings::persist(&self.state);
-                ctx.request_repaint();
-            }
-            TopBarAction::SetPressureSize(enabled) => {
-                self.state.pressure_size = enabled;
-                settings::persist(&self.state);
-            }
-            TopBarAction::SetPressureOpacity(enabled) => {
-                self.state.pressure_opacity = enabled;
-                settings::persist(&self.state);
-            }
-            TopBarAction::SetCheckUpdatesOnLaunch(enabled) => {
-                self.state.check_updates_on_launch = enabled;
-                settings::persist(&self.state);
+            TopBarAction::Settings => {
+                self.replace_modal(ModalDialog::Settings);
             }
             TopBarAction::Keybinds => {
                 self.replace_modal(ModalDialog::Keybinds {
@@ -2541,10 +2532,6 @@ impl WoolyApp {
                     capturing: None,
                     error: None,
                 });
-            }
-            TopBarAction::CheckUpdates => {
-                self.replace_modal(ModalDialog::Update(UpdateDialogState::Checking));
-                self.io.spawn_check_updates(ctx.clone(), false);
             }
             TopBarAction::About => {
                 self.replace_modal(ModalDialog::About);
@@ -3882,6 +3869,50 @@ impl WoolyApp {
                     } => {
                         self.io
                             .spawn_write_palette_file(ctx.clone(), path, suggested_name, colors);
+                    }
+                }
+            }
+            DialogOutcome::SettingsUpdated {
+                changes,
+                close,
+                check_for_updates,
+            } => {
+                let mut persist = false;
+                let mut repaint = false;
+                if let Some(theme) = changes.theme {
+                    self.set_color_theme(ctx, theme);
+                }
+                if let Some(enabled) = changes.gpu_compositing {
+                    self.state.gpu_compositing_override = None;
+                    self.state.gpu_compositing = enabled;
+                    persist = true;
+                    repaint = true;
+                }
+                if let Some(enabled) = changes.pressure_size {
+                    self.state.pressure_size = enabled;
+                    persist = true;
+                }
+                if let Some(enabled) = changes.pressure_opacity {
+                    self.state.pressure_opacity = enabled;
+                    persist = true;
+                }
+                if let Some(enabled) = changes.check_updates_on_launch {
+                    self.state.check_updates_on_launch = enabled;
+                    persist = true;
+                }
+                if persist {
+                    settings::persist(&self.state);
+                }
+                if repaint {
+                    ctx.request_repaint();
+                }
+                if check_for_updates {
+                    self.replace_modal(ModalDialog::Update(UpdateDialogState::Checking));
+                    self.io.spawn_check_updates(ctx.clone(), false);
+                } else if close {
+                    self.modal = None;
+                    if !self.pending_recovery.is_empty() {
+                        self.show_crash_recovery_modal();
                     }
                 }
             }
@@ -9367,8 +9398,8 @@ mod visual_tests {
             );
         }
 
-        // 3. Switch Light -> Dark via TopBarAction::SetTheme.
-        app.handle_top_bar_action(&ctx, TopBarAction::SetTheme(ColorTheme::Dark));
+        // 3. Switch Light -> Dark via set_color_theme.
+        app.set_color_theme(&ctx, ColorTheme::Dark);
         run_frame(&mut app);
         let (epoch_dark_2, _, dark_galley_2) = ctx
             .data(|d| {
@@ -9882,14 +9913,14 @@ mod visual_tests {
         let ctx_clone = harness.ctx.clone();
         harness
             .state_mut()
-            .handle_top_bar_action(&ctx_clone, TopBarAction::SetTheme(ColorTheme::Light));
+            .set_color_theme(&ctx_clone, ColorTheme::Light);
         harness.run_steps(3);
         let light_after_switch = harness.render().expect("render after Dark->Light");
         assert_frame(&light_after_switch);
         save_png(&light_after_switch, "wooly_qa_switched_light.png");
         harness
             .state_mut()
-            .handle_top_bar_action(&ctx_clone, TopBarAction::SetTheme(ColorTheme::Dark));
+            .set_color_theme(&ctx_clone, ColorTheme::Dark);
         harness.run_steps(3);
         let dark_after_switch = harness.render().expect("render after Light->Dark");
         assert_frame(&dark_after_switch);
@@ -10476,5 +10507,109 @@ mod visual_tests {
         let mut app = WoolyApp::new_for_test(AppState::new());
         app.handle_top_bar_action(&ctx, TopBarAction::About);
         assert!(matches!(app.modal, Some(ModalDialog::About)));
+    }
+
+    #[test]
+    fn settings_modal_ctrl_comma_updates_state_and_renders_screenshots() {
+        let _guard = lock_visual_tests();
+        let mut state = AppState::new();
+        paint_sample(&mut state);
+        state.gpu_compositing = false;
+        state.gpu_compositing_override = Some(false);
+        state.pressure_size = true;
+        state.pressure_opacity = false;
+        state.check_updates_on_launch = true;
+
+        let mut harness = harness_for(WoolyApp::new_for_test(state));
+        harness.run_steps(3);
+
+        // 1. Open hamburger Menu -> Layer submenu and verify compact layout + crisp render.
+        let menu_pos = harness.get_by_label("Menu").rect().center();
+        pointer_click(&mut harness, menu_pos);
+        harness.run_steps(2);
+        let layer_pos = harness.get_by_label("Layer").rect().center();
+        pointer_click(&mut harness, layer_pos);
+        harness.run_steps(2);
+        let layer_w = harness
+            .get_by_label("New Layer Ctrl+Shift+N")
+            .rect()
+            .width()
+            .max(harness.get_by_label("Alpha Lock").rect().width());
+        assert!(
+            layer_w < 260.0,
+            "Layer submenu should stay compact (< 260px), got {layer_w}"
+        );
+        let layer_shot = harness.render().expect("render Layer menu");
+        assert_frame(&layer_shot);
+        save_png(&layer_shot, "paint_layer_menu.png");
+
+        harness.hover_at(egui::pos2(640.0, 400.0));
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(
+            !egui::Popup::is_any_open(&harness.ctx),
+            "Escape should close the open hamburger menu"
+        );
+
+        // 2. Press Ctrl+, to open canonical Settings modal.
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Comma);
+        harness.run_steps(3);
+        assert!(
+            matches!(harness.state().modal, Some(ModalDialog::Settings)),
+            "Ctrl+, should open ModalDialog::Settings"
+        );
+        let settings_shot = harness.render().expect("render Settings modal");
+        assert_frame(&settings_shot);
+        save_png(&settings_shot, "paint_settings_modal.png");
+
+        // 3. Toggle Appearance live (Dark -> Light -> Dark).
+        let light_pos = harness.get_by_label("Light").rect().center();
+        pointer_click(&mut harness, light_pos);
+        harness.run_steps(2);
+        assert_eq!(harness.state().state.color_theme, ColorTheme::Light);
+        assert!(!harness.state().theme.dark);
+        assert!(matches!(harness.state().modal, Some(ModalDialog::Settings)));
+
+        let dark_pos = harness.get_by_label("Dark").rect().center();
+        pointer_click(&mut harness, dark_pos);
+        harness.run_steps(2);
+        assert_eq!(harness.state().state.color_theme, ColorTheme::Dark);
+        assert!(harness.state().theme.dark);
+
+        // 4. Toggle GPU compositing, Stylus pressure Size/Opacity, and Check for updates on launch.
+        let gpu_pos = harness.get_by_label("GPU compositing").rect().center();
+        pointer_click(&mut harness, gpu_pos);
+        assert!(harness.state().state.gpu_compositing);
+        assert_eq!(harness.state().state.gpu_compositing_override, None);
+
+        let size_pos = harness
+            .get_by_label("Stylus pressure: Size")
+            .rect()
+            .center();
+        pointer_click(&mut harness, size_pos);
+        assert!(!harness.state().state.pressure_size);
+
+        let opacity_pos = harness
+            .get_by_label("Stylus pressure: Opacity")
+            .rect()
+            .center();
+        pointer_click(&mut harness, opacity_pos);
+        assert!(harness.state().state.pressure_opacity);
+
+        let auto_upd_pos = harness
+            .get_by_label("Check for updates on launch")
+            .rect()
+            .center();
+        pointer_click(&mut harness, auto_upd_pos);
+        assert!(!harness.state().state.check_updates_on_launch);
+        assert!(matches!(harness.state().modal, Some(ModalDialog::Settings)));
+
+        // 5. Clicking Check for Updates… closes Settings and starts the update check flow.
+        let check_upd_pos = harness.get_by_label("Check for Updates…").rect().center();
+        pointer_click(&mut harness, check_upd_pos);
+        assert!(
+            matches!(harness.state().modal, Some(ModalDialog::Update(_))),
+            "Check for Updates… should close Settings and open the Updates modal"
+        );
     }
 }

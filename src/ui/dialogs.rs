@@ -7,6 +7,7 @@ use crate::document::filters::{
     curve_points_to_lut, CurvesParams, Histogram, LevelsParams, ToneChannel,
 };
 use crate::document::{straight_to_premul, Document, ScaleFilter};
+use crate::settings::ColorTheme;
 use crate::state::AppState;
 use crate::tools::ToolKind;
 use crate::updater::{self, UpdateInfo};
@@ -16,13 +17,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use wooly_ui::modal::{
     body_label, enter_pressed, error_label, heading, muted_label, reset_modal_open_state,
-    right_aligned_row, show_about_body, show_alert_body, show_confirm_delete_body,
-    show_crash_recovery_body, show_modal_window, show_overwrite_confirm_body,
-    show_shortcuts_reference_list, show_unsaved_changes_body, show_update_dialog_body, AboutInfo,
-    ConfirmAction, CrashRecoveryAction, CrashRecoveryItem, ModalConfig, ModalMode,
-    ModalWindowResult, ShortcutGroup, UnsavedChangesAction, UnsavedChangesPrompt,
-    UpdateDialogAction, UpdateDialogSummary, UpdateDialogView, WIDTH_ABOUT, WIDTH_ALERT,
-    WIDTH_CONFIRM_DELETE, WIDTH_CRASH_RECOVERY, WIDTH_OVERWRITE_CONFIRM, WIDTH_SHORTCUTS,
+    right_aligned_row, settings_section_heading, settings_toggle_row, show_about_body,
+    show_alert_body, show_confirm_delete_body, show_crash_recovery_body, show_modal_window,
+    show_overwrite_confirm_body, show_settings_body, show_shortcuts_reference_list,
+    show_unsaved_changes_body, show_update_dialog_body, AboutInfo, ConfirmAction,
+    CrashRecoveryAction, CrashRecoveryItem, ModalConfig, ModalMode, ModalWindowResult,
+    ShortcutGroup, UnsavedChangesAction, UnsavedChangesPrompt, UpdateDialogAction,
+    UpdateDialogSummary, UpdateDialogView, WIDTH_ABOUT, WIDTH_ALERT, WIDTH_CONFIRM_DELETE,
+    WIDTH_CRASH_RECOVERY, WIDTH_OVERWRITE_CONFIRM, WIDTH_SETTINGS, WIDTH_SHORTCUTS,
     WIDTH_UNSAVED_CHANGES, WIDTH_UPDATE,
 };
 use wooly_ui::widgets::{action_button, ButtonKind};
@@ -285,7 +287,27 @@ pub enum ModalDialog {
         path: PathBuf,
         pending: PendingOverwrite,
     },
+    Settings,
     About,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PaintSettingsChanges {
+    pub theme: Option<ColorTheme>,
+    pub gpu_compositing: Option<bool>,
+    pub pressure_size: Option<bool>,
+    pub pressure_opacity: Option<bool>,
+    pub check_updates_on_launch: Option<bool>,
+}
+
+impl PaintSettingsChanges {
+    pub fn is_empty(&self) -> bool {
+        self.theme.is_none()
+            && self.gpu_compositing.is_none()
+            && self.pressure_size.is_none()
+            && self.pressure_opacity.is_none()
+            && self.check_updates_on_launch.is_none()
+    }
 }
 
 #[derive(Debug)]
@@ -406,6 +428,11 @@ pub enum DialogOutcome {
         path: PathBuf,
         pending: PendingOverwrite,
     },
+    SettingsUpdated {
+        changes: PaintSettingsChanges,
+        close: bool,
+        check_for_updates: bool,
+    },
 }
 
 pub(crate) fn is_live_filter_modal(modal: &ModalDialog) -> bool {
@@ -443,6 +470,11 @@ fn outcome_closes_modal(outcome: &DialogOutcome) -> bool {
         outcome,
         DialogOutcome::KeepOpen
             | DialogOutcome::OpenUrl(_)
+            | DialogOutcome::SettingsUpdated {
+                close: false,
+                check_for_updates: false,
+                ..
+            }
             | DialogOutcome::PreviewBrightnessContrast { .. }
             | DialogOutcome::PreviewHueSaturation { .. }
             | DialogOutcome::PreviewGaussianBlur { .. }
@@ -487,6 +519,7 @@ pub fn show_modal_dialog_with_options(
         ModalDialog::ManagePalettes { .. } => 540.0,
         ModalDialog::FlattenSaveWarning { .. } => 500.0,
         ModalDialog::Keybinds { .. } => WIDTH_SHORTCUTS,
+        ModalDialog::Settings => WIDTH_SETTINGS,
         ModalDialog::OverwriteConfirm { .. } => WIDTH_OVERWRITE_CONFIRM,
         ModalDialog::OversizePaste { .. } => 380.0,
         ModalDialog::UnsavedChanges { .. } => WIDTH_UNSAVED_CHANGES,
@@ -686,6 +719,7 @@ pub fn show_modal_dialog_with_options(
         ModalDialog::OverwriteConfirm { path, pending } => {
             show_overwrite_confirm(ui, theme, path, pending)
         }
+        ModalDialog::Settings => show_settings(ui, theme, state, just_opened),
         ModalDialog::About => show_about(ui, theme, just_opened),
     }) {
         ModalWindowResult::Escaped => {
@@ -780,6 +814,7 @@ fn modal_window_id(modal: &ModalDialog) -> &'static str {
         ModalDialog::Curves { .. } => "Curves",
         ModalDialog::CrashRecovery { .. } => "Crash recovery",
         ModalDialog::OverwriteConfirm { .. } => "Replace file",
+        ModalDialog::Settings => "Settings",
         ModalDialog::About => "About",
     }
 }
@@ -1485,6 +1520,7 @@ fn show_builtin_shortcuts_reference(ui: &mut Ui, theme: &ThemeColors) {
                 ("Export", "Ctrl+E"),
                 ("Close tab", "Ctrl+W"),
                 ("Reopen closed tab", "Ctrl+Shift+T"),
+                ("Settings", "Ctrl+,"),
                 ("Quit", "Ctrl+Q"),
             ],
         },
@@ -1731,6 +1767,78 @@ fn show_update_dialog(
         },
         Some(UpdateDialogAction::Close) => DialogOutcome::Closed,
         None => DialogOutcome::KeepOpen,
+    }
+}
+
+fn show_settings(
+    ui: &mut Ui,
+    theme: &ThemeColors,
+    state: &AppState,
+    just_opened: bool,
+) -> DialogOutcome {
+    let mut gpu = state.gpu_compositing_enabled();
+    let mut pressure_size = state.pressure_size;
+    let mut pressure_opacity = state.pressure_opacity;
+    let mut gpu_changed = false;
+    let mut pressure_size_changed = false;
+    let mut pressure_opacity_changed = false;
+
+    let settings_outcome = show_settings_body(
+        ui,
+        theme,
+        state.color_theme,
+        state.check_updates_on_launch,
+        just_opened,
+        |ui, theme| {
+            settings_section_heading(ui, theme, "CANVAS & INPUT");
+            if settings_toggle_row(
+                ui,
+                theme,
+                &mut gpu,
+                "GPU compositing",
+                Some("Hardware-accelerated layer rendering"),
+            ) {
+                gpu_changed = true;
+            }
+            if settings_toggle_row(
+                ui,
+                theme,
+                &mut pressure_size,
+                "Stylus pressure: Size",
+                Some("Vary brush size with pen pressure"),
+            ) {
+                pressure_size_changed = true;
+            }
+            if settings_toggle_row(
+                ui,
+                theme,
+                &mut pressure_opacity,
+                "Stylus pressure: Opacity",
+                Some("Vary brush opacity with pen pressure"),
+            ) {
+                pressure_opacity_changed = true;
+            }
+        },
+    );
+
+    let changes = PaintSettingsChanges {
+        theme: settings_outcome.theme,
+        gpu_compositing: gpu_changed.then_some(gpu),
+        pressure_size: pressure_size_changed.then_some(pressure_size),
+        pressure_opacity: pressure_opacity_changed.then_some(pressure_opacity),
+        check_updates_on_launch: settings_outcome.check_updates_on_launch,
+    };
+
+    if !changes.is_empty() || settings_outcome.check_for_updates {
+        DialogOutcome::SettingsUpdated {
+            changes,
+            close: settings_outcome.closed,
+            check_for_updates: settings_outcome.check_for_updates,
+        }
+    } else if settings_outcome.closed {
+        DialogOutcome::Closed
+    } else {
+        DialogOutcome::KeepOpen
     }
 }
 
@@ -4344,6 +4452,8 @@ mod tests {
             "Ctrl+E",
             "Ctrl+W",
             "Ctrl+Shift+T",
+            "Settings",
+            "Ctrl+,",
             "Ctrl+Q",
             "Edit & clipboard",
             "Ctrl+X / Ctrl+C / Ctrl+Shift+C",
@@ -4360,5 +4470,98 @@ mod tests {
         });
         harness.step();
         let _ = harness.get_by_role_and_label(egui::Role::Label, "Gaussian blur");
+    }
+
+    #[test]
+    fn settings_modal_emits_preference_updates_check_updates_and_close() {
+        let mut harness = dialog_harness(ModalDialog::Settings);
+        harness.run_steps(2);
+
+        let _ = harness.get_by_role_and_label(egui::Role::Label, "Settings");
+        let _ = harness.get_by_label("CANVAS & INPUT");
+        let _ = harness.get_by_label("UPDATES");
+
+        click_modal(&mut harness, "Light");
+        assert!(matches!(
+            harness.state().last_action,
+            DialogOutcome::SettingsUpdated {
+                changes: PaintSettingsChanges {
+                    theme: Some(ColorTheme::Light),
+                    ..
+                },
+                close: false,
+                check_for_updates: false,
+            }
+        ));
+
+        click_modal(&mut harness, "GPU compositing");
+        assert!(matches!(
+            harness.state().last_action,
+            DialogOutcome::SettingsUpdated {
+                changes: PaintSettingsChanges {
+                    gpu_compositing: Some(true),
+                    ..
+                },
+                close: false,
+                check_for_updates: false,
+            }
+        ));
+
+        click_modal(&mut harness, "Stylus pressure: Size");
+        assert!(matches!(
+            harness.state().last_action,
+            DialogOutcome::SettingsUpdated {
+                changes: PaintSettingsChanges {
+                    pressure_size: Some(false),
+                    ..
+                },
+                close: false,
+                check_for_updates: false,
+            }
+        ));
+
+        click_modal(&mut harness, "Stylus pressure: Opacity");
+        assert!(matches!(
+            harness.state().last_action,
+            DialogOutcome::SettingsUpdated {
+                changes: PaintSettingsChanges {
+                    pressure_opacity: Some(true),
+                    ..
+                },
+                close: false,
+                check_for_updates: false,
+            }
+        ));
+
+        click_modal(&mut harness, "Check for updates on launch");
+        assert!(matches!(
+            harness.state().last_action,
+            DialogOutcome::SettingsUpdated {
+                changes: PaintSettingsChanges {
+                    check_updates_on_launch: Some(false),
+                    ..
+                },
+                close: false,
+                check_for_updates: false,
+            }
+        ));
+
+        click_modal(&mut harness, "Check for Updates…");
+        assert!(matches!(
+            harness.state().last_action,
+            DialogOutcome::SettingsUpdated {
+                check_for_updates: true,
+                ..
+            }
+        ));
+
+        switch_dialog(&mut harness, ModalDialog::Settings);
+        click_modal(&mut harness, "Done");
+        assert!(matches!(harness.state().last_action, DialogOutcome::Closed));
+
+        switch_dialog(&mut harness, ModalDialog::Settings);
+        harness.key_press(Key::Escape);
+        harness.step();
+        assert!(matches!(harness.state().last_action, DialogOutcome::Closed));
     }
 }
