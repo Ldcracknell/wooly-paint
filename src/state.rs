@@ -503,8 +503,8 @@ impl AppState {
             last_new_doc_width: 800,
             last_new_doc_height: 600,
             last_new_doc_fill: 1,
-            left_sidebar_width: 236.0,
-            right_sidebar_width: 228.0,
+            left_sidebar_width: wooly_settings::DEFAULT_LEFT_SIDEBAR_WIDTH,
+            right_sidebar_width: wooly_settings::DEFAULT_RIGHT_SIDEBAR_WIDTH,
             live_filter_backup: None,
             autosaved_revisions: HashMap::new(),
             zoom: 1.0,
@@ -1758,6 +1758,30 @@ impl AppState {
         id
     }
 
+    pub fn add_tab_after(
+        &mut self,
+        after_id: u64,
+        doc: Document,
+        modified: bool,
+        pristine_initial: bool,
+        activate: bool,
+    ) -> u64 {
+        let insert_idx = self
+            .tab_index(after_id)
+            .map(|idx| idx + 1)
+            .unwrap_or(self.tabs.len());
+        let id = self.add_tab(doc, modified, pristine_initial, false);
+        if insert_idx < self.tabs.len().saturating_sub(1) {
+            if let Some(slot) = self.tabs.pop() {
+                self.tabs.insert(insert_idx, slot);
+            }
+        }
+        if activate {
+            self.switch_to_tab(id);
+        }
+        id
+    }
+
     pub fn replace_active_tab_document(
         &mut self,
         doc: Document,
@@ -1881,6 +1905,14 @@ mod tests {
         assert_eq!(app.brush_size, 8.0);
         assert_eq!(app.brush_hardness, 0.85);
         assert_eq!(app.zoom, 1.0);
+        assert_eq!(
+            app.left_sidebar_width,
+            wooly_settings::DEFAULT_LEFT_SIDEBAR_WIDTH
+        );
+        assert_eq!(
+            app.right_sidebar_width,
+            wooly_settings::DEFAULT_RIGHT_SIDEBAR_WIDTH
+        );
         assert_eq!(app.composite_cache_at_revision, u64::MAX);
         assert_eq!(app.below_cache_revision, u64::MAX);
     }

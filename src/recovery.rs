@@ -105,28 +105,7 @@ fn session_id() -> u64 {
 pub fn recovery_dir() -> PathBuf {
     static RECOVERY_DIR: OnceLock<PathBuf> = OnceLock::new();
     RECOVERY_DIR
-        .get_or_init(|| {
-            #[cfg(windows)]
-            {
-                let base = std::env::var_os("APPDATA")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("."));
-                base.join("wooly-paint").join("recovery")
-            }
-            #[cfg(not(windows))]
-            {
-                let base = std::env::var_os("XDG_CONFIG_HOME")
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        std::env::var_os("HOME")
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| PathBuf::from("."))
-                            .join(".config")
-                    });
-                base.join("wooly-paint").join("recovery")
-            }
-        })
+        .get_or_init(|| wooly_settings::config_dir("wooly-paint").join("recovery"))
         .clone()
 }
 
@@ -471,6 +450,14 @@ mod tests {
     fn write_recovery_entry(dir: &Path, tab_id: u64, doc: &Document, title: String) -> Result<()> {
         write_recovery_entry_with_token(dir, tab_id, doc, title, recovery_token(dir, tab_id))
     }
+    #[test]
+    fn recovery_dir_uses_wooly_settings_config_dir() {
+        assert_eq!(
+            recovery_dir(),
+            wooly_settings::config_dir("wooly-paint").join("recovery")
+        );
+    }
+
     #[test]
     fn roundtrip_lifecycle_and_bad_entries() {
         let d = dir();

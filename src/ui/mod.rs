@@ -38,8 +38,9 @@ use theme::resolve_theme;
 use top_bar::TopBarAction;
 use wooly_settings::{SIDEBAR_MAX_W, SIDEBAR_MIN_W};
 use wooly_ui::chrome::{
-    paint_busy_overlay, paint_csd_border, paint_drop_files_overlay, show_sidebar_resize_handle,
-    ToastState, OPTIONS_BAR_HEIGHT, STATUS_HUD_HEIGHT, TOP_BAR_HEIGHT, WORKSPACE_TOOLBAR_HEIGHT,
+    disable_ui_zoom_with_keyboard, paint_busy_overlay, paint_csd_border, paint_drop_files_overlay,
+    show_sidebar_resize_handle, sync_window_title as chrome_sync_window_title, ToastState,
+    OPTIONS_BAR_HEIGHT, STATUS_HUD_HEIGHT, TOP_BAR_HEIGHT, WORKSPACE_TOOLBAR_HEIGHT,
 };
 #[cfg(test)]
 use wooly_updater::allowed_external_url;
@@ -224,6 +225,7 @@ pub struct WoolyApp {
     recovery_load: Option<RecoveryLoadState>,
     recovery_load_seq: u64,
     unsaved_queue: Vec<u64>,
+    pending_clean_close: Vec<u64>,
     unsaved_quit_after: bool,
     pending_quit: bool,
     pending_close_tab: Option<u64>,
@@ -253,12 +255,15 @@ pub struct WoolyApp {
     recent_dirty: bool,
     magic_select_seq: u64,
     theme_applied: bool,
+    options_initialized: bool,
+    last_window_title: String,
     cursor_doc_pos: Option<(f64, f64)>,
 }
 
 impl WoolyApp {
     pub fn new(cc: &eframe::CreationContext<'_>, open_paths: Vec<PathBuf>) -> Self {
         install_fonts(&cc.egui_ctx);
+        disable_ui_zoom_with_keyboard(&cc.egui_ctx);
         let mut state = AppState::new();
         settings::load_into(&mut state);
         state.gpu_compositing_override = match std::env::var("WOOLY_PAINT_GPU").as_deref() {
@@ -268,7 +273,7 @@ impl WoolyApp {
         };
         let theme = resolve_theme(&cc.egui_ctx, state.color_theme);
         apply_theme(&cc.egui_ctx, &theme);
-        let mut app = Self::from_parts(state, theme, open_paths, true);
+        let mut app = Self::from_parts(state, theme, open_paths, true, true);
         let recovered = crate::recovery::load_recovery_manifest(&app.recovery_dir);
         if !recovered.is_empty() {
             app.pending_recovery = recovered;
@@ -291,7 +296,7 @@ impl WoolyApp {
     /// Construct without an eframe window, for `egui_kittest`.
     #[cfg(test)]
     pub fn new_for_test(state: AppState) -> Self {
-        let mut app = Self::from_parts(state, ThemeColors::dark(), Vec::new(), false);
+        let mut app = Self::from_parts(state, ThemeColors::dark(), Vec::new(), false, false);
         app.live_filter_debounce = Duration::ZERO;
         app.recovery_dir = test_recovery_dir();
         app
@@ -302,6 +307,7 @@ impl WoolyApp {
         theme: ThemeColors,
         open_paths: Vec<PathBuf>,
         theme_applied: bool,
+        options_initialized: bool,
     ) -> Self {
         Self {
             state,
@@ -322,6 +328,7 @@ impl WoolyApp {
             recovery_load: None,
             recovery_load_seq: 0,
             unsaved_queue: Vec::new(),
+            pending_clean_close: Vec::new(),
             unsaved_quit_after: false,
             pending_quit: false,
             pending_close_tab: None,
@@ -351,8 +358,36 @@ impl WoolyApp {
             recent_dirty: false,
             magic_select_seq: 0,
             theme_applied,
+            options_initialized,
+            last_window_title: String::new(),
             cursor_doc_pos: None,
         }
+    }
+
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let active_id = self.state.active_tab_id;
+        let doc_name = self.state.tab_display_base_name(active_id);
+        let dirty = self.state.tab_needs_save_prompt(active_id);
+        chrome_sync_window_title(
+            ctx,
+            &mut self.last_window_title,
+            &doc_name,
+            dirty,
+            "Wooly Paint",
+        );
+    }
+
+    fn has_blocking_modal(&self) -> bool {
+        self.modal
+            .as_ref()
+            .is_some_and(|modal| !dialogs::is_live_filter_modal(modal))
+    }
+
+    fn is_update_downloading(&self) -> bool {
+        matches!(
+            self.modal,
+            Some(ModalDialog::Update(UpdateDialogState::Downloading { .. }))
+        )
     }
 
     fn sync_theme(&mut self, ctx: &egui::Context) {
@@ -402,9 +437,33 @@ impl WoolyApp {
     }
 
     fn begin_unsaved_queue(&mut self, queue: Vec<u64>, quit_after: bool) {
+        self.begin_unsaved_queue_with_clean(queue, Vec::new(), quit_after);
+    }
+
+    fn begin_unsaved_queue_with_clean(
+        &mut self,
+        queue: Vec<u64>,
+        clean: Vec<u64>,
+        quit_after: bool,
+    ) {
         self.unsaved_queue = queue;
+        self.pending_clean_close = clean;
         self.unsaved_quit_after = quit_after;
         self.show_unsaved_modal();
+    }
+
+    fn flush_pending_clean_close(&mut self) {
+        let clean: Vec<u64> = std::mem::take(&mut self.pending_clean_close)
+            .into_iter()
+            .filter(|&id| {
+                self.state.tab_doc(id).is_some()
+                    && !self.state.tab_needs_save_prompt(id)
+                    && !self.io.is_saving_tab(id)
+            })
+            .collect();
+        if !clean.is_empty() {
+            self.close_tabs_now(&clean);
+        }
     }
 
     fn show_unsaved_modal(&mut self) {
@@ -517,6 +576,10 @@ impl WoolyApp {
 
     fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if !self.options_initialized {
+            disable_ui_zoom_with_keyboard(&ctx);
+            self.options_initialized = true;
+        }
         self.sync_theme(&ctx);
         self.open_pending_paths(&ctx);
         self.handle_dropped_files(&ctx);
@@ -650,7 +713,11 @@ impl WoolyApp {
                     &self.state,
                     &mut self.atlas,
                     &theme,
-                    !self.closed_tabs.is_empty(),
+                    top_bar::TopBarMenuFlags {
+                        has_closed_tabs: !self.closed_tabs.is_empty(),
+                        sidebar_open: self.sidebar_open,
+                        layers_open: self.layers_open,
+                    },
                     &mut actions,
                 );
             });
@@ -859,7 +926,6 @@ impl WoolyApp {
                                     &self.io,
                                     &theme,
                                     self.cursor_doc_pos,
-                                    None,
                                 );
                             });
                         },
@@ -898,7 +964,10 @@ impl WoolyApp {
                 self.live_filter_comparing = false;
             }
         }
-        if !busy && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+        if !busy
+            && !self.has_blocking_modal()
+            && ctx.input(|i| !i.raw.hovered_files.is_empty())
+        {
             paint_drop_files_overlay(
                 &ctx,
                 &theme,
@@ -915,6 +984,7 @@ impl WoolyApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
+        self.sync_window_title(&ctx);
         paint_csd_border(&ctx, &theme, content_rect, maximized);
 
     }
@@ -943,7 +1013,7 @@ impl WoolyApp {
     }
 
     fn open_pending_paths(&mut self, ctx: &egui::Context) {
-        if self.pending_open_paths.is_empty() || self.is_busy() {
+        if self.pending_open_paths.is_empty() || self.is_busy() || self.has_blocking_modal() {
             return;
         }
         let paths = std::mem::take(&mut self.pending_open_paths);
@@ -981,7 +1051,7 @@ impl WoolyApp {
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-        if self.is_busy() {
+        if self.is_busy() || self.has_blocking_modal() {
             return;
         }
         for file in dropped {
@@ -1010,6 +1080,11 @@ impl WoolyApp {
             self.show_toast("Transform in progress…");
             return;
         }
+        if self.is_update_downloading() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.show_toast("Update download in progress.");
+            return;
+        }
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
         self.cancel_live_filter();
         if !self.pending_recovery.is_empty() {
@@ -1036,7 +1111,12 @@ impl WoolyApp {
 
     #[cfg(not(test))]
     fn tick_autosave(&mut self, ctx: &egui::Context) {
-        if self.last_autosave_check.elapsed() < Duration::from_secs(AUTOSAVE_SECS) {
+        if !self.pending_recovery.is_empty() || self.recovery_load.is_some() {
+            return;
+        }
+        let interval = Duration::from_secs(AUTOSAVE_SECS);
+        let elapsed = self.last_autosave_check.elapsed();
+        if elapsed < interval {
             if !self.autosave_repaint_scheduled
                 && self
                     .state
@@ -1044,7 +1124,7 @@ impl WoolyApp {
                     .iter()
                     .any(|slot| tab_slot_needs_save_prompt(&self.state, slot))
             {
-                ctx.request_repaint_after(Duration::from_secs(AUTOSAVE_SECS));
+                ctx.request_repaint_after(interval.saturating_sub(elapsed));
                 self.autosave_repaint_scheduled = true;
             }
             return;
@@ -1348,6 +1428,7 @@ impl WoolyApp {
                     Err(err) => {
                         self.pending_quit = false;
                         self.pending_close_tab = None;
+                        self.pending_clean_close.clear();
                         self.replace_modal(ModalDialog::Alert {
                             title: "Could not save".into(),
                             message: err,
@@ -1536,11 +1617,13 @@ impl WoolyApp {
                         if let Err(err) = updater::spawn_relaunch_helper(&exe, &args) {
                             self.show_update_error(format!("{err:#}"));
                         } else {
+                            self.modal = None;
                             self.pending_relaunch = true;
                             self.try_quit(ctx);
                         }
                     }
                     Ok(UpdateApplyResult::ExitForWindowsReplace) => {
+                        self.modal = None;
                         self.pending_relaunch = true;
                         self.try_quit(ctx);
                     }
@@ -2463,6 +2546,9 @@ impl WoolyApp {
                 self.replace_modal(ModalDialog::Update(UpdateDialogState::Checking));
                 self.io.spawn_check_updates(ctx.clone(), false);
             }
+            TopBarAction::About => {
+                self.replace_modal(ModalDialog::About);
+            }
             TopBarAction::SelectTab(id) => self.switch_to_tab(id),
             TopBarAction::ReorderTab { from, to } => {
                 let _ = self.state.move_tab(from, to);
@@ -3127,15 +3213,15 @@ impl WoolyApp {
     }
 
     fn request_close_others(&mut self, keep: u64) {
-        let (to_close, dirty) = split_close_candidates(
+        let (clean, dirty) = split_close_candidates(
             &self.state,
             self.state.tabs.iter().filter(|slot| slot.id != keep),
         );
         if !dirty.is_empty() {
-            self.begin_unsaved_queue(dirty, false);
+            self.begin_unsaved_queue_with_clean(dirty, clean, false);
             return;
         }
-        self.close_tabs_now(&to_close);
+        self.close_tabs_now(&clean);
     }
 
     fn request_close_tabs_to_right(&mut self, anchor: u64) {
@@ -3145,15 +3231,15 @@ impl WoolyApp {
         if pos + 1 >= self.state.tabs.len() {
             return;
         }
-        let (to_close, dirty) = split_close_candidates(
+        let (clean, dirty) = split_close_candidates(
             &self.state,
             self.state.tabs.iter().skip(pos + 1),
         );
         if !dirty.is_empty() {
-            self.begin_unsaved_queue(dirty, false);
+            self.begin_unsaved_queue_with_clean(dirty, clean, false);
             return;
         }
-        self.close_tabs_now(&to_close);
+        self.close_tabs_now(&clean);
     }
 
     fn record_closed_tab(&mut self, tab_id: u64) {
@@ -3265,8 +3351,9 @@ impl WoolyApp {
             return;
         };
         doc.path = None;
+        self.layers_panel.flush_pending_edits(&mut self.state);
         canvas::CanvasViewState::cancel_or_finish_active_drag(&mut self.state);
-        self.state.add_tab(doc, true, false, true);
+        self.state.add_tab_after(tab_id, doc, true, false, true);
         self.canvas.invalidate_textures();
     }
 
@@ -3303,6 +3390,10 @@ impl WoolyApp {
             self.show_toast("Recovering tabs…");
             return true;
         }
+        if self.is_update_downloading() {
+            self.show_toast("Update download in progress.");
+            return true;
+        }
         if !self.pending_recovery.is_empty() {
             self.show_crash_recovery_modal();
             return true;
@@ -3328,6 +3419,9 @@ impl WoolyApp {
     fn continue_unsaved_queue(&mut self, ctx: &egui::Context) {
         if self.unsaved_queue.is_empty() {
             self.modal = None;
+            if !self.io.has_in_flight_saves() {
+                self.flush_pending_clean_close();
+            }
             if self.unsaved_quit_after {
                 self.try_quit(ctx);
             }
@@ -3346,10 +3440,24 @@ impl WoolyApp {
                 if matches!(self.modal, Some(ModalDialog::ManagePalettes { .. })) {
                     settings::persist(&self.state);
                 }
-                if matches!(self.modal, Some(ModalDialog::UnsavedChanges { .. })) {
+                if matches!(
+                    self.modal,
+                    Some(
+                        ModalDialog::UnsavedChanges { .. }
+                            | ModalDialog::OverwriteConfirm {
+                                pending: PendingOverwrite::Save { close_after: true, .. },
+                                ..
+                            }
+                            | ModalDialog::FlattenSaveWarning {
+                                close_after: true,
+                                ..
+                            }
+                    )
+                ) {
                     self.pending_update = None;
                     self.pending_relaunch = false;
                     self.unsaved_queue.clear();
+                    self.pending_clean_close.clear();
                     self.unsaved_quit_after = false;
                 }
                 self.modal = None;
@@ -3493,6 +3601,15 @@ impl WoolyApp {
                 }
             }
             DialogOutcome::DownloadUpdate(info) => {
+                if !self.pending_recovery.is_empty() {
+                    self.show_toast("Resolve crash recovery before updating.");
+                    self.show_crash_recovery_modal();
+                    return;
+                }
+                if self.recovery_load.is_some() {
+                    self.show_toast("Recovering tabs…");
+                    return;
+                }
                 let dirty = self.dirty_tab_ids();
                 if !dirty.is_empty() {
                     self.pending_update = Some(info);
@@ -3577,6 +3694,7 @@ impl WoolyApp {
             }
             DialogOutcome::FlattenWarningExportCopy { tab_id, path, .. } => {
                 self.modal = None;
+                self.pending_clean_close.clear();
                 self.spawn_export_for_tab(ctx, tab_id, path, 92);
             }
             DialogOutcome::FlattenWarningFlattenAndSave {
@@ -7562,7 +7680,7 @@ mod visual_tests {
         state.selection = Some(Selection::Rect(1, 2, 3, 4));
         let io = IoManager::new();
         let theme = ThemeColors::dark();
-        let run_hud = |cursor: Option<(f64, f64)>, toast: Option<&str>| {
+        let run_hud = |cursor: Option<(f64, f64)>| {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -7571,12 +7689,12 @@ mod visual_tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(raw, |ui| {
-                top_bar::show_status_hud(ui, &state, &io, &theme, cursor, toast);
+                top_bar::show_status_hud(ui, &state, &io, &theme, cursor);
             });
             out.textures_delta.clear();
             out
         };
-        let out = run_hud(Some((10.5, 20.25)), Some("Saved"));
+        let out = run_hud(Some((10.5, 20.25)));
         let texts = output_texts(&out);
         for expected in [
             "64 × 48 px",
@@ -7585,7 +7703,6 @@ mod visual_tests {
             "[Locked]",
             "[α]",
             "(10, 20)",
-            "Saved",
         ] {
             assert!(
                 texts.iter().any(|t| t == expected),
@@ -7611,7 +7728,7 @@ mod visual_tests {
             .map(|(_, _, galley)| galley)
             .expect("doc galley cached");
         let ((), allocs, bytes) = measure_allocs(|| {
-            let _ = run_hud(Some((10.5, 20.25)), Some("Saved"));
+            let _ = run_hud(Some((10.5, 20.25)));
         });
         let cached_after = ctx
             .data(|d| {
@@ -9693,7 +9810,7 @@ mod visual_tests {
         pointer_click(&mut harness, all_shortcuts_center);
         harness.run_steps(3);
         // Verify All Shortcuts content is actually rendered and visible.
-        let _ = harness.get_by_label("Canvas & Navigation");
+        let _ = harness.get_by_label("Canvas & navigation");
         let _ = harness.get_by_label("Toggle sidebars (Zen)");
         let shortcuts_shot = harness.render().expect("render all shortcuts tab");
         assert_frame(&shortcuts_shot);
@@ -10057,5 +10174,307 @@ mod visual_tests {
             app.modal,
             Some(ModalDialog::Update(UpdateDialogState::ManualAvailable { .. }))
         ));
+    }
+
+    #[test]
+    fn disables_ui_zoom_with_keyboard_and_syncs_window_title() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        assert!(ctx.options(|o| o.zoom_with_keyboard));
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let run_frame = |app: &mut WoolyApp| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| app.show(ui),
+            );
+            out.textures_delta.clear();
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.commands.clone())
+                .unwrap_or_default()
+        };
+
+        let cmds = run_frame(&mut app);
+        assert!(!ctx.options(|o| o.zoom_with_keyboard));
+        assert_eq!(app.last_window_title, "Untitled — Wooly Paint");
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            egui::ViewportCommand::Title(t) if t == "Untitled — Wooly Paint"
+        )));
+
+        // Unchanged title does not resend ViewportCommand::Title.
+        let cmds_same = run_frame(&mut app);
+        assert!(!cmds_same
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Title(_))));
+
+        // Dirty tab prefixes bullet.
+        app.state.modified = true;
+        let cmds_dirty = run_frame(&mut app);
+        assert_eq!(app.last_window_title, "• Untitled — Wooly Paint");
+        assert!(cmds_dirty.iter().any(|c| matches!(
+            c,
+            egui::ViewportCommand::Title(t) if t == "• Untitled — Wooly Paint"
+        )));
+
+        // Saved path updates display name without bullet.
+        let active = app.state.active_tab_id;
+        app.state
+            .set_tab_saved(active, Some(PathBuf::from("/tmp/art.png")));
+        let cmds_saved = run_frame(&mut app);
+        assert_eq!(app.last_window_title, "art.png — Wooly Paint");
+        assert!(cmds_saved.iter().any(|c| matches!(
+            c,
+            egui::ViewportCommand::Title(t) if t == "art.png — Wooly Paint"
+        )));
+    }
+
+    #[test]
+    fn update_downloading_blocks_window_close_and_quit_until_finished() {
+        let ctx = egui::Context::default();
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.modal = Some(ModalDialog::Update(UpdateDialogState::Downloading {
+            version: "9.9.9".into(),
+        }));
+
+        // OS close request is cancelled with toast.
+        let mut raw = egui::RawInput::default();
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let mut out = ctx.run_ui(raw, |_| {
+            app.handle_window_close(&ctx);
+        });
+        out.textures_delta.clear();
+        let cmds = out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default();
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::CancelClose)));
+        assert!(!app.allow_close);
+        assert_eq!(app.active_toast(), Some("Update download in progress."));
+
+        // Explicit quit request is also blocked.
+        app.toast.clear();
+        app.request_quit(&ctx);
+        assert!(!app.allow_close);
+        assert_eq!(app.active_toast(), Some("Update download in progress."));
+
+        // Once the update finishes applying, relaunch quit succeeds cleanly.
+        app.io.push_test_event(IoEvent::UpdateApplyDone(Ok(
+            UpdateApplyResult::ExitForWindowsReplace,
+        )));
+        app.poll_io(&ctx);
+        assert!(app.modal.is_none());
+        assert!(app.allow_close);
+    }
+
+    #[test]
+    fn download_update_blocked_while_pending_recovery_exists() {
+        let ctx = egui::Context::default();
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.pending_recovery.push(RecoveryEntry {
+            tab_id: 1,
+            file_name: "tab_1.ora".into(),
+            original_path: None,
+            title: "Recovered".into(),
+            session_id: 1,
+        });
+        let info = crate::updater::UpdateInfo {
+            version: updater::Version::new(9, 9, 9),
+            tag_name: "v9.9.9".into(),
+            release_page_url: "https://example.com".into(),
+            download_url: "https://example.com/pkg.tar.gz".into(),
+            asset_name: "pkg.tar.gz".into(),
+            checksum_url: Some("https://example.com/SHA256SUMS.txt".into()),
+        };
+
+        app.handle_dialog_outcome(&ctx, DialogOutcome::DownloadUpdate(info));
+        assert!(!app.is_update_downloading());
+        assert!(app.pending_update.is_none());
+        assert!(matches!(app.modal, Some(ModalDialog::CrashRecovery { .. })));
+        assert_eq!(
+            app.active_toast(),
+            Some("Resolve crash recovery before updating.")
+        );
+    }
+
+    #[test]
+    fn close_others_and_close_tabs_to_right_preserve_clean_tabs_on_cancel_and_close_after_dirty() {
+        let ctx = egui::Context::default();
+
+        // CloseOthers: [t1 (keep), t2 (clean), t3 (dirty)]
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        let t1 = state.active_tab_id;
+        let t2 = state.add_tab(Document::new(8, 8), false, false, false);
+        let t3 = state.add_tab(Document::new(8, 8), true, false, false);
+        let mut app = WoolyApp::new_for_test(state);
+
+        app.request_close_others(t1);
+        assert_eq!(app.state.tab_ids(), vec![t1, t2, t3]);
+        assert_eq!(app.pending_clean_close, vec![t2]);
+        assert!(matches!(app.modal, Some(ModalDialog::UnsavedChanges { .. })));
+
+        // Cancel preserves clean tab t2 and clears pending_clean_close.
+        app.handle_dialog_outcome(&ctx, DialogOutcome::Closed);
+        assert_eq!(app.state.tab_ids(), vec![t1, t2, t3]);
+        assert!(app.pending_clean_close.is_empty());
+        assert!(app.modal.is_none());
+
+        // Resolving dirty tab t3 closes both t3 and deferred clean tab t2.
+        app.request_close_others(t1);
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::UnsavedDiscard {
+                tab_id: t3,
+                remaining_queue: Vec::new(),
+                quit_after: false,
+            },
+        );
+        assert_eq!(app.state.tab_ids(), vec![t1]);
+        assert!(app.pending_clean_close.is_empty());
+        assert!(app.modal.is_none());
+
+        // CloseTabsToRight: [a1 (anchor), a2 (clean), a3 (dirty), a4 (clean), a5 (dirty)]
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        let a1 = state.active_tab_id;
+        let a2 = state.add_tab(Document::new(8, 8), false, false, false);
+        let a3 = state.add_tab(Document::new(8, 8), true, false, false);
+        let a4 = state.add_tab(Document::new(8, 8), false, false, false);
+        let a5 = state.add_tab(Document::new(8, 8), true, false, false);
+        let mut app = WoolyApp::new_for_test(state);
+
+        app.request_close_tabs_to_right(a1);
+        assert_eq!(app.state.tab_ids(), vec![a1, a2, a3, a4, a5]);
+        assert_eq!(app.pending_clean_close, vec![a2, a4]);
+
+        // Discarding first dirty tab keeps clean tabs open until queue completes.
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::UnsavedDiscard {
+                tab_id: a3,
+                remaining_queue: vec![a5],
+                quit_after: false,
+            },
+        );
+        assert_eq!(app.state.tab_ids(), vec![a1, a2, a4, a5]);
+        assert_eq!(app.pending_clean_close, vec![a2, a4]);
+
+        // Cancelling second dirty tab preserves clean tabs a2 and a4.
+        app.handle_dialog_outcome(&ctx, DialogOutcome::Closed);
+        assert_eq!(app.state.tab_ids(), vec![a1, a2, a4, a5]);
+        assert!(app.pending_clean_close.is_empty());
+
+        // Completing the queue closes a5 and then flushes clean tabs a2 and a4.
+        app.request_close_tabs_to_right(a1);
+        app.handle_dialog_outcome(
+            &ctx,
+            DialogOutcome::UnsavedDiscard {
+                tab_id: a5,
+                remaining_queue: Vec::new(),
+                quit_after: false,
+            },
+        );
+        assert_eq!(app.state.tab_ids(), vec![a1]);
+        assert!(app.pending_clean_close.is_empty());
+    }
+
+    #[test]
+    fn duplicate_tab_inserts_adjacent_after_source_and_activates() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.doc = Document::new(8, 8);
+        let t1 = state.active_tab_id;
+        let t2 = state.add_tab(Document::new(10, 10), false, false, false);
+        let t3 = state.add_tab(Document::new(12, 12), false, false, false);
+        let mut app = WoolyApp::new_for_test(state);
+
+        app.handle_top_bar_action(&ctx, TopBarAction::DuplicateTab(t1));
+        let ids = app.state.tab_ids();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids[0], t1);
+        let dup = ids[1];
+        assert_ne!(dup, t1);
+        assert_eq!(ids[2], t2);
+        assert_eq!(ids[3], t3);
+        assert_eq!(app.state.active_tab_id, dup);
+        assert!(app.state.modified);
+        assert_eq!((app.state.doc.width, app.state.doc.height), (8, 8));
+        app.state.assert_tab_invariants();
+    }
+
+    #[test]
+    fn blocking_modal_suppresses_file_drops_overlay_and_defers_pending_paths() {
+        #[derive(Debug)]
+        struct TestDroppedFile(PathBuf);
+        impl egui::DroppedFile for TestDroppedFile {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|e| e.to_string())
+            }
+        }
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.pending_open_paths = vec![PathBuf::from("/tmp/deferred_wooly_test.png")];
+        app.modal = Some(ModalDialog::About);
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw.hovered_files.push(egui::HoveredFile {
+            path: Some(PathBuf::from("/tmp/hovered.png")),
+            mime: String::new(),
+        });
+        raw.dropped_files
+            .push(Arc::new(TestDroppedFile(PathBuf::from("/tmp/dropped.png"))));
+        let mut out = ctx.run_ui(raw, |ui| app.show(ui));
+        out.textures_delta.clear();
+
+        let texts = output_texts(&out);
+        assert!(
+            !texts.iter().any(|t| t == "Drop image to open"),
+            "drop overlay must be suppressed behind blocking modal"
+        );
+        assert_eq!(
+            app.pending_open_paths,
+            vec![PathBuf::from("/tmp/deferred_wooly_test.png")],
+            "pending open paths must be deferred while a blocking modal is open"
+        );
+        assert_eq!(
+            app.io.pending_load_count(),
+            0,
+            "dropped file must be ignored while a blocking modal is open"
+        );
+
+        // Once the blocking modal closes, deferred pending paths are dispatched.
+        app.modal = None;
+        app.open_pending_paths(&ctx);
+        assert!(app.pending_open_paths.is_empty());
+    }
+
+    #[test]
+    fn top_bar_about_action_opens_about_modal() {
+        let ctx = egui::Context::default();
+        let mut app = WoolyApp::new_for_test(AppState::new());
+        app.handle_top_bar_action(&ctx, TopBarAction::About);
+        assert!(matches!(app.modal, Some(ModalDialog::About)));
     }
 }

@@ -26,9 +26,9 @@ rayon = "1.10"
 flate2 = "1"
 ab_glyph = "0.2"
 fontdb = "0.24"
-wooly-settings = { git = "https://github.com/Ldcracknell/wooly-suite", tag = "v0.3.0" }
-wooly-ui = { git = "https://github.com/Ldcracknell/wooly-suite", tag = "v0.3.0" }
-wooly-updater = { git = "https://github.com/Ldcracknell/wooly-suite", tag = "v0.3.0" }
+wooly-settings = { git = "https://github.com/Ldcracknell/wooly-suite", tag = "v0.4.0" }
+wooly-ui = { git = "https://github.com/Ldcracknell/wooly-suite", tag = "v0.4.0" }
+wooly-updater = { git = "https://github.com/Ldcracknell/wooly-suite", tag = "v0.4.0" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wl-clipboard-rs = "0.9"

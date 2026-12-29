@@ -109,6 +109,7 @@ pub enum TopBarAction {
     SetCheckUpdatesOnLaunch(bool),
     Keybinds,
     CheckUpdates,
+    About,
     SelectTab(u64),
     ReorderTab { from: u64, to: u64 },
     SwitchTool(ToolKind),
@@ -120,12 +121,19 @@ pub enum TopBarAction {
     FloatRotateCcw,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TopBarMenuFlags {
+    pub has_closed_tabs: bool,
+    pub sidebar_open: bool,
+    pub layers_open: bool,
+}
+
 pub fn show_tab_strip(
     ui: &mut egui::Ui,
     state: &AppState,
     atlas: &mut IconAtlas,
     theme: &ThemeColors,
-    has_closed_tabs: bool,
+    flags: TopBarMenuFlags,
     actions: &mut Vec<TopBarAction>,
 ) {
     let tab_data: Vec<(u64, String, bool, bool)> = state
@@ -167,7 +175,7 @@ pub fn show_tab_strip(
         theme,
         &entries,
         |id| state.tab_tooltip(id),
-        |ui| show_app_menu(ui, state, has_closed_tabs, actions),
+        |ui| show_app_menu(ui, state, flags, actions),
         &mut strip_actions,
     );
 
@@ -234,11 +242,11 @@ fn check_button(
 fn show_app_menu(
     ui: &mut egui::Ui,
     state: &AppState,
-    has_closed_tabs: bool,
+    flags: TopBarMenuFlags,
     actions: &mut Vec<TopBarAction>,
 ) {
     ui.menu_button("File", |ui| {
-        menu_item(ui, "New", "Ctrl+N", TopBarAction::NewTab, actions);
+        menu_item(ui, "New…", "Ctrl+N", TopBarAction::NewTab, actions);
         menu_item(ui, "Open…", "Ctrl+O", TopBarAction::Open, actions);
         if let Some(recent_action) = recent_files_menu(ui, &state.recent_files) {
             match recent_action {
@@ -257,7 +265,7 @@ fn show_app_menu(
             TopBarAction::CloseTab(state.active_tab_id),
             actions,
         );
-        ui.add_enabled_ui(has_closed_tabs, |ui| {
+        ui.add_enabled_ui(flags.has_closed_tabs, |ui| {
             menu_item(
                 ui,
                 "Reopen Closed Tab",
@@ -270,8 +278,14 @@ fn show_app_menu(
         menu_item(ui, "Quit", "Ctrl+Q", TopBarAction::Quit, actions);
     });
     ui.menu_button("Edit", |ui| {
-        menu_item(ui, "Undo", "Ctrl+Z", TopBarAction::Undo, actions);
-        menu_item(ui, "Redo", "Ctrl+Shift+Z", TopBarAction::Redo, actions);
+        let can_undo = state.history.can_undo() || state.floating.is_some();
+        let can_redo = state.history.can_redo();
+        ui.add_enabled_ui(can_undo, |ui| {
+            menu_item(ui, "Undo", "Ctrl+Z", TopBarAction::Undo, actions);
+        });
+        ui.add_enabled_ui(can_redo, |ui| {
+            menu_item(ui, "Redo", "Ctrl+Shift+Z", TopBarAction::Redo, actions);
+        });
         ui.separator();
         menu_item(ui, "Cut", "Ctrl+X", TopBarAction::Cut, actions);
         menu_item(ui, "Copy", "Ctrl+C", TopBarAction::Copy, actions);
@@ -320,14 +334,6 @@ fn show_app_menu(
         menu_item(ui, "Rotate 90° CW", "", TopBarAction::RotateCw, actions);
         menu_item(ui, "Rotate 90° CCW", "", TopBarAction::RotateCcw, actions);
         menu_item(ui, "Rotate 180°", "", TopBarAction::Rotate180, actions);
-        ui.separator();
-        check_button(
-            ui,
-            state.show_pixel_grid,
-            "Pixel Grid",
-            TopBarAction::TogglePixelGrid,
-            actions,
-        );
     });
     ui.menu_button("Layer", |ui| {
         let locked = state.active_layer_locked();
@@ -481,25 +487,21 @@ fn show_app_menu(
         menu_item(ui, "Zoom 100%", "Ctrl+1", TopBarAction::Zoom100, actions);
         menu_item(ui, "Fit to Screen", "Ctrl+0", TopBarAction::ZoomFit, actions);
         ui.separator();
+        if check_menu_item(ui, state.show_pixel_grid, "Pixel Grid", "'") {
+            actions.push(TopBarAction::TogglePixelGrid);
+        }
+        ui.separator();
         check_button(
             ui,
-            state.show_pixel_grid,
-            "Pixel Grid",
-            TopBarAction::TogglePixelGrid,
-            actions,
-        );
-        ui.separator();
-        menu_item(
-            ui,
-            "Toggle Color Sidebar",
-            "",
+            flags.sidebar_open,
+            "Color Sidebar",
             TopBarAction::ToggleSidebar,
             actions,
         );
-        menu_item(
+        check_button(
             ui,
-            "Toggle Layers Panel",
-            "",
+            flags.layers_open,
+            "Layers Panel",
             TopBarAction::ToggleLayers,
             actions,
         );
@@ -520,37 +522,41 @@ fn show_app_menu(
         if let Some(theme) = appearance_menu(ui, state.color_theme) {
             actions.push(TopBarAction::SetTheme(theme));
         }
-        let mut enabled = state.gpu_compositing_enabled();
-        if ui
-            .checkbox(&mut enabled, "GPU Compositing")
-            .on_hover_text(
-                "Blend layers on the GPU for faster opacity and visibility changes. \
-                 Uses more video memory. Unsupported documents use the CPU.",
-            )
-            .changed()
-        {
-            actions.push(TopBarAction::SetGpuCompositing(enabled));
-            ui.close();
-        }
+        let gpu_enabled = state.gpu_compositing_enabled();
+        check_button(
+            ui,
+            gpu_enabled,
+            "GPU Compositing",
+            TopBarAction::SetGpuCompositing(!gpu_enabled),
+            actions,
+        );
         ui.menu_button("Stylus Pressure", |ui| {
-            let mut p_size = state.pressure_size;
-            if ui.checkbox(&mut p_size, "Size").changed() {
-                actions.push(TopBarAction::SetPressureSize(p_size));
-            }
-            let mut p_opacity = state.pressure_opacity;
-            if ui.checkbox(&mut p_opacity, "Opacity").changed() {
-                actions.push(TopBarAction::SetPressureOpacity(p_opacity));
-            }
+            check_button(
+                ui,
+                state.pressure_size,
+                "Size",
+                TopBarAction::SetPressureSize(!state.pressure_size),
+                actions,
+            );
+            check_button(
+                ui,
+                state.pressure_opacity,
+                "Opacity",
+                TopBarAction::SetPressureOpacity(!state.pressure_opacity),
+                actions,
+            );
         });
         menu_item(ui, "Keybinds…", "", TopBarAction::Keybinds, actions);
-        let mut check_launch = state.check_updates_on_launch;
-        if ui
-            .checkbox(&mut check_launch, "Check for Updates on Launch")
-            .changed()
-        {
-            actions.push(TopBarAction::SetCheckUpdatesOnLaunch(check_launch));
-        }
+        check_button(
+            ui,
+            state.check_updates_on_launch,
+            "Check for Updates on Launch",
+            TopBarAction::SetCheckUpdatesOnLaunch(!state.check_updates_on_launch),
+            actions,
+        );
         menu_item(ui, "Check for Updates…", "", TopBarAction::CheckUpdates, actions);
+        ui.separator();
+        menu_item(ui, "About Wooly Paint…", "", TopBarAction::About, actions);
     });
 }
 
@@ -651,13 +657,27 @@ pub fn show_workspace_toolbar(
                 actions.push(TopBarAction::ToggleLayers);
             }
             widgets::subtle_divider(ui, theme);
-            if widgets::icon_button_compact(ui, atlas, theme, UiIcon::Resize, false, "Fit to screen")
-                .clicked()
+            if widgets::icon_button_compact(
+                ui,
+                atlas,
+                theme,
+                UiIcon::Resize,
+                false,
+                "Fit to screen (Ctrl+0)",
+            )
+            .clicked()
             {
                 actions.push(TopBarAction::ZoomFit);
             }
-            if widgets::icon_button_compact(ui, atlas, theme, UiIcon::Plus, false, "Zoom in")
-                .clicked()
+            if widgets::icon_button_compact(
+                ui,
+                atlas,
+                theme,
+                UiIcon::Plus,
+                false,
+                "Zoom in (Ctrl+=)",
+            )
+            .clicked()
             {
                 actions.push(TopBarAction::ZoomIn);
             }
@@ -676,9 +696,16 @@ pub fn show_workspace_toolbar(
             if zoom_btn.clicked() {
                 actions.push(TopBarAction::Zoom100);
             }
-            widgets::hover_tooltip(zoom_btn, "Reset zoom to 100%");
-            if widgets::icon_button_compact(ui, atlas, theme, UiIcon::Minus, false, "Zoom out")
-                .clicked()
+            widgets::hover_tooltip(zoom_btn, "Reset zoom to 100% (Ctrl+1)");
+            if widgets::icon_button_compact(
+                ui,
+                atlas,
+                theme,
+                UiIcon::Minus,
+                false,
+                "Zoom out (Ctrl+-)",
+            )
+            .clicked()
             {
                 actions.push(TopBarAction::ZoomOut);
             }
@@ -688,7 +715,7 @@ pub fn show_workspace_toolbar(
                 theme,
                 UiIcon::Grid,
                 state.show_pixel_grid,
-                "Pixel grid",
+                "Pixel grid (')",
             )
             .clicked()
             {
@@ -713,8 +740,20 @@ pub fn show_workspace_toolbar(
                         });
                     }
                 };
-            history_button(ui, can_redo, UiIcon::Redo, "Redo", TopBarAction::Redo);
-            history_button(ui, can_undo, UiIcon::Undo, "Undo", TopBarAction::Undo);
+            history_button(
+                ui,
+                can_redo,
+                UiIcon::Redo,
+                "Redo (Ctrl+Shift+Z)",
+                TopBarAction::Redo,
+            );
+            history_button(
+                ui,
+                can_undo,
+                UiIcon::Undo,
+                "Undo (Ctrl+Z)",
+                TopBarAction::Undo,
+            );
         },
     );
 }
@@ -1235,7 +1274,6 @@ pub fn show_status_hud(
     io: &IoManager,
     theme: &ThemeColors,
     cursor_doc_pos: Option<(f64, f64)>,
-    toast: Option<&str>,
 ) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -1360,38 +1398,6 @@ pub fn show_status_hud(
                         theme.text_secondary,
                     )
                 });
-                ui.label(text);
-            }
-            if let Some(msg) = toast {
-                let atlas_epoch = super::theme::font_atlas_epoch(ui.ctx());
-                let id = egui::Id::unique(("hud_toast", theme.dark));
-                let hit = ui.data_mut(|d| {
-                    let entry = d.get_temp_mut_or_insert_with(id, || {
-                        (0u64, None::<String>, None::<std::sync::Arc<egui::Galley>>)
-                    });
-                    if entry.0 == atlas_epoch && entry.1.as_deref() == Some(msg) {
-                        entry.2.clone()
-                    } else {
-                        None
-                    }
-                });
-                let text = match hit {
-                    Some(text) => text,
-                    None => {
-                        let text = ui.painter().layout_no_wrap(
-                            msg.to_owned(),
-                            egui::FontId::proportional(11.0),
-                            theme.text_primary,
-                        );
-                        ui.data_mut(|d| {
-                            d.insert_temp(
-                                id,
-                                (atlas_epoch, Some(msg.to_owned()), Some(text.clone())),
-                            )
-                        });
-                        text
-                    }
-                };
                 ui.label(text);
             }
         });
@@ -1828,5 +1834,93 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(value, 200.0);
+    }
+
+    #[test]
+    fn app_menu_and_toolbar_suite_consistency() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut state = AppState::new();
+        state.doc = crate::document::Document::new(8, 8);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(900.0, 600.0))
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                crate::assets_embed::install_fonts(ctx);
+            })
+            .build_ui_state(
+                |ui, (state, actions): &mut (AppState, Vec<TopBarAction>)| {
+                    show_app_menu(
+                        ui,
+                        state,
+                        TopBarMenuFlags {
+                            has_closed_tabs: false,
+                            sidebar_open: true,
+                            layers_open: false,
+                        },
+                        actions,
+                    );
+                },
+                (state, Vec::new()),
+            );
+        harness.step();
+
+        // File -> New… has ellipsis.
+        harness.get_by_label("File").click();
+        harness.run_steps(2);
+        harness.get_by_label("New… Ctrl+N");
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+
+        // Edit -> Undo/Redo disabled when history is empty.
+        harness.get_by_label("Edit").click();
+        harness.run_steps(2);
+        assert!(harness
+            .get_by_label("Undo Ctrl+Z")
+            .accesskit_node()
+            .is_disabled());
+        assert!(harness
+            .get_by_label("Redo Ctrl+Shift+Z")
+            .accesskit_node()
+            .is_disabled());
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+
+        // Canvas menu must not contain duplicate Pixel Grid.
+        harness.get_by_label("Canvas").click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Pixel Grid").is_none());
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+
+        // View menu exposes checkable Color Sidebar & Layers Panel.
+        harness.get_by_label("View").click();
+        harness.run_steps(2);
+        harness.get_by_label("Pixel Grid");
+        let color_sb = harness.get_by_label("Color Sidebar");
+        assert_eq!(color_sb.accesskit_node().role(), Role::MenuItemCheckBox);
+        assert_eq!(
+            color_sb.accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        let layers_p = harness.get_by_label("Layers Panel");
+        assert_eq!(layers_p.accesskit_node().role(), Role::MenuItemCheckBox);
+        assert_eq!(
+            layers_p.accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::False)
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+
+        // Settings menu uses MenuItemCheckBox items and has About Wooly Paint…
+        harness.get_by_label("Settings").click();
+        harness.run_steps(2);
+        let gpu_item = harness.get_by_label("GPU Compositing");
+        assert_eq!(gpu_item.accesskit_node().role(), Role::MenuItemCheckBox);
+        let upd_item = harness.get_by_label("Check for Updates on Launch");
+        assert_eq!(upd_item.accesskit_node().role(), Role::MenuItemCheckBox);
+        harness.get_by_label("About Wooly Paint…").click();
+        harness.run_steps(2);
+        let actions_out = std::mem::take(&mut harness.state_mut().1);
+        assert!(actions_out.iter().any(|a| matches!(a, TopBarAction::About)));
     }
 }

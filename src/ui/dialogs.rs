@@ -15,19 +15,31 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use wooly_ui::modal::{
-    body_label, enter_pressed, error_label, heading, muted_label, right_aligned_row,
-    show_alert_body, show_confirm_delete_body, show_crash_recovery_body, show_modal_window,
-    show_overwrite_confirm_body, show_shortcuts_reference_list, show_unsaved_changes_body,
-    show_update_dialog_body, ConfirmAction, CrashRecoveryAction, CrashRecoveryItem, ModalConfig,
-    ModalMode, ModalWindowResult, ShortcutGroup, UnsavedChangesAction, UnsavedChangesPrompt,
-    UpdateDialogAction, UpdateDialogSummary, UpdateDialogView, WIDTH_ALERT, WIDTH_CONFIRM_DELETE,
-    WIDTH_CRASH_RECOVERY, WIDTH_OVERWRITE_CONFIRM, WIDTH_SHORTCUTS, WIDTH_UNSAVED_CHANGES,
-    WIDTH_UPDATE,
+    body_label, enter_pressed, error_label, heading, muted_label, reset_modal_open_state,
+    right_aligned_row, show_about_body, show_alert_body, show_confirm_delete_body,
+    show_crash_recovery_body, show_modal_window, show_overwrite_confirm_body,
+    show_shortcuts_reference_list, show_unsaved_changes_body, show_update_dialog_body, AboutInfo,
+    ConfirmAction, CrashRecoveryAction, CrashRecoveryItem, ModalConfig, ModalMode,
+    ModalWindowResult, ShortcutGroup, UnsavedChangesAction, UnsavedChangesPrompt,
+    UpdateDialogAction, UpdateDialogSummary, UpdateDialogView, WIDTH_ABOUT, WIDTH_ALERT,
+    WIDTH_CONFIRM_DELETE, WIDTH_CRASH_RECOVERY, WIDTH_OVERWRITE_CONFIRM, WIDTH_SHORTCUTS,
+    WIDTH_UNSAVED_CHANGES, WIDTH_UPDATE,
 };
 use wooly_ui::widgets::{action_button, ButtonKind};
 
 const TOOLS: [ToolKind; 19] = ToolKind::ALL;
 const TOOL_COUNT: usize = TOOLS.len();
+
+const ABOUT_INFO: AboutInfo<'_> = AboutInfo {
+    app_name: "Wooly Paint",
+    version: env!("CARGO_PKG_VERSION"),
+    tagline: "Native layered raster graphics editor in the Wooly Suite.",
+    description: "Fast, lightweight digital painting and pixel editing with tiled premultiplied RGBA layers, live non-destructive filter previews, floating transforms, custom palettes, and native OpenRaster (.ora), PSD, PNG, JPEG, WebP, GIF, and BMP support.",
+    details: &[
+        ("Engine", "Rust · egui · wgpu"),
+        ("Formats", ".ora · .psd · .png · .jpg · .webp · .gif · .bmp"),
+    ],
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ExportFormat {
@@ -273,6 +285,7 @@ pub enum ModalDialog {
         path: PathBuf,
         pending: PendingOverwrite,
     },
+    About,
 }
 
 #[derive(Debug)]
@@ -414,6 +427,30 @@ fn modal_blocks_escape(modal: &ModalDialog) -> bool {
     )
 }
 
+fn modal_tracks_just_opened(modal: &ModalDialog) -> bool {
+    !matches!(
+        modal,
+        ModalDialog::UnsavedChanges { .. }
+            | ModalDialog::CrashRecovery { .. }
+            | ModalDialog::OverwriteConfirm { .. }
+            | ModalDialog::DeleteLayerConfirm { .. }
+            | ModalDialog::FlattenSaveWarning { .. }
+    )
+}
+
+fn outcome_closes_modal(outcome: &DialogOutcome) -> bool {
+    !matches!(
+        outcome,
+        DialogOutcome::KeepOpen
+            | DialogOutcome::OpenUrl(_)
+            | DialogOutcome::PreviewBrightnessContrast { .. }
+            | DialogOutcome::PreviewHueSaturation { .. }
+            | DialogOutcome::PreviewGaussianBlur { .. }
+            | DialogOutcome::PreviewLevels(_)
+            | DialogOutcome::PreviewCurves(_)
+    )
+}
+
 /// Draw the dimmed scrim and the active modal. Returns the user's action.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn show_modal_dialog(
@@ -448,12 +485,13 @@ pub fn show_modal_dialog_with_options(
     );
     let min_width = match modal {
         ModalDialog::ManagePalettes { .. } => 540.0,
+        ModalDialog::FlattenSaveWarning { .. } => 500.0,
         ModalDialog::Keybinds { .. } => WIDTH_SHORTCUTS,
-        ModalDialog::FlattenSaveWarning { .. } => 430.0,
         ModalDialog::OverwriteConfirm { .. } => WIDTH_OVERWRITE_CONFIRM,
         ModalDialog::OversizePaste { .. } => 380.0,
         ModalDialog::UnsavedChanges { .. } => WIDTH_UNSAVED_CHANGES,
         ModalDialog::CrashRecovery { .. } => WIDTH_CRASH_RECOVERY,
+        ModalDialog::About => WIDTH_ABOUT,
         ModalDialog::Levels { .. } | ModalDialog::Curves { .. } => 340.0,
         ModalDialog::BrightnessContrast { .. }
         | ModalDialog::HueSaturation { .. }
@@ -487,7 +525,7 @@ pub fn show_modal_dialog_with_options(
         width: min_width,
         mode,
         blocks_escape: capturing || modal_blocks_escape(modal),
-        track_just_opened: true,
+        track_just_opened: modal_tracks_just_opened(modal),
     };
 
     match show_modal_window(ctx, theme, config, |ui, just_opened| match modal {
@@ -648,6 +686,7 @@ pub fn show_modal_dialog_with_options(
         ModalDialog::OverwriteConfirm { path, pending } => {
             show_overwrite_confirm(ui, theme, path, pending)
         }
+        ModalDialog::About => show_about(ui, theme, just_opened),
     }) {
         ModalWindowResult::Escaped => {
             if live_filter {
@@ -656,7 +695,12 @@ pub fn show_modal_dialog_with_options(
                 DialogOutcome::Closed
             }
         }
-        ModalWindowResult::Body(outcome) => outcome,
+        ModalWindowResult::Body(outcome) => {
+            if outcome_closes_modal(&outcome) {
+                reset_modal_open_state(ctx, config.id);
+            }
+            outcome
+        }
     }
 }
 
@@ -731,11 +775,12 @@ fn modal_window_id(modal: &ModalDialog) -> &'static str {
         ModalDialog::FlattenSaveWarning { .. } => "Flatten warning",
         ModalDialog::BrightnessContrast { .. } => "Brightness / Contrast",
         ModalDialog::HueSaturation { .. } => "Hue / Saturation",
-        ModalDialog::GaussianBlur { .. } => "Gaussian Blur",
+        ModalDialog::GaussianBlur { .. } => "Gaussian blur",
         ModalDialog::Levels { .. } => "Levels",
         ModalDialog::Curves { .. } => "Curves",
         ModalDialog::CrashRecovery { .. } => "Crash recovery",
         ModalDialog::OverwriteConfirm { .. } => "Replace file",
+        ModalDialog::About => "About",
     }
 }
 
@@ -972,8 +1017,7 @@ fn show_unsaved_changes(
     quit_after: bool,
 ) -> DialogOutcome {
     let Some(&tab_id) = tab_queue.first() else {
-        heading(ui, theme, "Unsaved changes");
-        return DialogOutcome::KeepOpen;
+        return DialogOutcome::Closed;
     };
     let name = state.tab_display_base_name(tab_id);
     let prompt = UnsavedChangesPrompt {
@@ -1150,10 +1194,10 @@ fn show_manage_palettes(
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if action_button(ui, theme, "Import", ButtonKind::Secondary) {
+                if action_button(ui, theme, "Import…", ButtonKind::Secondary) {
                     outcome = DialogOutcome::ImportPalette;
                 }
-                if action_button(ui, theme, "Export", ButtonKind::Secondary) {
+                if action_button(ui, theme, "Export…", ButtonKind::Secondary) {
                     outcome = DialogOutcome::ExportPalette(*selected);
                 }
             });
@@ -1270,7 +1314,7 @@ fn show_manage_palettes(
     }
     ui.add_space(12.0);
     right_aligned_row(ui, |ui| {
-        if action_button(ui, theme, "Close", ButtonKind::Secondary) {
+        if action_button(ui, theme, "Close", ButtonKind::Primary) {
             outcome = DialogOutcome::Closed;
         }
     });
@@ -1347,14 +1391,12 @@ fn show_keybinds(
                 for tool in TOOLS {
                     let tool_idx = tool.dropdown_index() as usize;
                     ui.horizontal(|ui| {
-                        let _ = widgets::icon_button(
-                            ui,
-                            atlas,
-                            theme,
+                        ui.add(atlas.image(
+                            ui.ctx(),
                             UiIcon::Tool(tool),
-                            false,
-                            tool.display_name(),
-                        );
+                            16.0,
+                            theme.text_secondary,
+                        ));
                         ui.label(
                             egui::RichText::new(tool.display_name()).color(theme.text_primary),
                         );
@@ -1435,7 +1477,28 @@ fn show_keybinds(
 fn show_builtin_shortcuts_reference(ui: &mut Ui, theme: &ThemeColors) {
     const GROUPS: &[ShortcutGroup<'static>] = &[
         ShortcutGroup {
-            title: "Canvas & Navigation",
+            title: "File",
+            items: &[
+                ("New document", "Ctrl+N"),
+                ("Open", "Ctrl+O"),
+                ("Save / Save As", "Ctrl+S / Ctrl+Shift+S"),
+                ("Export", "Ctrl+E"),
+                ("Close tab", "Ctrl+W"),
+                ("Reopen closed tab", "Ctrl+Shift+T"),
+                ("Quit", "Ctrl+Q"),
+            ],
+        },
+        ShortcutGroup {
+            title: "Edit & clipboard",
+            items: &[
+                ("Undo / Redo", "Ctrl+Z / Ctrl+Shift+Z"),
+                ("Cut / Copy / Copy merged", "Ctrl+X / Ctrl+C / Ctrl+Shift+C"),
+                ("Paste / Paste as new layer", "Ctrl+V / Ctrl+Shift+V"),
+                ("Delete", "Del / Backspace"),
+            ],
+        },
+        ShortcutGroup {
+            title: "Canvas & navigation",
             items: &[
                 ("Pan canvas", "Space + Drag / Middle-Drag"),
                 ("Zoom in / out", "Scroll / Pinch / Ctrl+±"),
@@ -1446,7 +1509,7 @@ fn show_builtin_shortcuts_reference(ui: &mut Ui, theme: &ThemeColors) {
             ],
         },
         ShortcutGroup {
-            title: "Painting & Colors",
+            title: "Painting & colors",
             items: &[
                 ("Resize brush", "[ / ] or Ctrl+Alt+Drag"),
                 ("Temporary eyedropper", "Hold Alt"),
@@ -1456,9 +1519,9 @@ fn show_builtin_shortcuts_reference(ui: &mut Ui, theme: &ThemeColors) {
             ],
         },
         ShortcutGroup {
-            title: "Selection & Transform",
+            title: "Selection & transform",
             items: &[
-                ("Select All / Deselect", "Ctrl+A / Ctrl+D"),
+                ("Select all / Deselect", "Ctrl+A / Ctrl+D"),
                 ("Invert selection", "Ctrl+Shift+I"),
                 ("Add / Subtract / Intersect", "Shift / Alt / Shift+Alt"),
                 ("Lock 1:1 / Snap 15°", "Hold Shift"),
@@ -1467,15 +1530,12 @@ fn show_builtin_shortcuts_reference(ui: &mut Ui, theme: &ThemeColors) {
             ],
         },
         ShortcutGroup {
-            title: "Layers, Adjustments & Clipboard",
+            title: "Layers & adjustments",
             items: &[
                 ("New / Duplicate layer", "Ctrl+Shift+N / Ctrl+J"),
                 ("Solo / Unsolo layer", "Alt+Click Eye"),
                 ("Levels / Curves", "Ctrl+L / Ctrl+M"),
                 ("Invert colors", "Ctrl+I"),
-                ("Undo / Redo", "Ctrl+Z / Ctrl+Shift+Z"),
-                ("Copy / Copy Merged", "Ctrl+C / Ctrl+Shift+C"),
-                ("Paste / Paste as Layer", "Ctrl+V / Ctrl+Shift+V"),
             ],
         },
     ];
@@ -1674,6 +1734,14 @@ fn show_update_dialog(
     }
 }
 
+fn show_about(ui: &mut Ui, theme: &ThemeColors, just_opened: bool) -> DialogOutcome {
+    if show_about_body(ui, theme, &ABOUT_INFO, just_opened) {
+        DialogOutcome::Closed
+    } else {
+        DialogOutcome::KeepOpen
+    }
+}
+
 fn show_alert(
     ui: &mut Ui,
     theme: &ThemeColors,
@@ -1861,7 +1929,9 @@ fn show_flatten_save_warning(
     muted_label(ui, theme, path.display().to_string());
     ui.add_space(12.0);
     let mut outcome = DialogOutcome::KeepOpen;
-    ui.horizontal_wrapped(|ui| {
+    // Right-to-left layout renders visually left-to-right as:
+    // [Cancel (Secondary)] [Flatten & Save (Danger)] [Export Copy (Secondary)] [Save as .ora (Primary)].
+    right_aligned_row(ui, |ui| {
         if action_button(ui, theme, "Save as .ora", ButtonKind::Primary) {
             outcome = DialogOutcome::FlattenWarningSaveOra {
                 tab_id,
@@ -1870,13 +1940,17 @@ fn show_flatten_save_warning(
                 quit_after,
             };
         }
-        if action_button(ui, theme, "Export Copy", ButtonKind::Secondary) {
+        if matches!(outcome, DialogOutcome::KeepOpen)
+            && action_button(ui, theme, "Export Copy", ButtonKind::Secondary)
+        {
             outcome = DialogOutcome::FlattenWarningExportCopy {
                 tab_id,
                 path: path.to_path_buf(),
             };
         }
-        if action_button(ui, theme, "Flatten & Save", ButtonKind::Danger) {
+        if matches!(outcome, DialogOutcome::KeepOpen)
+            && action_button(ui, theme, "Flatten & Save", ButtonKind::Danger)
+        {
             outcome = DialogOutcome::FlattenWarningFlattenAndSave {
                 tab_id,
                 path: path.to_path_buf(),
@@ -1884,7 +1958,9 @@ fn show_flatten_save_warning(
                 quit_after,
             };
         }
-        if action_button(ui, theme, "Cancel", ButtonKind::Secondary) {
+        if matches!(outcome, DialogOutcome::KeepOpen)
+            && action_button(ui, theme, "Cancel", ButtonKind::Secondary)
+        {
             outcome = DialogOutcome::Closed;
         }
     });
@@ -1989,31 +2065,18 @@ fn live_filter_actions(
             reset();
             reset_clicked = true;
         }
-        let compare_btn = ui.add(
-            egui::Button::new(
-                egui::RichText::new("Original")
-                    .color(if *comparing {
-                        if theme.dark {
-                            theme.bg_base
-                        } else {
-                            Color32::WHITE
-                        }
-                    } else {
-                        theme.text_primary
-                    })
-                    .size(12.0),
-            )
-            .fill(if *comparing {
-                theme.accent
+        let compare_btn = widgets::action_button_response(
+            ui,
+            theme,
+            "Original",
+            if *comparing {
+                ButtonKind::Primary
             } else {
-                theme.bg_elevated
-            })
-            .stroke(Stroke::new(1.0, theme.border_strong))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(62.0, 28.0)),
+                ButtonKind::Secondary
+            },
         );
         *comparing = compare_btn.is_pointer_button_down_on();
-        compare_btn.on_hover_text("Hold to compare with original");
+        widgets::hover_tooltip(compare_btn, "Hold to compare with original");
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !reset_clicked
@@ -2148,7 +2211,7 @@ fn show_gaussian_blur(
     comparing: &mut bool,
     just_opened: bool,
 ) -> DialogOutcome {
-    heading(ui, theme, "Gaussian Blur");
+    heading(ui, theme, "Gaussian blur");
     scaled_slider_row(ui, theme, "Radius", radius, 0..=64, 0.5, |r| {
         format!("{r:.1} px")
     });
@@ -2374,24 +2437,17 @@ fn show_levels(
     ui.horizontal(|ui| {
         muted_label(ui, theme, "Input Levels");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let auto_btn = ui.add(
-                egui::Button::new(
-                    egui::RichText::new("Auto")
-                        .size(11.0)
-                        .color(theme.text_primary),
-                )
-                .fill(theme.bg_elevated)
-                .stroke(Stroke::new(1.0, theme.border_strong))
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(44.0, 20.0)),
-            );
+            let auto_btn = widgets::toolbar_action_button_response(ui, theme, "Auto", false);
             if auto_btn.clicked() {
                 let (b, w) = histogram.auto_levels(*channel);
                 ch.in_black = b;
                 ch.in_white = w;
                 ch.gamma = 1.0;
             }
-            auto_btn.on_hover_text("Auto-stretch black and white points from histogram");
+            widgets::hover_tooltip(
+                auto_btn,
+                "Auto-stretch black and white points from histogram",
+            );
         });
     });
     ui.add_space(4.0);
@@ -2488,18 +2544,7 @@ fn show_curves(
             ("Invert", &[(0, 255), (255, 0)]),
         ];
         for &(label, pts) in presets {
-            let btn = ui.add(
-                egui::Button::new(
-                    egui::RichText::new(label)
-                        .size(11.0)
-                        .color(theme.text_primary),
-                )
-                .fill(theme.bg_elevated)
-                .stroke(Stroke::new(1.0, theme.border_subtle))
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(0.0, 22.0)),
-            );
-            if btn.clicked() {
+            if widgets::toolbar_action_button(ui, theme, label, false) {
                 *params.channel_mut(*channel) = pts.to_vec();
                 *active_point = None;
             }
@@ -3670,7 +3715,7 @@ mod tests {
             new_name_buf: String::new(),
             error: None,
         });
-        click_modal(&mut harness, "Export");
+        click_modal(&mut harness, "Export…");
         assert!(matches!(
             harness.state().last_action,
             DialogOutcome::ExportPalette(1)
@@ -3727,13 +3772,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_unsaved_queue_keeps_modal_open_and_update_shows_checksum_note() {
+    fn empty_unsaved_queue_closes_modal_and_update_shows_checksum_note() {
         let mut harness = dialog_harness(ModalDialog::UnsavedChanges {
             tab_queue: Vec::new(),
             quit_after: false,
         });
         harness.step();
-        assert!(matches!(harness.state().outcome, DialogOutcome::KeepOpen));
+        assert!(matches!(harness.state().last_action, DialogOutcome::Closed));
 
         switch_dialog(
             &mut harness,
@@ -4154,5 +4199,166 @@ mod tests {
             }
             _ => panic!("modal changed"),
         }
+    }
+
+    #[test]
+    fn flatten_save_warning_button_order_and_blocks_enter() {
+        let mut harness = dialog_harness(ModalDialog::FlattenSaveWarning {
+            tab_id: 1,
+            path: PathBuf::from("/tmp/art.png"),
+            close_after: false,
+            quit_after: false,
+        });
+        harness.run_steps(2);
+
+        let cancel = harness.get_by_label("Cancel").rect();
+        let flatten = harness.get_by_label("Flatten & Save").rect();
+        let export = harness.get_by_label("Export Copy").rect();
+        let save_ora = harness.get_by_label("Save as .ora").rect();
+
+        for (name, rect) in [
+            ("Flatten & Save", flatten),
+            ("Export Copy", export),
+            ("Save as .ora", save_ora),
+        ] {
+            assert!(
+                (rect.center().y - cancel.center().y).abs() <= 1.0,
+                "{name} wrapped onto a different row: {rect:?} vs {cancel:?}"
+            );
+        }
+        assert!(
+            cancel.center().x < flatten.center().x
+                && flatten.center().x < export.center().x
+                && export.center().x < save_ora.center().x,
+            "unexpected FlattenSaveWarning button order: cancel={} flatten={} export={} save_ora={}",
+            cancel.center().x,
+            flatten.center().x,
+            export.center().x,
+            save_ora.center().x,
+        );
+
+        // Destructive FlattenSaveWarning must never confirm on Enter.
+        let ctx = egui::Context::default();
+        let mut modal = ModalDialog::FlattenSaveWarning {
+            tab_id: 1,
+            path: PathBuf::from("/tmp/art.png"),
+            close_after: false,
+            quit_after: false,
+        };
+        let mut state = AppState::new();
+        let mut atlas = IconAtlas::new();
+        let theme = ThemeColors::dark();
+        for frame in 0..2 {
+            let mut outcome = DialogOutcome::KeepOpen;
+            let mut out = ctx.run_ui(enter_input(), |_| {
+                outcome = show_modal_dialog(&ctx, &mut modal, &mut state, &mut atlas, &theme);
+            });
+            out.textures_delta.clear();
+            assert!(
+                matches!(outcome, DialogOutcome::KeepOpen),
+                "Enter on frame {frame} must not confirm FlattenSaveWarning, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn about_dialog_renders_and_dismisses() {
+        let mut harness = dialog_harness(ModalDialog::About);
+        harness.run_steps(2);
+        harness.get_by_label("Wooly Paint");
+        harness.get_by_label(&format!("v{}", env!("CARGO_PKG_VERSION")));
+        harness.get_by_label("Engine");
+        harness.get_by_label("Formats");
+
+        click_modal(&mut harness, "Close");
+        assert!(matches!(harness.state().last_action, DialogOutcome::Closed));
+
+        switch_dialog(&mut harness, ModalDialog::About);
+        harness.key_press(Key::Escape);
+        harness.step();
+        assert!(matches!(harness.state().last_action, DialogOutcome::Closed));
+    }
+
+    #[test]
+    fn reset_modal_open_state_rearms_just_opened_on_immediate_reopen() {
+        let ctx = egui::Context::default();
+        let mut modal = ModalDialog::NewDocument {
+            width: 800,
+            height: 600,
+            fill: CanvasFillMode::White,
+        };
+        let mut state = AppState::new();
+        let mut atlas = IconAtlas::new();
+        let theme = ThemeColors::dark();
+
+        // Frame 1 (opening frame): Enter must not confirm.
+        let mut outcome = DialogOutcome::KeepOpen;
+        let mut out = ctx.run_ui(enter_input(), |_| {
+            outcome = show_modal_dialog(&ctx, &mut modal, &mut state, &mut atlas, &theme);
+        });
+        out.textures_delta.clear();
+        assert!(matches!(outcome, DialogOutcome::KeepOpen));
+
+        // Frame 2: Enter confirms and resets modal open state.
+        let mut out = ctx.run_ui(enter_input(), |_| {
+            outcome = show_modal_dialog(&ctx, &mut modal, &mut state, &mut atlas, &theme);
+        });
+        out.textures_delta.clear();
+        assert!(matches!(outcome, DialogOutcome::CreateNewDocument { .. }));
+
+        // Frame 3 (immediately re-opened with same ID): just_opened must be true again so Enter is ignored.
+        let mut out = ctx.run_ui(enter_input(), |_| {
+            outcome = show_modal_dialog(&ctx, &mut modal, &mut state, &mut atlas, &theme);
+        });
+        out.textures_delta.clear();
+        assert!(
+            matches!(outcome, DialogOutcome::KeepOpen),
+            "re-opened modal must ignore Enter on its opening frame after reset_modal_open_state"
+        );
+    }
+
+    #[test]
+    fn keybinds_uses_static_tool_icons_and_lists_file_and_cut_shortcuts() {
+        use egui_kittest::kittest::NodeT;
+        let mut harness = dialog_harness(ModalDialog::Keybinds {
+            draft: AppState::default_tool_keybinds(),
+            capturing: None,
+            error: None,
+        });
+        harness.run_steps(2);
+        // Tool icons must be non-interactive images, not clickable buttons named after tools.
+        assert!(
+            harness
+                .get_all_by_role(egui::Role::Button)
+                .all(|btn| btn.accesskit_node().label().as_deref() != Some("Brush")),
+            "Keybinds tool rows should render static icons rather than clickable icon buttons"
+        );
+
+        click_modal(&mut harness, "All Shortcuts");
+        harness.step();
+        for expected in [
+            "File",
+            "Ctrl+N",
+            "Ctrl+O",
+            "Ctrl+S / Ctrl+Shift+S",
+            "Ctrl+E",
+            "Ctrl+W",
+            "Ctrl+Shift+T",
+            "Ctrl+Q",
+            "Edit & clipboard",
+            "Ctrl+X / Ctrl+C / Ctrl+Shift+C",
+        ] {
+            harness.get_by_label(expected);
+        }
+    }
+
+    #[test]
+    fn gaussian_blur_uses_sentence_case_heading() {
+        let mut harness = dialog_harness(ModalDialog::GaussianBlur {
+            radius: 0.0,
+            last_applied: 0.0,
+        });
+        harness.step();
+        let _ = harness.get_by_role_and_label(egui::Role::Label, "Gaussian blur");
     }
 }

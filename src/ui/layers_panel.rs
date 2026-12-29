@@ -1012,23 +1012,11 @@ impl LayersPanelState {
             ui.close();
         }
         ui.separator();
-        let alpha_label = if alpha_lock {
-            "✓  Alpha Lock"
-        } else {
-            "    Alpha Lock"
-        };
-        if ui.button(alpha_label).clicked() {
+        if wooly_ui::chrome::check_menu_item(ui, alpha_lock, "Alpha Lock", "") {
             menu.toggle_alpha_lock = true;
-            ui.close();
         }
-        let lock_label = if locked {
-            "✓  Lock Layer"
-        } else {
-            "    Lock Layer"
-        };
-        if ui.button(lock_label).clicked() {
+        if wooly_ui::chrome::check_menu_item(ui, locked, "Lock Layer", "") {
             menu.toggle_locked = true;
-            ui.close();
         }
         ui.separator();
         let (can_merge_down, can_merge_visible, can_flatten, can_delete) = flags;
