@@ -4429,8 +4429,8 @@ dependencies = [
 
 [[package]]
 name = "wooly-settings"
-version = "0.5.0"
-source = "git+https://github.com/Ldcracknell/wooly-suite?tag=v0.5.0#669b6247ea9060c8df46bdd63e6f22fb5bf407ec"
+version = "0.6.0"
+source = "git+https://github.com/Ldcracknell/wooly-suite?tag=v0.6.0#33da918017cbc65b301e1676cbbf1a39f2f32d87"
 dependencies = [
  "serde",
  "serde_json",
@@ -4438,8 +4438,8 @@ dependencies = [
 
 [[package]]
 name = "wooly-ui"
-version = "0.5.0"
-source = "git+https://github.com/Ldcracknell/wooly-suite?tag=v0.5.0#669b6247ea9060c8df46bdd63e6f22fb5bf407ec"
+version = "0.6.0"
+source = "git+https://github.com/Ldcracknell/wooly-suite?tag=v0.6.0#33da918017cbc65b301e1676cbbf1a39f2f32d87"
 dependencies = [
  "egui",
  "image",
@@ -4449,8 +4449,8 @@ dependencies = [
 
 [[package]]
 name = "wooly-updater"
-version = "0.5.0"
-source = "git+https://github.com/Ldcracknell/wooly-suite?tag=v0.5.0#669b6247ea9060c8df46bdd63e6f22fb5bf407ec"
+version = "0.6.0"
+source = "git+https://github.com/Ldcracknell/wooly-suite?tag=v0.6.0#33da918017cbc65b301e1676cbbf1a39f2f32d87"
 dependencies = [
  "anyhow",
  "flate2",

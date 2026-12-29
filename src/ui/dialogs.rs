@@ -17,31 +17,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use wooly_ui::modal::{
     body_label, enter_pressed, error_label, heading, muted_label, reset_modal_open_state,
-    right_aligned_row, settings_section_heading, settings_toggle_row, show_about_body,
-    show_alert_body, show_confirm_delete_body, show_crash_recovery_body, show_modal_window,
+    right_aligned_row, settings_section_heading, settings_toggle_row, show_alert_body,
+    show_confirm_delete_body, show_crash_recovery_body, show_modal_window,
     show_overwrite_confirm_body, show_settings_body, show_shortcuts_reference_list,
-    show_unsaved_changes_body, show_update_dialog_body, AboutInfo, ConfirmAction,
-    CrashRecoveryAction, CrashRecoveryItem, ModalConfig, ModalMode, ModalWindowResult,
-    ShortcutGroup, UnsavedChangesAction, UnsavedChangesPrompt, UpdateDialogAction,
-    UpdateDialogSummary, UpdateDialogView, WIDTH_ABOUT, WIDTH_ALERT, WIDTH_CONFIRM_DELETE,
-    WIDTH_CRASH_RECOVERY, WIDTH_OVERWRITE_CONFIRM, WIDTH_SETTINGS, WIDTH_SHORTCUTS,
-    WIDTH_UNSAVED_CHANGES, WIDTH_UPDATE,
+    show_unsaved_changes_body, show_update_dialog_body, ConfirmAction, CrashRecoveryAction,
+    CrashRecoveryItem, ModalConfig, ModalMode, ModalWindowResult, ShortcutGroup,
+    UnsavedChangesAction, UnsavedChangesPrompt, UpdateDialogAction, UpdateDialogSummary,
+    UpdateDialogView, WIDTH_ALERT, WIDTH_CONFIRM_DELETE, WIDTH_CRASH_RECOVERY,
+    WIDTH_OVERWRITE_CONFIRM, WIDTH_SETTINGS, WIDTH_SHORTCUTS, WIDTH_UNSAVED_CHANGES, WIDTH_UPDATE,
 };
 use wooly_ui::widgets::{action_button, ButtonKind};
 
 const TOOLS: [ToolKind; 19] = ToolKind::ALL;
 const TOOL_COUNT: usize = TOOLS.len();
-
-const ABOUT_INFO: AboutInfo<'_> = AboutInfo {
-    app_name: "Wooly Paint",
-    version: env!("CARGO_PKG_VERSION"),
-    tagline: "Native layered raster graphics editor in the Wooly Suite.",
-    description: "Fast, lightweight digital painting and pixel editing with tiled premultiplied RGBA layers, live non-destructive filter previews, floating transforms, custom palettes, and native OpenRaster (.ora), PSD, PNG, JPEG, WebP, GIF, and BMP support.",
-    details: &[
-        ("Engine", "Rust · egui · wgpu"),
-        ("Formats", ".ora · .psd · .png · .jpg · .webp · .gif · .bmp"),
-    ],
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ExportFormat {
@@ -288,7 +276,6 @@ pub enum ModalDialog {
         pending: PendingOverwrite,
     },
     Settings,
-    About,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -524,7 +511,6 @@ pub fn show_modal_dialog_with_options(
         ModalDialog::OversizePaste { .. } => 380.0,
         ModalDialog::UnsavedChanges { .. } => WIDTH_UNSAVED_CHANGES,
         ModalDialog::CrashRecovery { .. } => WIDTH_CRASH_RECOVERY,
-        ModalDialog::About => WIDTH_ABOUT,
         ModalDialog::Levels { .. } | ModalDialog::Curves { .. } => 340.0,
         ModalDialog::BrightnessContrast { .. }
         | ModalDialog::HueSaturation { .. }
@@ -720,7 +706,6 @@ pub fn show_modal_dialog_with_options(
             show_overwrite_confirm(ui, theme, path, pending)
         }
         ModalDialog::Settings => show_settings(ui, theme, state, just_opened),
-        ModalDialog::About => show_about(ui, theme, just_opened),
     }) {
         ModalWindowResult::Escaped => {
             if live_filter {
@@ -815,7 +800,6 @@ fn modal_window_id(modal: &ModalDialog) -> &'static str {
         ModalDialog::CrashRecovery { .. } => "Crash recovery",
         ModalDialog::OverwriteConfirm { .. } => "Replace file",
         ModalDialog::Settings => "Settings",
-        ModalDialog::About => "About",
     }
 }
 
@@ -1788,6 +1772,7 @@ fn show_settings(
         theme,
         state.color_theme,
         state.check_updates_on_launch,
+        env!("CARGO_PKG_VERSION"),
         just_opened,
         |ui, theme| {
             settings_section_heading(ui, theme, "CANVAS & INPUT");
@@ -1836,14 +1821,6 @@ fn show_settings(
             check_for_updates: settings_outcome.check_for_updates,
         }
     } else if settings_outcome.closed {
-        DialogOutcome::Closed
-    } else {
-        DialogOutcome::KeepOpen
-    }
-}
-
-fn show_about(ui: &mut Ui, theme: &ThemeColors, just_opened: bool) -> DialogOutcome {
-    if show_about_body(ui, theme, &ABOUT_INFO, just_opened) {
         DialogOutcome::Closed
     } else {
         DialogOutcome::KeepOpen
@@ -4370,24 +4347,6 @@ mod tests {
     }
 
     #[test]
-    fn about_dialog_renders_and_dismisses() {
-        let mut harness = dialog_harness(ModalDialog::About);
-        harness.run_steps(2);
-        harness.get_by_label("Wooly Paint");
-        harness.get_by_label(&format!("v{}", env!("CARGO_PKG_VERSION")));
-        harness.get_by_label("Engine");
-        harness.get_by_label("Formats");
-
-        click_modal(&mut harness, "Close");
-        assert!(matches!(harness.state().last_action, DialogOutcome::Closed));
-
-        switch_dialog(&mut harness, ModalDialog::About);
-        harness.key_press(Key::Escape);
-        harness.step();
-        assert!(matches!(harness.state().last_action, DialogOutcome::Closed));
-    }
-
-    #[test]
     fn reset_modal_open_state_rearms_just_opened_on_immediate_reopen() {
         let ctx = egui::Context::default();
         let mut modal = ModalDialog::NewDocument {
@@ -4546,6 +4505,7 @@ mod tests {
             }
         ));
 
+        harness.get_by_label(&format!("v{}", env!("CARGO_PKG_VERSION")));
         click_modal(&mut harness, "Check for Updates…");
         assert!(matches!(
             harness.state().last_action,

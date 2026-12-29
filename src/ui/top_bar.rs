@@ -102,7 +102,6 @@ pub enum TopBarAction {
     ExportPalette,
     Settings,
     Keybinds,
-    About,
     SelectTab(u64),
     ReorderTab { from: u64, to: u64 },
     SwitchTool(ToolKind),
@@ -507,7 +506,6 @@ fn show_app_menu(
     ui.separator();
     menu_item(ui, "Settings…", "Ctrl+,", TopBarAction::Settings, actions);
     menu_item(ui, "Keybinds…", "", TopBarAction::Keybinds, actions);
-    menu_item(ui, "About Wooly Paint…", "", TopBarAction::About, actions);
 }
 
 fn menu_item(
@@ -1946,7 +1944,8 @@ mod tests {
         harness.key_press(egui::Key::Escape);
         harness.run_steps(2);
 
-        // Bottom app section: direct Settings…, Keybinds…, About Wooly Paint… items.
+        // Bottom app section: direct Settings… and Keybinds… items (no About entry).
+        assert!(harness.query_by_label("About Wooly Paint…").is_none());
         harness.get_by_label("Settings… Ctrl+,").click();
         harness.run_steps(2);
         let actions_out = std::mem::take(&mut harness.state_mut().1);
@@ -1960,10 +1959,5 @@ mod tests {
         assert!(actions_out
             .iter()
             .any(|a| matches!(a, TopBarAction::Keybinds)));
-
-        harness.get_by_label("About Wooly Paint…").click();
-        harness.run_steps(2);
-        let actions_out = std::mem::take(&mut harness.state_mut().1);
-        assert!(actions_out.iter().any(|a| matches!(a, TopBarAction::About)));
     }
 }

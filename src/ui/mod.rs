@@ -2533,9 +2533,6 @@ impl WoolyApp {
                     error: None,
                 });
             }
-            TopBarAction::About => {
-                self.replace_modal(ModalDialog::About);
-            }
             TopBarAction::SelectTab(id) => self.switch_to_tab(id),
             TopBarAction::ReorderTab { from, to } => {
                 let _ = self.state.move_tab(from, to);
@@ -10463,7 +10460,7 @@ mod visual_tests {
         install_fonts(&ctx);
         let mut app = WoolyApp::new_for_test(AppState::new());
         app.pending_open_paths = vec![PathBuf::from("/tmp/deferred_wooly_test.png")];
-        app.modal = Some(ModalDialog::About);
+        app.modal = Some(ModalDialog::Settings);
 
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
         let mut raw = egui::RawInput {
@@ -10499,14 +10496,6 @@ mod visual_tests {
         app.modal = None;
         app.open_pending_paths(&ctx);
         assert!(app.pending_open_paths.is_empty());
-    }
-
-    #[test]
-    fn top_bar_about_action_opens_about_modal() {
-        let ctx = egui::Context::default();
-        let mut app = WoolyApp::new_for_test(AppState::new());
-        app.handle_top_bar_action(&ctx, TopBarAction::About);
-        assert!(matches!(app.modal, Some(ModalDialog::About)));
     }
 
     #[test]
